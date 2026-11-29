@@ -27,8 +27,15 @@ const (
 	maxCapabilityCacheEntries = 1024
 )
 
-// IsSensitiveCapability returns true for money-moving and financial mutation capabilities
-// that must bypass replica-local in-memory caching to ensure immediate revocation propagation.
+// IsSensitiveCapability returns true for sensitive capabilities that must bypass
+// replica-local in-memory caching to ensure immediate revocation propagation.
+//
+// The 5 sensitive capabilities are:
+//   - refunds.request
+//   - refunds.issue
+//   - expenses.post
+//   - expenses.void
+//   - kyc.documents.review
 func IsSensitiveCapability(cap string) bool {
 	switch cap {
 	case "refunds.request", "refunds.issue", "expenses.post", "expenses.void", "kyc.documents.review":
@@ -40,8 +47,12 @@ func IsSensitiveCapability(cap string) bool {
 
 // RequireAnyCapability allows the owner. A manager must hold at least one of the named grants.
 // A nil checker fails closed with HTTP 503 for managers. cmd/server always sets a checker.
-// Database errors fail closed with HTTP 503. Low-risk grants are cached for 30 seconds.
-// Sensitive financial capabilities ("refunds.issue", "expenses.post", "expenses.void") bypass caching.
+// Database errors fail closed with HTTP 503. Low-risk grants are cached in process-local
+// memory for up to 30 seconds (single-instance launch assumption; horizontal scaling
+// requires shared invalidation such as Redis Pub/Sub or PostgreSQL LISTEN/NOTIFY, or
+// authoritative database reads).
+// All 5 sensitive capabilities ("refunds.request", "refunds.issue", "expenses.post",
+// "expenses.void", "kyc.documents.review") always bypass caching.
 func RequireAnyCapability(checker CapabilityChecker, caps ...string) gin.HandlerFunc {
 	return requireCapabilityInternal(checker, false, caps...)
 }

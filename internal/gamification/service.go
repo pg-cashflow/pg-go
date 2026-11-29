@@ -26,7 +26,8 @@ var (
 	ErrMeterReadingCeiling    = errors.New("meter reading delta exceeds maximum safety ceiling")
 	ErrDisputeWindowExpired   = errors.New("inspection dispute window (48 hours) has expired")
 	ErrRSVPCutoffPassed       = errors.New("meal RSVP cutoff has passed for this slot (must confirm before 8:00 PM the previous day)")
-	ErrPhotoRequiredOnFail    = errors.New("photo evidence is mandatory for any failed inspection item")
+	ErrEvidenceRequiredOnFail = errors.New("photo or non-empty notes evidence is required for any failed inspection item")
+	ErrPhotoRequiredOnFail    = ErrEvidenceRequiredOnFail
 	ErrInvalidRewardValue     = errors.New("cash reward value is invalid or cannot be verified")
 	ErrRedemptionNotFound     = errors.New("redemption not found")
 	ErrRedemptionNotPending   = errors.New("cannot fulfil redemption: status is not pending")

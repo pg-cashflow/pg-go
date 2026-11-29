@@ -71,6 +71,13 @@ func (c *Config) ValidateForRealDeployment() error {
 		errs = append(errs, "OTP_HMAC_SECRET and MAGIC_LINK_HMAC_SECRET must be distinct secrets")
 	}
 
+	// The account preflight API requires an explicit mobile_number or aadhaar_number.
+	// The current DigiLocker initiation route intentionally does not collect either value;
+	// reject this feature flag instead of shipping a guaranteed-invalid provider request.
+	if c.CashfreeKYCDigiLockerVerifyAccountPreflight {
+		errs = append(errs, "CASHFREE_KYC_DIGILOCKER_VERIFY_ACCOUNT_PREFLIGHT cannot be enabled until the KYC flow explicitly collects and supplies a DigiLocker account identifier")
+	}
+
 	// Invariant: Cashfree KYC credentials without an identity secret would leave the KYC
 	// service unbuilt (every KYC route answers 503). Fail at startup instead.
 	if (strings.TrimSpace(c.CashfreeKYCAppID) != "" || strings.TrimSpace(c.CashfreeKYCSecretKey) != "") &&

@@ -1314,7 +1314,7 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 		v, err := svc.ProcessDigiLockerCallback(c.Request.Context(), payload.VerificationID, refIDStr, event, payload.Status, "cashfree:webhook")
 		if err != nil {
 			if pool != nil && inboxID > 0 {
-				_, _ = pool.Exec(c.Request.Context(), `UPDATE kyc_webhook_inbox SET processing_status = 'failed', error_message = $1 WHERE id = $2`, err.Error(), inboxID)
+				_, _ = pool.Exec(c.Request.Context(), `UPDATE kyc_webhook_inbox SET processing_status = 'failed', error_message = 'verification_lookup_failed' WHERE id = $1`, inboxID)
 			}
 			if errors.Is(err, domain.ErrVerificationNotFound) {
 				c.JSON(http.StatusOK, gin.H{"status": "ignored", "reason": err.Error()})
@@ -1344,12 +1344,23 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 
 	vendorRef := fmt.Sprintf("cf_ocr_%v", payload.ReferenceID)
 	v, err := svc.GetVerificationByVendorRefID(c.Request.Context(), vendorRef)
-	if err != nil || v == nil {
+	if errors.Is(err, domain.ErrVerificationNotFound) || (err == nil && v == nil) {
 		if pool != nil && inboxID > 0 {
 			_, _ = pool.Exec(c.Request.Context(), `UPDATE kyc_webhook_inbox SET processing_status = 'processed', processed_at = NOW() WHERE id = $1`, inboxID)
 		}
 		// Callback for unknown or already cleaned record
 		c.JSON(http.StatusOK, gin.H{"status": "ignored", "reason": "verification not found"})
+		return
+	}
+	if err != nil {
+		if pool != nil && inboxID > 0 {
+			_, _ = pool.Exec(c.Request.Context(), `UPDATE kyc_webhook_inbox SET processing_status = 'failed', error_message = 'verification_lookup_failed' WHERE id = $1`, inboxID)
+		}
+		slog.ErrorContext(c.Request.Context(), "kyc webhook: failed to load OCR verification for callback",
+			"vendor_reference_id", vendorRef,
+			"err", err,
+		)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process identity callback"})
 		return
 	}
 

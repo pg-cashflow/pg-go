@@ -40,6 +40,15 @@ func TestValidateForRealDeployment_Valid(t *testing.T) {
 	}
 }
 
+func TestValidateForRealDeployment_DigiLockerPreflightRequiresExplicitIdentifierFlow(t *testing.T) {
+	cfg := validConfig()
+	cfg.CashfreeKYCDigiLockerVerifyAccountPreflight = true
+	err := cfg.ValidateForRealDeployment()
+	if err == nil || !strings.Contains(err.Error(), "CASHFREE_KYC_DIGILOCKER_VERIFY_ACCOUNT_PREFLIGHT cannot be enabled") {
+		t.Fatalf("expected startup validation to reject an unsupported DigiLocker preflight, got %v", err)
+	}
+}
+
 func TestValidateForRealDeployment_ValidWithoutKYC(t *testing.T) {
 	cfg := validConfig()
 	cfg.KYCIdentitySecret = "" // dormant KYC mode

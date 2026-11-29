@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -73,6 +74,29 @@ func TestRequireKYCVerified_Scenarios(t *testing.T) {
 
 		if w.Code != http.StatusForbidden {
 			t.Fatalf("expected 403, got %d", w.Code)
+		}
+	})
+
+	t.Run("503 with Retry-After when KYC repository is unavailable", func(t *testing.T) {
+		dbErr := errors.New("database unavailable")
+		h := &Handlers{
+			Deps: Deps{
+				KYCSvc: &fakeKYCSvc{
+					canTenantPayFn: func(context.Context, uuid.UUID) (bool, error) {
+						return false, dbErr
+					},
+				},
+			},
+		}
+		c, w := makeContext(h)
+
+		h.RequireKYCVerified()(c)
+
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d", w.Code)
+		}
+		if w.Header().Get("Retry-After") != "3" {
+			t.Fatalf("expected Retry-After 3, got %q", w.Header().Get("Retry-After"))
 		}
 	})
 

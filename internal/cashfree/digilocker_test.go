@@ -32,6 +32,39 @@ func TestDigiLocker_NotConfigured(t *testing.T) {
 	}
 }
 
+func TestVerifyDigiLockerAccount_RequiresExplicitMobileNumber(t *testing.T) {
+	c, _ := newDigiLockerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("verify-account must not call Cashfree without an explicit mobile number")
+	})
+	_, err := c.VerifyDigiLockerAccount(context.Background(), VerifyDigiLockerAccountInput{VerificationID: "v1"})
+	if err == nil || !strings.Contains(err.Error(), "explicit mobile number is required") {
+		t.Fatalf("expected explicit mobile number validation error, got %v", err)
+	}
+}
+
+func TestVerifyDigiLockerAccount_Success(t *testing.T) {
+	var gotBody map[string]any
+	c, _ := newDigiLockerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/digilocker/verify-account" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		_, _ = w.Write([]byte(`{"verification_id":"v1","reference_id":12345,"status":"ACCOUNT_NOT_FOUND"}`))
+	})
+	got, err := c.VerifyDigiLockerAccount(context.Background(), VerifyDigiLockerAccountInput{
+		VerificationID: " v1 ", MobileNumber: " 9876543210 ",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Status != DigiLockerAccountNotFound || got.ReferenceID != "12345" || got.VerificationID != "v1" {
+		t.Fatalf("unexpected account result: %+v", got)
+	}
+	if gotBody["mobile_number"] != "9876543210" || gotBody["verification_id"] != "v1" {
+		t.Fatalf("unexpected request body: %v", gotBody)
+	}
+}
+
 func TestCreateDigiLockerURL_Success(t *testing.T) {
 	var gotBody map[string]any
 	c, _ := newDigiLockerServer(t, func(w http.ResponseWriter, r *http.Request) {

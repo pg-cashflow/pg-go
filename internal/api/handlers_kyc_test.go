@@ -38,6 +38,7 @@ type fakeKYCSvc struct {
 	approveFn           func(ctx context.Context, verificationID, propertyID, reviewerID uuid.UUID, actor string) (*domain.KYCVerification, error)
 	rejectFn            func(ctx context.Context, verificationID, propertyID, reviewerID uuid.UUID, reason, actor string) (*domain.KYCVerification, error)
 	processDigiLockerFn func(ctx context.Context, verificationIDStr, cfRefID, eventType, status, actor string) (*domain.KYCVerification, error)
+	canTenantPayFn      func(ctx context.Context, tenantID uuid.UUID) (bool, error)
 }
 
 func (f *fakeKYCSvc) RecordConsent(ctx context.Context, tenantID uuid.UUID, purpose, version, text, ip, ua, actor string) (*domain.KYCConsent, error) {
@@ -168,8 +169,14 @@ func (f *fakeKYCSvc) PollDigiLockerStatus(ctx context.Context, tenantID uuid.UUI
 	}, nil
 }
 func (f *fakeKYCSvc) CanTenantPay(ctx context.Context, tenantID uuid.UUID) (bool, error) {
+	if f.canTenantPayFn != nil {
+		return f.canTenantPayFn(ctx, tenantID)
+	}
 	ver, _, err := f.GetStatus(ctx, tenantID)
-	if err != nil || ver == nil {
+	if err != nil {
+		return false, err
+	}
+	if ver == nil {
 		return false, nil
 	}
 	return ver.Status == domain.KYCStatusVerified, nil
@@ -1234,12 +1241,21 @@ func TestTenantPayable_MinorGate(t *testing.T) {
 		},
 	}
 
+	assertPayable := func(handler *Handlers, tenant *domain.Tenant) bool {
+		t.Helper()
+		ok, _, err := handler.tenantPayability(context.Background(), tenant)
+		if err != nil {
+			t.Fatalf("unexpected eligibility infrastructure error: %v", err)
+		}
+		return ok
+	}
+
 	// Minor without guardian consent: BLOCKED
 	minorNoConsent := &domain.Tenant{
 		Status:       domain.TenantStatusActive,
 		MajorityDate: &futureMajority,
 	}
-	if h.tenantPayable(context.Background(), minorNoConsent) {
+	if assertPayable(h, minorNoConsent) {
 		t.Fatalf("expected minor without guardian consent to be blocked")
 	}
 
@@ -1251,7 +1267,7 @@ func TestTenantPayable_MinorGate(t *testing.T) {
 		GuardianConsentVerifiedAt: &now,
 		GuardianConsentMethod:     &otpMethod,
 	}
-	if !h.tenantPayable(context.Background(), minorWithConsent) {
+	if !assertPayable(h, minorWithConsent) {
 		t.Fatalf("expected minor with guardian consent to be payable")
 	}
 
@@ -1263,7 +1279,7 @@ func TestTenantPayable_MinorGate(t *testing.T) {
 		GuardianConsentVerifiedAt: &now,
 		GuardianConsentMethod:     &dglMethod,
 	}
-	if !h.tenantPayable(context.Background(), minorWithDGLConsent) {
+	if !assertPayable(h, minorWithDGLConsent) {
 		t.Fatalf("expected minor with DigiLocker guardian consent to be payable")
 	}
 
@@ -1275,7 +1291,7 @@ func TestTenantPayable_MinorGate(t *testing.T) {
 		GuardianConsentVerifiedAt: &now,
 		GuardianKYCReferenceID:    &dglRef,
 	}
-	if !h.tenantPayable(context.Background(), minorWithRefID) {
+	if !assertPayable(h, minorWithRefID) {
 		t.Fatalf("expected minor with DigiLocker reference ID to be payable")
 	}
 
@@ -1287,7 +1303,7 @@ func TestTenantPayable_MinorGate(t *testing.T) {
 		GuardianConsentVerifiedAt: &now,
 		GuardianKYCReferenceID:    &manualRef,
 	}
-	if !h.tenantPayable(context.Background(), minorWithApprovedManual) {
+	if !assertPayable(h, minorWithApprovedManual) {
 		t.Fatalf("expected minor with reviewer-approved manual guardian evidence to be payable")
 	}
 
@@ -1299,7 +1315,7 @@ func TestTenantPayable_MinorGate(t *testing.T) {
 		GuardianConsentVerifiedAt: nil,
 		GuardianKYCReferenceID:    &pendingOTPRef,
 	}
-	if h.tenantPayable(context.Background(), minorWithPendingOTP) {
+	if assertPayable(h, minorWithPendingOTP) {
 		t.Fatalf("expected minor with unapproved guardian OTP to be blocked")
 	}
 
@@ -1311,7 +1327,7 @@ func TestTenantPayable_MinorGate(t *testing.T) {
 		GuardianConsentVerifiedAt: nil,
 		GuardianConsentMethod:     &manualMethod,
 	}
-	if h.tenantPayable(context.Background(), minorWithManualConsent) {
+	if assertPayable(h, minorWithManualConsent) {
 		t.Fatalf("expected minor with unapproved manual attested consent to be blocked")
 	}
 
@@ -1320,7 +1336,7 @@ func TestTenantPayable_MinorGate(t *testing.T) {
 		Status:       domain.TenantStatusActive,
 		MajorityDate: &pastMajority,
 	}
-	if !h.tenantPayable(context.Background(), adult) {
+	if !assertPayable(h, adult) {
 		t.Fatalf("expected adult to be payable")
 	}
 
@@ -1328,7 +1344,7 @@ func TestTenantPayable_MinorGate(t *testing.T) {
 	nilMajorityTenant := &domain.Tenant{
 		Status: domain.TenantStatusActive,
 	}
-	if h.tenantPayable(context.Background(), nilMajorityTenant) {
+	if assertPayable(h, nilMajorityTenant) {
 		t.Fatalf("expected tenant with nil majority date (unknown age) to be blocked from payment")
 	}
 
@@ -1345,14 +1361,14 @@ func TestTenantPayable_MinorGate(t *testing.T) {
 			},
 		},
 	}
-	if hUnverified.tenantPayable(context.Background(), adult) {
+	if assertPayable(hUnverified, adult) {
 		t.Fatalf("expected adult with unverified KYC to be blocked from payment")
 	}
 
 	// KYC service unconfigured: BLOCKED (fail-closed)
 	hNilKYC := &Handlers{}
-	if hNilKYC.tenantPayable(context.Background(), adult) {
-		t.Fatalf("expected adult to be blocked when KYC service is nil")
+	if ok, reason, err := hNilKYC.tenantPayability(context.Background(), adult); err == nil || ok || reason != "TEMPORARILY_UNAVAILABLE" {
+		t.Fatalf("expected unavailable KYC service to return a retryable infrastructure error, got ok=%v reason=%q err=%v", ok, reason, err)
 	}
 }
 
@@ -1425,6 +1441,33 @@ func TestCashfreeKYCWebhook_DoesNotAcknowledgeWhenServiceIsUnavailable(t *testin
 
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when KYC service is unavailable, got %d (body: %s)", w.Code, w.Body.String())
+	}
+}
+
+func TestCashfreeKYCWebhook_DoesNotAcknowledgeOCRCallbackOnRepositoryFailure(t *testing.T) {
+	secret := "test_webhook_secret_key_12345"
+	dbErr := errors.New("database connection reset")
+	svc := &fakeKYCSvc{
+		vendorRefFn: func(context.Context, string) (*domain.KYCVerification, error) {
+			return nil, dbErr
+		},
+	}
+	r := kycTestTenantRouter(svc, secret)
+	body := `{"reference_id":"777888","status":"SUCCESS","document_type":"aadhaar"}`
+	ts := fmt.Sprintf("%d", time.Now().Unix())
+
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree/kyc", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-webhook-timestamp", ts)
+	req.Header.Set("x-webhook-signature", signTestHMAC(secret, ts+body))
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 so Cashfree can retry after repository failure, got %d (body: %s)", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), dbErr.Error()) {
+		t.Fatal("webhook response leaked repository error details")
 	}
 }
 

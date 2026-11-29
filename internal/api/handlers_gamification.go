@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -495,8 +496,13 @@ func (h *Handlers) ManagerSubmitInspection(c *gin.Context) {
 	items := make([]domain.InspectionItem, len(body.Items))
 	for i, it := range body.Items {
 		var photoBytes []byte
-		if it.PhotoBase64 != "" {
-			photoBytes, _ = base64.StdEncoding.DecodeString(it.PhotoBase64)
+		if trimmed := strings.TrimSpace(it.PhotoBase64); trimmed != "" {
+			decoded, err := base64.StdEncoding.DecodeString(trimmed)
+			if err != nil {
+				respondErr(c, clientErr(http.StatusBadRequest, fmt.Sprintf("invalid photo_base64 for item %q", it.ItemKey)))
+				return
+			}
+			photoBytes = decoded
 		}
 		items[i] = domain.InspectionItem{
 			ItemKey:     it.ItemKey,

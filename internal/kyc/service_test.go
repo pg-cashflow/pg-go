@@ -52,33 +52,35 @@ func TestGetStatusRejectsExpiredVerificationWithoutExpiryJob(t *testing.T) {
 }
 
 type fakeRepo struct {
-	consent                 *domain.KYCConsent
-	verification            *domain.KYCVerification
-	latestVerif             *domain.KYCVerification
-	auditLogs               []domain.KYCAuditLog
-	tenantName              string
-	attestedPhoto           []byte
-	docBytes                []byte
-	docContentType          string
-	lockAcquired            *bool
-	lockAcquireErr          error
-	lockReleaseErr          error
-	releasedLockIDs         []uuid.UUID
-	updateVendorRefErr      error
-	updateVendorRefAttempts int
-	recordConsentFn         func(c *domain.KYCConsent) error
-	initiateVTxFn           func() (*domain.KYCVerification, error)
-	completeVTxFn           func(id uuid.UUID) (*domain.KYCVerification, error)
-	failVTxFn               func(id uuid.UUID, reason string) error
-	clearDupFn              func(id uuid.UUID, reason string) error
-	recordFailureAndCountFn func(reasonCode string) (int, error)
-	otpAttemptCount         int
-	countAndRecordOTPFn     func(maxAllowed int) (int, error)
-	initialVendorRefID      string
-	getByVendorRefErr       error
-	getByCFRefErr           error
-	altVerificationByCF     *domain.KYCVerification
-	submitManualReviewCalls int
+	consent                  *domain.KYCConsent
+	verification             *domain.KYCVerification
+	latestVerif              *domain.KYCVerification
+	auditLogs                []domain.KYCAuditLog
+	tenantName               string
+	attestedPhoto            []byte
+	docBytes                 []byte
+	docContentType           string
+	lockAcquired             *bool
+	lockAcquireErr           error
+	lockReleaseErr           error
+	releasedLockIDs          []uuid.UUID
+	updateVendorRefErr       error
+	updateVendorRefAttempts  int
+	recordConsentFn          func(c *domain.KYCConsent) error
+	initiateVTxFn            func() (*domain.KYCVerification, error)
+	completeVTxFn            func(id uuid.UUID) (*domain.KYCVerification, error)
+	failVTxFn                func(id uuid.UUID, reason string) error
+	clearDupFn               func(id uuid.UUID, reason string) error
+	recordFailureAndCountFn  func(reasonCode string) (int, error)
+	otpAttemptCount          int
+	countAndRecordOTPFn      func(maxAllowed int) (int, error)
+	initialVendorRefID       string
+	getByVendorRefErr        error
+	getActiveVerificationErr error
+	getActiveConsentErr      error
+	getByCFRefErr            error
+	altVerificationByCF      *domain.KYCVerification
+	submitManualReviewCalls  int
 }
 
 func (f *fakeRepo) RecordConsent(_ context.Context, c *domain.KYCConsent, _ string) error {
@@ -90,6 +92,9 @@ func (f *fakeRepo) RecordConsent(_ context.Context, c *domain.KYCConsent, _ stri
 	return nil
 }
 func (f *fakeRepo) GetActiveConsentByTenant(_ context.Context, _ uuid.UUID) (*domain.KYCConsent, error) {
+	if f.getActiveConsentErr != nil {
+		return nil, f.getActiveConsentErr
+	}
 	if f.consent == nil {
 		return nil, domain.ErrVerificationNotFound
 	}
@@ -185,6 +190,9 @@ func (f *fakeRepo) MarkRequestUnknownTx(_ context.Context, id uuid.UUID, reason,
 	return nil
 }
 func (f *fakeRepo) GetActiveVerificationByTenant(_ context.Context, _ uuid.UUID) (*domain.KYCVerification, error) {
+	if f.getActiveVerificationErr != nil {
+		return nil, f.getActiveVerificationErr
+	}
 	if f.verification == nil {
 		return nil, domain.ErrVerificationNotFound
 	}
@@ -1473,6 +1481,40 @@ func TestInitiateDigiLockerVerification_MissingConsent_FailsClosed(t *testing.T)
 	}
 }
 
+func TestInitiateDigiLockerVerification_ConsentRepositoryFailureIsNotMissingConsent(t *testing.T) {
+	dbErr := errors.New("database connection unavailable")
+	repo := &fakeRepo{getActiveConsentErr: dbErr}
+	svc := newTestService(repo, &fakeCashfree{})
+
+	_, _, err := svc.InitiateDigiLockerVerification(context.Background(), uuid.New(), "https://app.test/kyc/return", "signup", "system:test")
+	if err == nil {
+		t.Fatal("expected consent repository error")
+	}
+	if errors.Is(err, kycsvc.ErrNoActiveConsent) {
+		t.Fatalf("database error was mislabeled as missing consent: %v", err)
+	}
+	if !errors.Is(err, dbErr) {
+		t.Fatalf("expected wrapped database error, got %v", err)
+	}
+}
+
+func TestPollDigiLockerStatus_PreservesRepositoryFailure(t *testing.T) {
+	dbErr := errors.New("database read timeout")
+	repo := &fakeRepo{getActiveVerificationErr: dbErr}
+	svc := newTestService(repo, &fakeCashfree{})
+
+	_, err := svc.PollDigiLockerStatus(context.Background(), uuid.New(), "tenant:test")
+	if err == nil {
+		t.Fatal("expected verification repository error")
+	}
+	if errors.Is(err, domain.ErrVerificationNotFound) {
+		t.Fatalf("database error was mislabeled as verification not found: %v", err)
+	}
+	if !errors.Is(err, dbErr) {
+		t.Fatalf("expected wrapped database error, got %v", err)
+	}
+}
+
 func TestInitiateDigiLockerVerification_AmbiguousTimeout_SetsRequestUnknown(t *testing.T) {
 	tenantID := uuid.New()
 	consentID := uuid.New()
@@ -1806,6 +1848,20 @@ func TestCanTenantPay_GatingMatrix(t *testing.T) {
 			t.Fatalf("expected manual-review tenant blocked from paying, got canPay=%v, err=%v", canPay, err)
 		}
 	})
+}
+
+func TestCanTenantPay_PropagatesRepositoryFailures(t *testing.T) {
+	dbErr := errors.New("database unavailable")
+	repo := &fakeRepo{getActiveVerificationErr: dbErr}
+	svc := newTestService(repo, &fakeCashfree{})
+
+	canPay, err := svc.CanTenantPay(context.Background(), uuid.New())
+	if canPay {
+		t.Fatal("payment eligibility must fail closed when the repository is unavailable")
+	}
+	if !errors.Is(err, dbErr) {
+		t.Fatalf("expected wrapped repository error, got %v", err)
+	}
 }
 
 func TestProcessDigiLockerCallback_CorrelationAndErrorSafety(t *testing.T) {

@@ -123,8 +123,9 @@ type Config struct {
 	// the reaper transitions it to 'expired'. Typically 365.
 	VerificationValidityDays int
 
-	// DigiLockerVerifyAccountPreflight enables the optional Cashfree POST /digilocker/verify-account
-	// preflight check when user_flow == "signup" (default false until sandbox confirmed).
+	// DigiLockerVerifyAccountPreflight enables Cashfree's optional account preflight for signup.
+	// Keep false: the current initiation API does not accept an explicit DigiLocker mobile number,
+	// which Cashfree requires. Do not infer the number from a tenant profile.
 	DigiLockerVerifyAccountPreflight bool
 }
 
@@ -992,7 +993,13 @@ func (s *Service) InitiateDigiLockerVerification(ctx context.Context, tenantID u
 		return nil, "", errors.New("kyc service: cashfree client unconfigured")
 	}
 	consent, err := s.repo.GetActiveConsentByTenant(ctx, tenantID)
-	if err != nil || consent == nil || !consent.IsActive() {
+	if errors.Is(err, domain.ErrVerificationNotFound) {
+		return nil, "", ErrNoActiveConsent
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("kyc service: get consent for digilocker: %w", err)
+	}
+	if consent == nil || !consent.IsActive() {
 		return nil, "", ErrNoActiveConsent
 	}
 
@@ -1238,7 +1245,13 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 // PollDigiLockerStatus checks the live status of an in-flight DigiLocker session.
 func (s *Service) PollDigiLockerStatus(ctx context.Context, tenantID uuid.UUID, actor string) (*domain.KYCVerification, error) {
 	v, err := s.repo.GetActiveVerificationByTenant(ctx, tenantID)
-	if err != nil || v == nil {
+	if errors.Is(err, domain.ErrVerificationNotFound) {
+		return nil, domain.ErrVerificationNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("kyc service: load active verification for digilocker poll: %w", err)
+	}
+	if v == nil {
 		return nil, domain.ErrVerificationNotFound
 	}
 	if (v.Status != domain.KYCStatusPending && v.Status != domain.KYCStatusRequestUnknown) || v.Method != domain.KYCMethodDigiLocker {
@@ -1268,7 +1281,13 @@ func (s *Service) PollDigiLockerStatus(ctx context.Context, tenantID uuid.UUID, 
 // CanTenantPay determines if the tenant can make rent payments under the current KYC state and property policy.
 func (s *Service) CanTenantPay(ctx context.Context, tenantID uuid.UUID) (bool, error) {
 	v, err := s.repo.GetActiveVerificationByTenant(ctx, tenantID)
-	if err != nil || v == nil {
+	if errors.Is(err, domain.ErrVerificationNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("kyc service: check tenant payment eligibility: %w", err)
+	}
+	if v == nil {
 		return false, nil
 	}
 	if v.IsValid(time.Now().UTC()) {

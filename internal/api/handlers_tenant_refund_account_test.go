@@ -28,6 +28,12 @@ func (m *mockBankVerifier) VerifyBankAccountSync(_ context.Context, _ cashfree.B
 	return m.res, m.err
 }
 
+func verifiedTenantKYCSvc() *fakeKYCSvc {
+	return &fakeKYCSvc{statusFn: func(_ context.Context, _ uuid.UUID) (*domain.KYCVerification, *domain.KYCConsent, error) {
+		return &domain.KYCVerification{Status: domain.KYCStatusVerified}, nil, nil
+	}}
+}
+
 func TestTenantRegisterRefundAccount_Validation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tenantID := uuid.New()
@@ -83,6 +89,7 @@ func TestTenantRegisterRefundAccount_BankResponses(t *testing.T) {
 
 		h := &Handlers{
 			Deps: Deps{
+				KYCSvc:       verifiedTenantKYCSvc(),
 				BankVerifier: mockVer,
 			},
 		}
@@ -128,6 +135,7 @@ func TestTenantRegisterRefundAccount_BankResponses(t *testing.T) {
 
 		h := &Handlers{
 			Deps: Deps{
+				KYCSvc:       verifiedTenantKYCSvc(),
 				BankVerifier: mockVer,
 			},
 		}
@@ -268,7 +276,7 @@ func TestTenantRegisterRefundAccount_GatewayStatusCodes(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			mockVer := &mockBankVerifier{res: tc.res}
-			h := &Handlers{Deps: Deps{BankVerifier: mockVer}}
+			h := &Handlers{Deps: Deps{KYCSvc: verifiedTenantKYCSvc(), BankVerifier: mockVer}}
 
 			r := gin.New()
 			r.POST("/tenant/refund-account", func(c *gin.Context) {
@@ -309,7 +317,7 @@ func TestTenantRegisterRefundAccount_Sanitized502(t *testing.T) {
 	mockVer := &mockBankVerifier{
 		err: errors.New("dial tcp 10.0.0.1:443: connect: connection refused to https://api.cashfree.com/verification"),
 	}
-	h := &Handlers{Deps: Deps{BankVerifier: mockVer}}
+	h := &Handlers{Deps: Deps{KYCSvc: verifiedTenantKYCSvc(), BankVerifier: mockVer}}
 
 	r := gin.New()
 	r.POST("/tenant/refund-account", func(c *gin.Context) {
@@ -336,6 +344,50 @@ func TestTenantRegisterRefundAccount_Sanitized502(t *testing.T) {
 	bodyStr := w.Body.String()
 	if strings.Contains(bodyStr, "https://api.cashfree.com") || strings.Contains(bodyStr, "dial tcp") {
 		t.Fatalf("502 response leaked internal error details: %s", bodyStr)
+	}
+}
+
+func TestTenantRegisterRefundAccount_KYCServiceUnavailable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := &Handlers{}
+	r := gin.New()
+	r.POST("/tenant/refund-account", func(c *gin.Context) {
+		c.Set(auth.ContextTenantKey, &domain.Tenant{ID: uuid.New(), PropertyID: uuid.New(), Name: "Test Tenant"})
+		h.TenantRegisterRefundAccount(c)
+	})
+	body, _ := json.Marshal(map[string]string{"account_number": "1234567890", "ifsc": "HDFC0001234"})
+	req := httptest.NewRequest(http.MethodPost, "/tenant/refund-account", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when KYC service is unavailable, got %d: %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Retry-After") != "3" {
+		t.Fatalf("expected Retry-After 3, got %q", w.Header().Get("Retry-After"))
+	}
+}
+
+func TestTenantRegisterRefundAccount_KYCStatusLookupUnavailable(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := &Handlers{Deps: Deps{KYCSvc: &fakeKYCSvc{statusFn: func(_ context.Context, _ uuid.UUID) (*domain.KYCVerification, *domain.KYCConsent, error) {
+		return nil, nil, errors.New("database unavailable")
+	}}}}
+	r := gin.New()
+	r.POST("/tenant/refund-account", func(c *gin.Context) {
+		c.Set(auth.ContextTenantKey, &domain.Tenant{ID: uuid.New(), PropertyID: uuid.New(), Name: "Test Tenant"})
+		h.TenantRegisterRefundAccount(c)
+	})
+	body, _ := json.Marshal(map[string]string{"account_number": "1234567890", "ifsc": "HDFC0001234"})
+	req := httptest.NewRequest(http.MethodPost, "/tenant/refund-account", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when KYC lookup fails, got %d: %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Retry-After") != "3" {
+		t.Fatalf("expected Retry-After 3, got %q", w.Header().Get("Retry-After"))
 	}
 }
 

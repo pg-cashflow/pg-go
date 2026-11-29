@@ -682,3 +682,26 @@ func TestTenantDuePay_TypedAvailabilityStatus(t *testing.T) {
 		t.Fatalf("expected Payable=false AvailabilityStatus=AGE_VERIFICATION_REQUIRED, got %+v", resp)
 	}
 }
+
+func TestTenantDuePay_KYCRepositoryFailureReturnsRetryableServiceError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	pastMajority := time.Now().UTC().Add(-365 * 24 * time.Hour)
+	tenant := &domain.Tenant{ID: uuid.New(), PropertyID: uuid.New(), Status: domain.TenantStatusActive, MajorityDate: &pastMajority}
+	h := &Handlers{Deps: Deps{KYCSvc: &fakeKYCSvc{statusFn: func(context.Context, uuid.UUID) (*domain.KYCVerification, *domain.KYCConsent, error) {
+		return nil, nil, errors.New("database unavailable")
+	}}}}
+	r := gin.New()
+	r.GET("/tenant/dues/:id/pay", func(c *gin.Context) {
+		c.Set(auth.ContextTenantKey, tenant)
+		h.TenantDuePay(c)
+	})
+	req := httptest.NewRequest(http.MethodGet, "/tenant/dues/"+uuid.NewString()+"/pay", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected HTTP 503 for KYC repository failure, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") != "3" {
+		t.Fatalf("expected Retry-After 3, got %q", rec.Header().Get("Retry-After"))
+	}
+}

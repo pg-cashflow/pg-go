@@ -1,17 +1,17 @@
 # ADR-030: Background Jobs Connect as `pgapp_worker` With a Startup Role Guard
 
-**Status:** Proposed
-**Date:** 2026-10-14
+**Status:** Accepted (two-pool separation active; grant narrowing pending live PostgreSQL verification)
+**Date:** 2026-10-14 (updated 2026-11-28)
 **Deciders:** Sasi (owner/engineer)
-**Builds on:** ADR-018, ADR-020, ADR-029, migrations 058, 065, 069
+**Builds on:** ADR-018, ADR-020, ADR-029, migrations 058, 065, 069, 138
 
 ## Context
 
 - Migration 069 creates `pgapp_worker` "for background tasks and webhooks".
-- No Go code connects as it. All 9 recurring jobs call `postgres.NewPool(ctx, cfg.DatabaseMaintURL)`.
-- Only `cmd/server` runs `ValidateStartupRoles`. A job started in production with a superuser or table-owner URL would run without any check.
-- `pgapp_worker` and `pgapp_maint` have the same grants and the same RLS policies today (065:15 and 069:32-39, 82, 109). Both lack `UPDATE`/`DELETE` on the ledger tables.
-- `DATABASE_MAINT_URL` falls back to `DATABASE_URL` (`config.go:85`), so a missing variable silently reuses the app role.
+- Standalone job entrypoints (`cmd/*`) now connect via `cfg.DatabaseWorkerURL` and call `postgres.ValidateWorkerRole`. There are **11 standalone command entrypoints** invoking `ValidateWorkerRole`: `billing-cycle`, `cashfree-poll`, `daily-rollup`, `financial-summary`, `gamification-cycle`, `join-pending-expiry`, `kpi-snapshot`, `kyc-expiry`, `reminder`, `slot-invite-expiry`, and `waitlist-offer-expiry` (earlier notes referred to 9 recurring jobs before `cashfree-poll` and `join-pending-expiry` / `waitlist-offer-expiry` were added).
+- Embedded API-owned background jobs inside `cmd/server` intentionally use `maintPool` (`pgapp_maint`), while API requests use `pgapp_app`.
+- Only `cmd/server` runs `ValidateStartupRoles`; standalone jobs run `ValidateWorkerRole`.
+- Migration 138 prevents passive inheritance of `pgapp_app` privileges while retaining explicit `SET ROLE` capability, though `pgapp_worker` still inherits broad table grants from migration 069.
 
 ## Decision
 

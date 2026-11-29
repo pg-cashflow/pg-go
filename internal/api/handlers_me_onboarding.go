@@ -26,8 +26,13 @@ func (h *Handlers) MeOnboarding(c *gin.Context) {
 	kycVerified := false   // true only once UIDAI Aadhaar verification itself completed
 	kycGatePassed := false // true once the tenant has done their part (includes pending_manual_review)
 	if claims.TenantID != nil {
-		kycVerified = h.IsKYCVerified(c.Request.Context(), *claims.TenantID)
-		kycGatePassed = h.KYCOnboardingGatePassed(c.Request.Context(), *claims.TenantID)
+		var statusErr error
+		kycVerified, kycGatePassed, statusErr = h.KYCOnboardingGateState(c.Request.Context(), *claims.TenantID)
+		if statusErr != nil {
+			c.Header("Retry-After", "3")
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "KYC status temporarily unavailable"})
+			return
+		}
 	}
 	state, err := h.Joins.BuildOnboardingState(c.Request.Context(), user, kycVerified, kycGatePassed)
 	if err != nil {

@@ -95,21 +95,30 @@ func (h *Handlers) TenantRegisterRefundAccount(c *gin.Context) {
 		return
 	}
 
-	// Gate: Require verified KYC prior to registering refund bank account
-	if h.KYCSvc != nil && !h.IsKYCVerified(c.Request.Context(), t.ID) {
+	// Registering a refund destination is a sensitive financial operation. KYC
+	// must be configured, verified, and readable before the bank provider is called.
+	if h.KYCSvc == nil {
+		c.Header("Retry-After", "3")
+		apierr.Abort(c, http.StatusServiceUnavailable, "KYC verification is temporarily unavailable", apierr.Code("service.unavailable"))
+		return
+	}
+	ver, _, kycErr := h.KYCSvc.GetStatus(c.Request.Context(), t.ID)
+	if kycErr != nil {
+		c.Header("Retry-After", "3")
+		apierr.Abort(c, http.StatusServiceUnavailable, "KYC status is temporarily unavailable", apierr.Code("service.unavailable"))
+		return
+	}
+	if ver == nil || ver.Status != domain.KYCStatusVerified {
 		apierr.RespondClientErr(c, http.StatusForbidden, "kyc verification required before registering refund bank account", apierr.CodeAuthForbidden)
 		return
 	}
 
-	// Gate: the bank-name match below compares against the profile name, which the
+	// The bank-name match below compares against the profile name, which the
 	// owner can edit after KYC. A KYC record that already flagged a profile/Aadhaar
 	// name mismatch cannot vouch for that name, so route the tenant to manual review.
-	if h.KYCSvc != nil {
-		ver, _, kycErr := h.KYCSvc.GetStatus(c.Request.Context(), t.ID)
-		if kycErr != nil || ver == nil || ver.NameMismatch {
-			apierr.RespondClientErr(c, http.StatusForbidden, "identity name mismatch: refund account needs owner review", apierr.CodeAuthForbidden)
-			return
-		}
+	if ver.NameMismatch {
+		apierr.RespondClientErr(c, http.StatusForbidden, "identity name mismatch: refund account needs owner review", apierr.CodeAuthForbidden)
+		return
 	}
 
 	var verifier BankAccountVerifier

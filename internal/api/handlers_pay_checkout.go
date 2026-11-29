@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/pg-cashflow/pg-go/internal/apierr"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/collector"
 	"github.com/pg-cashflow/pg-go/internal/domain"
@@ -170,7 +171,11 @@ func (h *Handlers) TenantDuePay(c *gin.Context) {
 	if t == nil {
 		return
 	}
-	if ok, reason := h.tenantPayability(c.Request.Context(), t); !ok {
+	if ok, reason, eligibilityErr := h.tenantPayability(c.Request.Context(), t); eligibilityErr != nil {
+		c.Header("Retry-After", "3")
+		apierr.Abort(c, http.StatusServiceUnavailable, "KYC eligibility is temporarily unavailable", apierr.Code("service.unavailable"))
+		return
+	} else if !ok {
 		c.JSON(http.StatusOK, domain.PayIntent{
 			Mode:               domain.PaymentModeManual,
 			Payable:            false,
@@ -460,7 +465,11 @@ func (h *Handlers) TenantDuePayBatch(c *gin.Context) {
 	if t == nil {
 		return
 	}
-	if ok, reason := h.tenantPayability(c.Request.Context(), t); !ok {
+	if ok, reason, eligibilityErr := h.tenantPayability(c.Request.Context(), t); eligibilityErr != nil {
+		c.Header("Retry-After", "3")
+		apierr.Abort(c, http.StatusServiceUnavailable, "KYC eligibility is temporarily unavailable", apierr.Code("service.unavailable"))
+		return
+	} else if !ok {
 		c.JSON(http.StatusOK, domain.PayIntent{
 			Mode:               domain.PaymentModeManual,
 			Payable:            false,

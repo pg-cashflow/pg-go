@@ -22,11 +22,13 @@ import (
 //  4. GetDigiLockerAadhaar - GET /digilocker/document/AADHAAR after AUTHENTICATED.
 //
 // Provider Architecture Note (KYC-CF-01):
-// Cashfree documentation references a "Verify Account" preflight check
-// (POST /digilocker/verify-account) prior to URL generation. This integration
-// supports that preflight behind CASHFREE_KYC_DIGILOCKER_VERIFY_ACCOUNT_PREFLIGHT
-// (default false pending Cashfree sandbox verification of response statuses and
-// merchant entitlement requirements for user_flow=signup).
+// Cashfree's Verify Account endpoint requires an explicit mobile_number or
+// aadhaar_number. This integration accepts only an explicitly supplied mobile
+// number; it never infers one from a tenant profile or sends Aadhaar for a
+// preflight. The application currently does not collect that identifier in its
+// DigiLocker initiation flow, so CASHFREE_KYC_DIGILOCKER_VERIFY_ACCOUNT_PREFLIGHT
+// must remain disabled until the product flow explicitly supplies one and the
+// behavior is verified in the Cashfree sandbox.
 //
 // Data minimisation: only the fields KYC needs are decoded. Address, care-of and the
 // XML file link are never read, so they cannot be stored or logged by mistake.
@@ -82,8 +84,13 @@ type CreateDigiLockerURLInput struct {
 // VerifyDigiLockerAccountInput is the request for VerifyDigiLockerAccount.
 type VerifyDigiLockerAccountInput struct {
 	VerificationID string
-	MobileNumber   string // optional; never inferred from tenant phone
+	MobileNumber   string // required by Cashfree; must be explicitly supplied, never inferred
 }
+
+const (
+	DigiLockerAccountExists   = "ACCOUNT_EXISTS"
+	DigiLockerAccountNotFound = "ACCOUNT_NOT_FOUND"
+)
 
 // DigiLockerAccountResult is the response from POST /digilocker/verify-account.
 type DigiLockerAccountResult struct {
@@ -98,15 +105,19 @@ func (c *Client) VerifyDigiLockerAccount(ctx context.Context, in VerifyDigiLocke
 		return nil, fmt.Errorf("cashfree: not configured")
 	}
 	in.VerificationID = strings.TrimSpace(in.VerificationID)
+	in.MobileNumber = strings.TrimSpace(in.MobileNumber)
 	if in.VerificationID == "" {
 		return nil, errors.New("cashfree digilocker: verification id is required")
 	}
+	if in.MobileNumber == "" {
+		return nil, errors.New("cashfree digilocker: explicit mobile number is required for verify-account")
+	}
 	body, err := json.Marshal(struct {
 		VerificationID string `json:"verification_id"`
-		MobileNumber   string `json:"mobile_number,omitempty"`
+		MobileNumber   string `json:"mobile_number"`
 	}{
 		VerificationID: in.VerificationID,
-		MobileNumber:   strings.TrimSpace(in.MobileNumber),
+		MobileNumber:   in.MobileNumber,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("cashfree digilocker: encode verify account: %w", err)

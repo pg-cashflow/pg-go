@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
-// SubmitInspection records an inspection with mandatory photo validation on any failed item.
+// SubmitInspection records an inspection and requires a photo or non-empty notes on any failed item.
 func (s *Service) SubmitInspection(ctx context.Context, insp *domain.Inspection) (*domain.Inspection, error) {
 	if len(insp.Items) == 0 {
 		return nil, errors.New("inspection must include at least one checklist item")
@@ -19,13 +20,17 @@ func (s *Service) SubmitInspection(ctx context.Context, insp *domain.Inspection)
 	passedCount := 0
 	for i := range insp.Items {
 		item := &insp.Items[i]
+		item.Notes = strings.TrimSpace(item.Notes)
 		if !item.Passed {
-			// Photo required for failed items
-			if len(item.PhotoBytes) == 0 {
-				return nil, fmt.Errorf("%w: item '%s' failed but has no photo proof", ErrPhotoRequiredOnFail, item.Description)
+			hasPhoto := len(item.PhotoBytes) > 0
+			hasNotes := item.Notes != ""
+			if !hasPhoto && !hasNotes {
+				return nil, fmt.Errorf("%w: item %q (%s) failed without photo or notes", ErrEvidenceRequiredOnFail, item.ItemKey, item.Description)
 			}
-			if _, err := s.blobs.ValidateImage(item.PhotoBytes); err != nil {
-				return nil, fmt.Errorf("invalid photo for '%s': %w", item.Description, err)
+			if hasPhoto {
+				if _, err := s.blobs.ValidateImage(item.PhotoBytes); err != nil {
+					return nil, fmt.Errorf("invalid photo for '%s': %w", item.Description, err)
+				}
 			}
 		} else {
 			passedCount++

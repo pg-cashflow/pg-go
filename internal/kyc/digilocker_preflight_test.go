@@ -27,7 +27,7 @@ func (p *preflightSpyCashfree) VerifyDigiLockerAccount(ctx context.Context, in c
 	return &cashfree.DigiLockerAccountResult{
 		VerificationID: in.VerificationID,
 		ReferenceID:    "ref_preflight_1",
-		Status:         "ACCOUNT_EXISTS",
+		Status:         cashfree.DigiLockerAccountExists,
 	}, nil
 }
 

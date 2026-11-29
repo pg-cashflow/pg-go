@@ -25,14 +25,15 @@ func TestRequireKYCOnboardingPassed(t *testing.T) {
 		status    *domain.KYCVerification
 		statusErr error
 		wantCode  int
+		wantRetry bool
 	}{
-		{"verified passes", false, true, &domain.KYCVerification{Status: domain.KYCStatusVerified}, nil, http.StatusOK},
-		{"pending owner review passes", false, true, &domain.KYCVerification{Status: domain.KYCStatusPendingManualReview}, nil, http.StatusOK},
-		{"expired blocked", false, true, &domain.KYCVerification{Status: domain.KYCStatusExpired}, nil, http.StatusForbidden},
-		{"no verification blocked", false, true, nil, nil, http.StatusForbidden},
-		{"status lookup error blocked", false, true, nil, errors.New("db unavailable"), http.StatusForbidden},
-		{"nil kyc service blocked", true, true, nil, nil, http.StatusForbidden},
-		{"no tenant in context blocked", false, false, &domain.KYCVerification{Status: domain.KYCStatusVerified}, nil, http.StatusForbidden},
+		{"verified passes", false, true, &domain.KYCVerification{Status: domain.KYCStatusVerified}, nil, http.StatusOK, false},
+		{"pending owner review passes", false, true, &domain.KYCVerification{Status: domain.KYCStatusPendingManualReview}, nil, http.StatusOK, false},
+		{"expired blocked", false, true, &domain.KYCVerification{Status: domain.KYCStatusExpired}, nil, http.StatusForbidden, false},
+		{"no verification blocked", false, true, nil, nil, http.StatusForbidden, false},
+		{"status lookup error is retryable", false, true, nil, errors.New("db unavailable"), http.StatusServiceUnavailable, true},
+		{"nil kyc service is unavailable", true, true, nil, nil, http.StatusServiceUnavailable, true},
+		{"no tenant in context blocked", false, false, &domain.KYCVerification{Status: domain.KYCStatusVerified}, nil, http.StatusForbidden, false},
 	}
 
 	for _, tt := range tests {
@@ -66,6 +67,9 @@ func TestRequireKYCOnboardingPassed(t *testing.T) {
 			}
 			if tt.wantCode != http.StatusOK && reached {
 				t.Fatalf("handler ran after the gate denied the request")
+			}
+			if tt.wantRetry && w.Header().Get("Retry-After") != "3" {
+				t.Fatalf("expected Retry-After 3 for transient KYC failure, got %q", w.Header().Get("Retry-After"))
 			}
 		})
 	}
