@@ -420,3 +420,11 @@ type PaymentIntentQuarantineStore interface {
 	CountNeedsReviewByProperty(ctx context.Context, propertyID uuid.UUID) (int, error)
 	ListByProperty(ctx context.Context, propertyID uuid.UUID, status string, limit int) ([]domain.PaymentIntentQuarantine, error)
 }
+
+// PlatformRefundRecoveryService defines platform-ops dead-letter refund recovery operations.
+type PlatformRefundRecoveryService interface {
+	ListDeadLetters(ctx context.Context, filter domain.PlatformRefundDeadLetterFilter) ([]domain.PlatformRefundDeadLetterItem, int, error)
+	GetDeadLetter(ctx context.Context, commandID int64) (*domain.PlatformRefundDeadLetterDetail, error)
+	ReconcileDeadLetter(ctx context.Context, actorID uuid.UUID, commandID int64, req domain.PlatformRefundReconcileRequest) (*domain.PlatformRefundRecoveryResult, error)
+	RequeueDeadLetter(ctx context.Context, actorID uuid.UUID, commandID int64, req domain.PlatformRefundRequeueRequest) (*domain.PlatformRefundRecoveryResult, error)
+}

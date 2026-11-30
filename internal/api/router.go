@@ -138,7 +138,8 @@ type Deps struct {
 	CashfreeKYCWebhookSecret  string
 	CashfreeKYCWebhookSecrets map[string]string
 
-	RefundLocker postgres.RefundOperationLocker
+	RefundLocker           postgres.RefundOperationLocker
+	PlatformRefundRecovery PlatformRefundRecoveryService
 
 	// MetricsSecret is the static token accepted in the X-Metrics-Token header.
 	// REQ-SEC-003: owner JWTs do not authorize /metrics.

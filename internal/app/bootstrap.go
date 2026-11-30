@@ -514,6 +514,12 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 
 	refundApprovalRepo := postgres.NewRefundApprovalRepo(appPool)
+	platformRefundRepo := postgres.NewPlatformRefundRepo(appPool)
+	platformRefundRecoverySvc := finance.NewPlatformRefundRecoveryService(
+		platformRefundRepo,
+		cfCashfreeClient,
+		postgres.NewRefundOperationLock(maintPool),
+	)
 	workerHealth := newWorkerHealthRegistry()
 
 	router := api.NewRouter(api.Deps{
@@ -553,6 +559,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		WebhookAPIVersion:               cfg.WebhookAPIVersion,
 		RefundWindowDays:                cfg.RefundWindowDays,
 		RefundApprovalRepo:              refundApprovalRepo,
+		PlatformRefundRecovery:          platformRefundRecoverySvc,
 		SingleOwnerRefundThresholdPaise: cfg.SingleOwnerRefundThresholdPaise,
 		Pool:                            maintPool,
 		AppPool:                         appPool,

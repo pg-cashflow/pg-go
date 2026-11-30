@@ -87,4 +87,12 @@ func registerPlatformRoutes(platform *gin.RouterGroup, h *Handlers) {
 		payouts.POST("/reconcile-cases/:id/approve", h.PlatformApprovePayoutReconciliationCase)
 		payouts.POST("/reconcile-cases/:id/reject", h.PlatformRejectPayoutReconciliationCase)
 	}
+
+	refunds := platform.Group("/refunds")
+	{
+		refunds.GET("/dead-letters", h.PlatformListRefundDeadLetters)
+		refunds.GET("/dead-letters/:id", h.PlatformGetRefundDeadLetter)
+		refunds.POST("/dead-letters/:id/reconcile", h.PlatformReconcileRefundDeadLetter)
+		refunds.POST("/dead-letters/:id/requeue", h.PlatformRequeueRefundDeadLetter)
+	}
 }

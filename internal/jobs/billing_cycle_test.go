@@ -211,7 +211,8 @@ func TestGenerateMonthlyRentDues(t *testing.T) {
 		ErrOpenDueExists: errOpenDue,
 	}
 
-	report, err := job.GenerateMonthlyRentDues(ctx, time.Now())
+	// Use a mid-month date so month-end catch-up (e.g. Nov 30 -> [30, 31]) does not query stubActiveTenantLister twice.
+	report, err := job.GenerateMonthlyRentDues(ctx, time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC))
 	if err == nil {
 		t.Fatal("expected error due to t3 failure")
 	}
