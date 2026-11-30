@@ -1,3 +1,5 @@
+SET lock_timeout = '5s';
+
 -- Migration 143: one-time requeue constraint + payout reconciliation case events
 -- Phase 3 remediation (Findings 2 & 6).
 
