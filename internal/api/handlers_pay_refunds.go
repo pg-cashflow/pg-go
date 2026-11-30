@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -1003,35 +1004,7 @@ func (h *Handlers) executeResolveReviewRefund(c *gin.Context, pid, uid, paymentI
 		return
 	}
 
-	var orderID string
-	var orderPayload struct {
-		OrderID string `json:"order_id"`
-	}
-	if len(rf.RawPayload) > 0 {
-		_ = json.Unmarshal(rf.RawPayload, &orderPayload)
-		orderID = orderPayload.OrderID
-	}
-	if orderID == "" && h.GatewayPaymentRepo != nil && h.IntentStore != nil {
-		if p, pErr := h.GatewayPaymentRepo.GetByID(ctx, paymentID); pErr == nil && p != nil {
-			if p.CFPaymentID != nil && *p.CFPaymentID != "" {
-				if intent, err := h.IntentStore.GetByCFPaymentID(ctx, *p.CFPaymentID); err == nil && intent != nil {
-					orderID = intent.ProviderOrderID
-				}
-			}
-			if orderID == "" && p.ProviderPaymentID != nil && *p.ProviderPaymentID != "" {
-				if intent, err := h.IntentStore.GetByCFPaymentID(ctx, *p.ProviderPaymentID); err == nil && intent != nil {
-					orderID = intent.ProviderOrderID
-				}
-			}
-		}
-	}
-	var targetRef string
-	if rf.RefundReference != nil && *rf.RefundReference != "" {
-		targetRef = *rf.RefundReference
-	} else if rf.IdempotencyKey != nil {
-		targetRef = *rf.IdempotencyKey
-	}
-
+	orderID, targetRef := h.resolveRefundGatewayRefs(ctx, rf)
 	if orderID == "" || targetRef == "" {
 		slog.Error("refund review resolution missing gateway order_id or reference", "refund_id", rf.ID)
 		c.JSON(http.StatusConflict, gin.H{"error": "gateway details missing; cannot verify provider refund status"})
@@ -1110,6 +1083,169 @@ func (h *Handlers) executeResolveReviewRefund(c *gin.Context, pid, uid, paymentI
 	c.JSON(http.StatusOK, gin.H{
 		"message": "refund resolved successfully",
 		"refund":  rf,
+	})
+}
+
+func (h *Handlers) resolveRefundGatewayRefs(ctx context.Context, rf *domain.GatewayRefund) (orderID, targetRef string) {
+	if rf == nil {
+		return "", ""
+	}
+	var orderPayload struct {
+		OrderID string `json:"order_id"`
+	}
+	if len(rf.RawPayload) > 0 {
+		_ = json.Unmarshal(rf.RawPayload, &orderPayload)
+		orderID = orderPayload.OrderID
+	}
+	if orderID == "" && h.GatewayPaymentRepo != nil && h.IntentStore != nil {
+		if p, pErr := h.GatewayPaymentRepo.GetByID(ctx, rf.PaymentID); pErr == nil && p != nil {
+			if p.CFPaymentID != nil && *p.CFPaymentID != "" {
+				if intent, err := h.IntentStore.GetByCFPaymentID(ctx, *p.CFPaymentID); err == nil && intent != nil {
+					orderID = intent.ProviderOrderID
+				}
+			}
+			if orderID == "" && p.ProviderPaymentID != nil && *p.ProviderPaymentID != "" {
+				if intent, err := h.IntentStore.GetByCFPaymentID(ctx, *p.ProviderPaymentID); err == nil && intent != nil {
+					orderID = intent.ProviderOrderID
+				}
+			}
+		}
+	}
+	if rf.RefundReference != nil && *rf.RefundReference != "" {
+		targetRef = *rf.RefundReference
+	} else if rf.IdempotencyKey != nil {
+		targetRef = *rf.IdempotencyKey
+	}
+	return orderID, targetRef
+}
+
+var validOwnerRefundStatusFilter = map[string]bool{
+	"":                                 true,
+	domain.RefundStatusInitiated:       true,
+	domain.RefundStatusPending:         true,
+	domain.RefundStatusOnHold:          true,
+	domain.RefundStatusNeedsReview:     true,
+	domain.RefundStatusSucceeded:       true,
+	domain.RefundStatusFailed:          true,
+	domain.RefundStatusCancelled:       true,
+}
+
+// OwnerListRefunds handles GET /owner/refunds.
+// Lists gateway refunds scoped strictly to the owner's property, optionally filtered by status.
+func (h *Handlers) OwnerListRefunds(c *gin.Context) {
+	pid, ok := propertyIDFromClaims(c)
+	if !ok {
+		return
+	}
+	if h.GatewayPaymentRepo == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "payment repository unavailable"})
+		return
+	}
+	propRepo, ok := h.GatewayPaymentRepo.(interface {
+		ListRefundsByProperty(ctx context.Context, propertyID uuid.UUID, status string, limit, offset int) ([]domain.GatewayRefund, error)
+	})
+	if !ok {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "property refund listing unavailable"})
+		return
+	}
+
+	statusFilter := strings.ToLower(strings.TrimSpace(c.Query("status")))
+	if !validOwnerRefundStatusFilter[statusFilter] {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid status filter"})
+		return
+	}
+
+	limit := 50
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 && parsed <= 200 {
+			limit = parsed
+		}
+	}
+	offset := 0
+	if rawOffset := strings.TrimSpace(c.Query("offset")); rawOffset != "" {
+		if parsed, err := strconv.Atoi(rawOffset); err == nil && parsed >= 0 {
+			offset = parsed
+		}
+	}
+
+	list, err := propRepo.ListRefundsByProperty(c.Request.Context(), pid, statusFilter, limit, offset)
+	if err != nil {
+		slog.Error("failed listing property refunds", "property_id", pid, "err", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list refunds"})
+		return
+	}
+	if list == nil {
+		list = []domain.GatewayRefund{}
+	}
+	for i := range list {
+		list[i].RawPayload = nil
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"refunds": list,
+		"count":   len(list),
+		"limit":   limit,
+		"offset":  offset,
+	})
+}
+
+// OwnerCheckRefundProviderStatus handles GET /owner/payments/:id/refunds/:refund_id/provider-status.
+// Read-only Cashfree status fetch so an operator can inspect live provider state before resolving needs_review.
+func (h *Handlers) OwnerCheckRefundProviderStatus(c *gin.Context) {
+	pid, ok := propertyIDFromClaims(c)
+	if !ok {
+		return
+	}
+	paymentID, ok := ParseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	refundID, ok := ParseUUIDParam(c, "refund_id")
+	if !ok {
+		return
+	}
+	if h.GatewayPaymentRepo == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "payment repository unavailable"})
+		return
+	}
+	if h.CashfreeClient == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gateway client unavailable"})
+		return
+	}
+
+	ctx := c.Request.Context()
+	rf, err := h.GatewayPaymentRepo.GetRefundByID(ctx, refundID)
+	if err != nil || rf == nil || rf.PaymentID != paymentID || rf.PropertyID != pid {
+		c.JSON(http.StatusNotFound, gin.H{"error": "refund not found"})
+		return
+	}
+
+	orderID, targetRef := h.resolveRefundGatewayRefs(ctx, rf)
+	if orderID == "" || targetRef == "" {
+		c.JSON(http.StatusConflict, gin.H{"error": "gateway details missing; cannot verify provider refund status"})
+		return
+	}
+
+	cfResp, fetchErr := h.CashfreeClient.FetchRefundStatus(ctx, orderID, targetRef)
+	if fetchErr != nil {
+		slog.Error("gateway fetch refund status error", "error", fetchErr, "refund_id", rf.ID)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "failed fetching gateway refund status"})
+		return
+	}
+	if err := cashfree.ValidateRefundResponse(orderID, targetRef, rf.AmountPaise, cfResp); err != nil {
+		slog.Error("gateway refund response validation failed", "error", err, "refund_id", rf.ID)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "gateway refund validation failed: " + err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"refund_id":          rf.ID,
+		"payment_id":         rf.PaymentID,
+		"local_status":       rf.Status,
+		"provider_status":    strings.ToUpper(strings.TrimSpace(cfResp.RefundStatus)),
+		"provider_refund_id": cfResp.CFRefundID,
+		"refund_reference":   targetRef,
+		"order_id":           orderID,
 	})
 }
 

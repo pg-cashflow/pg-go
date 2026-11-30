@@ -247,6 +247,24 @@ func (m *mockRefundPaymentRepo) ListRefundsByPayment(ctx context.Context, paymen
 	}
 	return out, nil
 }
+func (m *mockRefundPaymentRepo) ListRefundsByProperty(ctx context.Context, propertyID uuid.UUID, status string, limit, offset int) ([]domain.GatewayRefund, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []domain.GatewayRefund
+	for _, r := range m.refunds {
+		if r.PropertyID == propertyID && (status == "" || r.Status == status) {
+			out = append(out, *r)
+		}
+	}
+	if offset >= len(out) {
+		return nil, nil
+	}
+	end := offset + limit
+	if end > len(out) {
+		end = len(out)
+	}
+	return out[offset:end], nil
+}
 func (m *mockRefundPaymentRepo) CreateOrUpdateRefund(ctx context.Context, ref *domain.GatewayRefund) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -3234,6 +3252,132 @@ func TestOwnerResolveReviewRefund_UnitScenarios(t *testing.T) {
 		h.OwnerResolveReviewRefund(c2)
 		if w2.Code != http.StatusOK {
 			t.Fatalf("expected 200 OK when provider confirms SUCCESS, got %d: %s", w2.Code, w2.Body.String())
+		}
+	})
+}
+
+func TestOwnerListRefunds_And_CheckProviderStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	propA := uuid.New()
+	propB := uuid.New()
+	ownerID := uuid.New()
+	paymentA := uuid.New()
+	paymentB := uuid.New()
+
+	repo := newMockRefundPaymentRepo()
+	rfRefA := "ref_a_1"
+	rfA := &domain.GatewayRefund{
+		ID:              uuid.New(),
+		PaymentID:       paymentA,
+		PropertyID:      propA,
+		Provider:        "cashfree",
+		RefundReference: &rfRefA,
+		AmountPaise:     12000,
+		Status:          domain.RefundStatusNeedsReview,
+		Source:          "owner",
+		Reason:          "review needed",
+		RawPayload:      []byte(`{"order_id":"ord_a_1","secret":"redact_me"}`),
+	}
+	rfB := &domain.GatewayRefund{
+		ID:          uuid.New(),
+		PaymentID:   paymentB,
+		PropertyID:  propB,
+		Provider:    "cashfree",
+		AmountPaise: 5000,
+		Status:      domain.RefundStatusNeedsReview,
+		Source:      "owner",
+		Reason:      "other property",
+	}
+	_ = repo.CreateOrUpdateRefund(context.Background(), rfA)
+	_ = repo.CreateOrUpdateRefund(context.Background(), rfB)
+
+	cfClient := &mockCFClient{
+		fetchRefundStatusFn: func(ctx context.Context, orderID, refundID string) (*cashfree.RefundDetails, error) {
+			return &cashfree.RefundDetails{
+				CFRefundID:   "cf_ref_123",
+				RefundID:     refundID,
+				OrderID:      orderID,
+				AmountPaise:  12000,
+				RefundStatus: "SUCCESS",
+			}, nil
+		},
+	}
+	h := &Handlers{
+		Deps: Deps{
+			GatewayPaymentRepo: repo,
+			CashfreeClient:     cfClient,
+		},
+	}
+
+	t.Run("OwnerListRefunds scopes to property, filters by status, and strips raw_payload", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set(auth.ContextClaimsKey, &auth.Claims{UserID: ownerID, PropertyID: &propA, Role: domain.RoleOwner})
+		c.Request = httptest.NewRequest(http.MethodGet, "/owner/refunds?status=needs_review", nil)
+
+		h.OwnerListRefunds(c)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d: %s", w.Code, w.Body.String())
+		}
+		var body struct {
+			Refunds []domain.GatewayRefund `json:"refunds"`
+			Count   int                    `json:"count"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if body.Count != 1 || len(body.Refunds) != 1 || body.Refunds[0].ID != rfA.ID {
+			t.Fatalf("expected only propA refund %s, got %+v", rfA.ID, body.Refunds)
+		}
+		if len(body.Refunds[0].RawPayload) != 0 {
+			t.Fatalf("expected raw_payload stripped from list response")
+		}
+	})
+
+	t.Run("OwnerListRefunds rejects invalid status filter", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Set(auth.ContextClaimsKey, &auth.Claims{UserID: ownerID, PropertyID: &propA, Role: domain.RoleOwner})
+		c.Request = httptest.NewRequest(http.MethodGet, "/owner/refunds?status=invalid_state", nil)
+
+		h.OwnerListRefunds(c)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 BadRequest, got %d", w.Code)
+		}
+	})
+
+	t.Run("OwnerCheckRefundProviderStatus blocks cross-property access and returns provider status", func(t *testing.T) {
+		wCross := httptest.NewRecorder()
+		cCross, _ := gin.CreateTestContext(wCross)
+		cCross.Params = gin.Params{{Key: "id", Value: paymentB.String()}, {Key: "refund_id", Value: rfB.ID.String()}}
+		cCross.Set(auth.ContextClaimsKey, &auth.Claims{UserID: ownerID, PropertyID: &propA, Role: domain.RoleOwner})
+		cCross.Request = httptest.NewRequest(http.MethodGet, "/owner/payments/"+paymentB.String()+"/refunds/"+rfB.ID.String()+"/provider-status", nil)
+
+		h.OwnerCheckRefundProviderStatus(cCross)
+		if wCross.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for cross-property refund, got %d", wCross.Code)
+		}
+
+		wOK := httptest.NewRecorder()
+		cOK, _ := gin.CreateTestContext(wOK)
+		cOK.Params = gin.Params{{Key: "id", Value: paymentA.String()}, {Key: "refund_id", Value: rfA.ID.String()}}
+		cOK.Set(auth.ContextClaimsKey, &auth.Claims{UserID: ownerID, PropertyID: &propA, Role: domain.RoleOwner})
+		cOK.Request = httptest.NewRequest(http.MethodGet, "/owner/payments/"+paymentA.String()+"/refunds/"+rfA.ID.String()+"/provider-status", nil)
+
+		h.OwnerCheckRefundProviderStatus(cOK)
+		if wOK.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d: %s", wOK.Code, wOK.Body.String())
+		}
+		var resp struct {
+			ProviderStatus   string `json:"provider_status"`
+			ProviderRefundID string `json:"provider_refund_id"`
+		}
+		if err := json.Unmarshal(wOK.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if resp.ProviderStatus != "SUCCESS" || resp.ProviderRefundID != "cf_ref_123" {
+			t.Fatalf("unexpected provider status response: %+v", resp)
 		}
 	})
 }

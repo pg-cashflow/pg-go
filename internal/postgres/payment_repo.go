@@ -874,6 +874,47 @@ func (r *PaymentRepo) ListRefundsByPayment(ctx context.Context, paymentID uuid.U
 	return out, rows.Err()
 }
 
+// ListRefundsByProperty returns gateway refunds for a property ordered newest first,
+// optionally filtered by canonical status.
+func (r *PaymentRepo) ListRefundsByProperty(ctx context.Context, propertyID uuid.UUID, status string, limit, offset int) ([]domain.GatewayRefund, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if status != "" {
+		rows, err = r.db.Query(
+			ctx,
+			`SELECT `+refundCols+` FROM gateway_refunds WHERE property_id=$1 AND status=$2 ORDER BY created_at DESC LIMIT $3 OFFSET $4`,
+			propertyID, status, limit, offset,
+		)
+	} else {
+		rows, err = r.db.Query(
+			ctx,
+			`SELECT `+refundCols+` FROM gateway_refunds WHERE property_id=$1 ORDER BY created_at DESC LIMIT $2 OFFSET $3`,
+			propertyID, limit, offset,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.GatewayRefund
+	for rows.Next() {
+		ref, scanErr := scanRefund(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, *ref)
+	}
+	return out, rows.Err()
+}
+
 func (r *PaymentRepo) CreateOrUpdateRefund(ctx context.Context, ref *domain.GatewayRefund) error {
 	now := time.Now().UTC()
 	if ref.CreatedAt.IsZero() {

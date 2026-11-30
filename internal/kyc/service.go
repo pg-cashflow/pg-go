@@ -383,6 +383,7 @@ func (s *Service) VerifyDocument(
 
 	// Read file bytes up to 5MB + 1 byte guard
 	fileBytes, err := io.ReadAll(io.LimitReader(fileReader, 5*1024*1024+1))
+	defer clear(fileBytes)
 	if err != nil {
 		return nil, fmt.Errorf("kyc service: read uploaded document: %w", err)
 	}
@@ -499,7 +500,6 @@ func (s *Service) VerifyDocument(
 			"cashfree_reference_id", resp.ReferenceID,
 			"document_type", normDocType,
 			"vendor_status", resp.Status,
-			"masked_uid", resp.MaskedUID,
 			"is_tampered", resp.IsTampered,
 			"has_photo", len(resp.PhotoBytes) > 0,
 		)
