@@ -49,7 +49,7 @@ func scanPaymentCommandRow(row pgx.Row) (*domain.PaymentCommand, error) {
 
 func setPlatformOpsCommandScopeTx(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx,
-		"SELECT set_config('role', 'pgapp_app', true), set_config('app.is_platform_ops', 'true', true), set_config('app.current_property_id', '', true)",
+		"SELECT set_config('role', 'pgapp_platform_ops', true), set_config('app.current_property_id', '', true)",
 	); err != nil {
 		return fmt.Errorf("platform refund repo: set platform_ops scope: %w", err)
 	}
@@ -61,7 +61,7 @@ func setStrictPropertyScopeTx(ctx context.Context, tx pgx.Tx, propertyID uuid.UU
 		return errors.New("platform refund repo: property_id must not be nil")
 	}
 	if _, err := tx.Exec(ctx,
-		"SELECT set_config('role', 'pgapp_app', true), set_config('app.is_platform_ops', '', true), set_config('app.current_property_id', $1, true)",
+		"SELECT set_config('role', 'pgapp_app', true), set_config('app.current_property_id', $1, true)",
 		propertyID.String(),
 	); err != nil {
 		return fmt.Errorf("platform refund repo: set property scope: %w", err)

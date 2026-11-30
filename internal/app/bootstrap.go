@@ -410,7 +410,20 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	searchRepo := postgres.NewSearchRepo(searchPool)
 	searchSvc := &search.Service{Repo: searchRepo, Cache: search.NewCache(5*time.Second, 2000)}
 
-	payoutRepo := postgres.NewPayoutRepo(appPool, scopedDB, financeSvc)
+	platformOpsPool := appPool
+	platformOpsPoolOwned := false
+	if cfg.DatabasePlatformOpsURL != "" && cfg.DatabasePlatformOpsURL != cfg.DatabaseURL {
+		if cfg.DatabasePlatformOpsURL == cfg.DatabaseMaintURL {
+			platformOpsPool = maintPool
+		} else if p, pErr := postgres.NewPool(ctx, cfg.DatabasePlatformOpsURL); pErr == nil {
+			platformOpsPool = p
+			platformOpsPoolOwned = true
+		} else {
+			logger.Warn("failed to initialize dedicated platform_ops pool, falling back to app pool", "err", pErr)
+		}
+	}
+
+	payoutRepo := postgres.NewPayoutRepo(appPool, scopedDB, financeSvc).WithPlatformOpsPool(platformOpsPool)
 	attendanceRepo := postgres.NewAttendanceRepo(appPool)
 	attendanceSvc := attendance.NewService(appPool, attendanceRepo, payoutRepo)
 	bankTxnRepo := postgres.NewBankTransactionRepo(scopedDB)
@@ -439,6 +452,9 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 			maintPool.Close()
 			if searchPoolOwned {
 				searchPool.Close()
+			}
+			if platformOpsPoolOwned {
+				platformOpsPool.Close()
 			}
 			return nil, errors.New("PAYOUT_ENCRYPTION_SECRET is required when in production or when CF_PAYOUT_CLIENT_ID is set (must not fall back to JWT_SECRET)")
 		}
@@ -514,7 +530,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 
 	refundApprovalRepo := postgres.NewRefundApprovalRepo(appPool)
-	platformRefundRepo := postgres.NewPlatformRefundRepo(appPool)
+	platformRefundRepo := postgres.NewPlatformRefundRepo(platformOpsPool)
 	platformRefundRecoverySvc := finance.NewPlatformRefundRecoveryService(
 		platformRefundRepo,
 		cfCashfreeClient,
@@ -646,6 +662,9 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 
 	cleanup := func() {
+		if platformOpsPoolOwned {
+			platformOpsPool.Close()
+		}
 		if searchPoolOwned {
 			searchPool.Close()
 		}

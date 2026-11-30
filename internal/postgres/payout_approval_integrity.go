@@ -270,19 +270,33 @@ func (r *PayoutRepo) GetApprovalSnapshotByBatchID(
 	} else if pid, ok := requestscope.PropertyIDFromContext(ctx); ok {
 		propID = pid
 	}
-	if propID != uuid.Nil {
-		_, _ = r.db.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.current_property_id', $1, true)", propID.String())
-	}
-
 	var rawJSON []byte
 	var signature string
 	var keyID string
 
-	err := r.db.QueryRow(ctx, `
-		SELECT snapshot_data, signature, key_id
-		FROM payout_approval_snapshots
-		WHERE batch_id = $1`, batchID,
-	).Scan(&rawJSON, &signature, &keyID)
+	querySnapshot := func(q DBTX) error {
+		return q.QueryRow(ctx, `
+			SELECT snapshot_data, signature, key_id
+			FROM payout_approval_snapshots
+			WHERE batch_id = $1`, batchID,
+		).Scan(&rawJSON, &signature, &keyID)
+	}
+
+	var err error
+	if propID != uuid.Nil {
+		if pool := PoolFromDB(r.db); pool != nil {
+			err = WithinPropertyTx(ctx, pool, propID, func(tx pgx.Tx) error {
+				return querySnapshot(tx)
+			})
+		} else {
+			if _, cfgErr := r.db.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.current_property_id', $1, true)", propID.String()); cfgErr != nil {
+				return nil, "", "", fmt.Errorf("set property scope for approval snapshot: %w", cfgErr)
+			}
+			err = querySnapshot(r.db)
+		}
+	} else {
+		err = querySnapshot(r.db)
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, "", "", domain.ErrNotFound

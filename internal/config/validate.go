@@ -252,6 +252,14 @@ func (c *Config) ValidateForRealDeployment() error {
 				errs = append(errs, "DATABASE_WORKER_URL must differ from DATABASE_MAINT_URL in production")
 			}
 		}
+		if strings.TrimSpace(os.Getenv("DATABASE_PLATFORM_OPS_URL")) != "" && strings.TrimSpace(c.DatabasePlatformOpsURL) != "" {
+			if c.DatabasePlatformOpsURL == c.DatabaseURL {
+				errs = append(errs, "DATABASE_PLATFORM_OPS_URL must differ from DATABASE_URL in production")
+			}
+			if c.DatabasePlatformOpsURL == c.DatabaseMaintURL {
+				errs = append(errs, "DATABASE_PLATFORM_OPS_URL must differ from DATABASE_MAINT_URL in production")
+			}
+		}
 	}
 
 	cashfreePGConfigured := strings.TrimSpace(c.CashfreePGAppID) != "" || strings.TrimSpace(c.CashfreeAppID) != "" ||
@@ -295,6 +303,10 @@ func (c *Config) ValidateWarnings() []string {
 	// Non-production worker URL fallback warning (ADR-030)
 	if c.AppEnv != "production" && strings.TrimSpace(os.Getenv("DATABASE_WORKER_URL")) == "" && c.DatabaseWorkerURL != "" && c.DatabaseWorkerURL == c.DatabaseMaintURL {
 		warns = append(warns, "DATABASE_WORKER_URL not set; falling back to DATABASE_MAINT_URL in non-production")
+	}
+
+	if strings.TrimSpace(os.Getenv("DATABASE_PLATFORM_OPS_URL")) == "" {
+		warns = append(warns, "DATABASE_PLATFORM_OPS_URL not set; platform ops queries will share DATABASE_URL pool via SET LOCAL ROLE pgapp_platform_ops")
 	}
 
 	return warns

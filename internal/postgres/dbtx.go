@@ -91,6 +91,57 @@ func WithinTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error)
 	return nil
 }
 
+// WithinPropertyTx runs fn inside a transaction strictly scoped to propertyID as pgapp_app.
+// Fails closed if pool is nil or propertyID is uuid.Nil.
+func WithinPropertyTx(ctx context.Context, pool *pgxpool.Pool, propID uuid.UUID, fn func(tx pgx.Tx) error) error {
+	if pool == nil {
+		return errors.New("postgres: pool is nil for property-scoped transaction")
+	}
+	if propID == uuid.Nil {
+		return errors.New("postgres: property_id must not be nil for property-scoped transaction")
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin property tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.current_property_id', $1, true)", propID.String()); err != nil {
+		return fmt.Errorf("set property scope: %w", err)
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit property tx: %w", err)
+	}
+	return nil
+}
+
+// WithinPlatformOpsTx runs fn inside a transaction scoped to the isolated pgapp_platform_ops role.
+// Clears app.current_property_id and fails closed if pool is nil or role assignment fails.
+func WithinPlatformOpsTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error) error {
+	if pool == nil {
+		return errors.New("postgres: pool is nil for platform-ops transaction")
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin platform ops tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_platform_ops', true), set_config('app.current_property_id', '', true)"); err != nil {
+		return fmt.Errorf("set platform_ops role: %w", err)
+	}
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit platform ops tx: %w", err)
+	}
+	return nil
+}
+
 // PoolFromDB extracts the underlying *pgxpool.Pool if the handle is or wraps a pool.
 func PoolFromDB(db DBTX) *pgxpool.Pool {
 	if pool, ok := db.(*pgxpool.Pool); ok {

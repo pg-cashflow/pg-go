@@ -35,6 +35,7 @@ type DepartureMirrorer interface {
 
 type PayoutRepo struct {
 	pool                      *pgxpool.Pool
+	platformOpsPool           *pgxpool.Pool
 	db                        DBTX
 	mirrorer                  DepartureMirrorer
 	outbox                    *LedgerOutboxRepo
@@ -68,28 +69,46 @@ func NewPayoutRepo(pool *pgxpool.Pool, args ...any) *PayoutRepo {
 		}
 	}
 	return &PayoutRepo{
-		pool:     pool,
-		db:       db,
-		mirrorer: m,
-		outbox:   NewLedgerOutboxRepo(pool),
+		pool:            pool,
+		platformOpsPool: pool,
+		db:              db,
+		mirrorer:        m,
+		outbox:          NewLedgerOutboxRepo(pool),
 	}
+}
+
+func (r *PayoutRepo) WithPlatformOpsPool(pool *pgxpool.Pool) *PayoutRepo {
+	cp := *r
+	if pool != nil {
+		cp.platformOpsPool = pool
+	}
+	return &cp
+}
+
+func (r *PayoutRepo) platformOpsPoolOrPool() *pgxpool.Pool {
+	if r.platformOpsPool != nil {
+		return r.platformOpsPool
+	}
+	return r.pool
 }
 
 func (r *PayoutRepo) WithScopedDB(db DBTX) *PayoutRepo {
 	return &PayoutRepo{
-		pool:     r.pool,
-		db:       db,
-		mirrorer: r.mirrorer,
-		outbox:   r.outbox,
+		pool:            r.pool,
+		platformOpsPool: r.platformOpsPool,
+		db:              db,
+		mirrorer:        r.mirrorer,
+		outbox:          r.outbox,
 	}
 }
 
 func (r *PayoutRepo) WithTx(tx pgx.Tx) *PayoutRepo {
 	return &PayoutRepo{
-		pool:     r.pool,
-		db:       tx,
-		mirrorer: r.mirrorer,
-		outbox:   r.outbox,
+		pool:            r.pool,
+		platformOpsPool: r.platformOpsPool,
+		db:              tx,
+		mirrorer:        r.mirrorer,
+		outbox:          r.outbox,
 	}
 }
 
@@ -1550,20 +1569,23 @@ func (r *PayoutRepo) recordBatchIncidentTxWithStatus(ctx context.Context, tx pgx
 	return inserted, nil
 }
 
-// RecordBulkBatchRejectionAtomic resolves the batch's property under transaction-local
-// platform_ops scope, switches to that property's RLS scope, and atomically records
-// the reconciliation incident, batch note, and (on first occurrence) owner notification outbox event.
+// RecordBulkBatchRejectionAtomic resolves the batch's property under isolated
+// pgapp_platform_ops scope, then switches to a strictly property-scoped pgapp_app
+// transaction to record the reconciliation incident, batch note, and outbox event.
 func (r *PayoutRepo) RecordBulkBatchRejectionAtomic(ctx context.Context, batchID uuid.UUID, incidentType, details string, outboxPayload []byte) error {
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.is_platform_ops', 'true', true)"); err != nil {
-			return fmt.Errorf("payout repo: set platform_ops scope: %w", err)
-		}
-		var propID uuid.UUID
-		if err := tx.QueryRow(ctx, `SELECT property_id FROM payout_batches WHERE id = $1 FOR UPDATE`, batchID).Scan(&propID); err != nil {
+	var propID uuid.UUID
+	if err := WithinPlatformOpsTx(ctx, r.platformOpsPoolOrPool(), func(tx pgx.Tx) error {
+		if err := tx.QueryRow(ctx, `SELECT property_id FROM payout_batches WHERE id = $1`, batchID).Scan(&propID); err != nil {
 			return fmt.Errorf("payout repo: load bulk rejected batch %s: %w", batchID, err)
 		}
-		if _, err := tx.Exec(ctx, "SELECT set_config('app.is_platform_ops', '', true), set_config('app.current_property_id', $1, true)", propID.String()); err != nil {
-			return fmt.Errorf("payout repo: set property scope: %w", err)
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	return WithinPropertyTx(ctx, r.pool, propID, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM payout_batches WHERE id = $1 FOR UPDATE`, batchID); err != nil {
+			return fmt.Errorf("payout repo: lock bulk rejected batch %s: %w", batchID, err)
 		}
 
 		inserted, err := r.recordBatchIncidentTxWithStatus(ctx, tx, batchID, incidentType, details)
@@ -2622,12 +2644,11 @@ func (r *PayoutRepo) ListPayoutExceptions(ctx context.Context, limit, offset int
 	}
 	staleThreshold := time.Now().UTC().Add(-30 * time.Minute)
 
-	tx, err := r.pool.Begin(ctx)
+	tx, err := r.beginPlatformOpsTx(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	_, _ = tx.Exec(ctx, "SELECT set_config('app.is_platform_ops', 'true', true)")
 
 	rows, err := tx.Query(ctx, `
 		SELECT pi.id, pi.batch_id, pi.payee_id, pi.departure_id, pi.reference_number,
@@ -2680,12 +2701,11 @@ func (r *PayoutRepo) ListAllPayoutBatches(ctx context.Context, status *domain.Pa
 		offset = 0
 	}
 
-	tx, err := r.pool.Begin(ctx)
+	tx, err := r.beginPlatformOpsTx(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	_, _ = tx.Exec(ctx, "SELECT set_config('app.is_platform_ops', 'true', true)")
 
 	var rows pgx.Rows
 	if status != nil && *status != "" {
@@ -2711,12 +2731,11 @@ func (r *PayoutRepo) ListAllPayoutBatches(ctx context.Context, status *domain.Pa
 
 // GetBatchByIDCrossProperty retrieves a payout batch without requiring property scoping.
 func (r *PayoutRepo) GetBatchByIDCrossProperty(ctx context.Context, id uuid.UUID) (*domain.PayoutBatch, error) {
-	tx, err := r.pool.Begin(ctx)
+	tx, err := r.beginPlatformOpsTx(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	_, _ = tx.Exec(ctx, "SELECT set_config('app.is_platform_ops', 'true', true)")
 
 	row := tx.QueryRow(ctx, `SELECT `+batchCols+` FROM payout_batches WHERE id=$1`, id)
 	b, err := scanBatch(row)
@@ -2731,12 +2750,11 @@ func (r *PayoutRepo) GetBatchByIDCrossProperty(ctx context.Context, id uuid.UUID
 
 // ListPayoutItemsByBatchCrossProperty retrieves items in a batch across properties.
 func (r *PayoutRepo) ListPayoutItemsByBatchCrossProperty(ctx context.Context, batchID uuid.UUID) ([]domain.PayoutItem, error) {
-	tx, err := r.pool.Begin(ctx)
+	tx, err := r.beginPlatformOpsTx(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	_, _ = tx.Exec(ctx, "SELECT set_config('app.is_platform_ops', 'true', true)")
 
 	rows, err := tx.Query(ctx, `SELECT `+itemCols+` FROM payout_items WHERE batch_id=$1 ORDER BY id ASC LIMIT $2`, batchID, domain.MaxPayoutBatchItems)
 	if err != nil {
@@ -2794,12 +2812,11 @@ func (r *PayoutRepo) ReconcilePayoutItemManual(
 		return nil, fmt.Errorf("invalid manual reconciliation status: %s", newStatus)
 	}
 
-	tx, err := r.pool.Begin(ctx)
+	tx, err := r.beginPlatformOpsTx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin manual reconcile tx: %w", err)
 	}
 	defer tx.Rollback(ctx)
-	_, _ = tx.Exec(ctx, "SELECT set_config('app.is_platform_ops', 'true', true)")
 
 	var (
 		item       domain.PayoutItem
@@ -2996,14 +3013,11 @@ func (r *PayoutRepo) CreatePayoutReconciliationCase(
 		return nil, fmt.Errorf("invalid proposed reconciliation status: %s", params.ProposedStatus)
 	}
 
-	tx, err := r.pool.Begin(ctx)
+	tx, err := r.beginPlatformOpsTx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin create reconciliation case tx: %w", err)
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.is_platform_ops', 'true', true)"); err != nil {
-		return nil, fmt.Errorf("set platform ops scope: %w", err)
-	}
 
 	var (
 		item       domain.PayoutItem
@@ -3100,17 +3114,20 @@ func (r *PayoutRepo) CreatePayoutReconciliationCase(
 	return &reconCase, nil
 }
 
-// beginPlatformOpsTx starts a transaction and sets the transaction-local
-// app.is_platform_ops = 'true' scope required by the RLS policy on
-// platform_payout_reconciliation_cases (migration 124). Errors from set_config
-// are propagated — not silently discarded — so misconfiguration is visible at
-// call time. Callers must defer tx.Rollback(ctx).
+// beginPlatformOpsTx starts a transaction on the platform-ops pool and sets
+// the transaction-local role to pgapp_platform_ops (clearing app.current_property_id).
+// Errors from Begin or set_config are propagated so misconfiguration fails closed.
+// Callers must defer tx.Rollback(ctx).
 func (r *PayoutRepo) beginPlatformOpsTx(ctx context.Context) (pgx.Tx, error) {
-	tx, err := r.pool.Begin(ctx)
+	pool := r.platformOpsPoolOrPool()
+	if pool == nil {
+		return nil, errors.New("begin platform ops tx: pool is nil")
+	}
+	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin platform ops tx: %w", err)
 	}
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.is_platform_ops', 'true', true)"); err != nil {
+	if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_platform_ops', true), set_config('app.current_property_id', '', true)"); err != nil {
 		_ = tx.Rollback(ctx)
 		return nil, fmt.Errorf("set platform ops scope: %w", err)
 	}
@@ -3222,14 +3239,11 @@ func (r *PayoutRepo) ApprovePayoutReconciliationCase(
 		return nil, errors.New("checker_id is required")
 	}
 
-	tx, err := r.pool.Begin(ctx)
+	tx, err := r.beginPlatformOpsTx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin approve reconciliation case tx: %w", err)
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.is_platform_ops', 'true', true)"); err != nil {
-		return nil, fmt.Errorf("set platform ops scope: %w", err)
-	}
 
 	var reconCase domain.PlatformPayoutReconciliationCase
 	err = tx.QueryRow(ctx, `
@@ -3473,14 +3487,11 @@ func (r *PayoutRepo) RejectPayoutReconciliationCase(
 		return nil, errors.New("rejection_reason is required")
 	}
 
-	tx, err := r.pool.Begin(ctx)
+	tx, err := r.beginPlatformOpsTx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin reject reconciliation case tx: %w", err)
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.is_platform_ops', 'true', true)"); err != nil {
-		return nil, fmt.Errorf("set platform ops scope: %w", err)
-	}
 
 	var reconCase domain.PlatformPayoutReconciliationCase
 	err = tx.QueryRow(ctx, `

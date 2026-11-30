@@ -15,6 +15,7 @@ type Config struct {
 	DatabaseURL                  string
 	DatabaseMaintURL             string
 	DatabaseWorkerURL            string
+	DatabasePlatformOpsURL       string
 	JWTSecret                    string
 	OTPHMACSecret                string
 	MagicLinkHMACSecret          string
@@ -127,6 +128,7 @@ func Load() (*Config, error) {
 		DatabaseURL:                       os.Getenv("DATABASE_URL"),
 		DatabaseMaintURL:                  envFirst("DATABASE_MAINT_URL", "DATABASE_URL"),
 		DatabaseWorkerURL:                 envFirst("DATABASE_WORKER_URL", "DATABASE_MAINT_URL", "DATABASE_URL"),
+		DatabasePlatformOpsURL:            envFirst("DATABASE_PLATFORM_OPS_URL", "DATABASE_URL"),
 		JWTSecret:                         os.Getenv("JWT_SECRET"),
 		OTPHMACSecret:                     os.Getenv("OTP_HMAC_SECRET"),
 		MagicLinkHMACSecret:               os.Getenv("MAGIC_LINK_HMAC_SECRET"),
