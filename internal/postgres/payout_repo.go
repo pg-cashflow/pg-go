@@ -3081,6 +3081,18 @@ func (r *PayoutRepo) CreatePayoutReconciliationCase(
 		return nil, fmt.Errorf("insert reconciliation case: %w", err)
 	}
 
+	// Write proposal_created lifecycle event in the same transaction (Finding 6).
+	_, err = tx.Exec(ctx, `
+		INSERT INTO payout_reconciliation_case_events
+		  (case_id, event_type, actor_id, reason, evidence_ref, evidence_hash, metadata, created_at)
+		VALUES ($1, 'proposal_created', $2, $3, $4, $5, $6, NOW())`,
+		reconCase.ID, params.MakerID, params.Notes, params.EvidenceRef, params.EvidenceHash,
+		[]byte(`{"source":"CreatePayoutReconciliationCase"}`),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("insert proposal_created case event: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit create reconciliation case tx: %w", err)
 	}
@@ -3414,6 +3426,22 @@ func (r *PayoutRepo) ApprovePayoutReconciliationCase(
 		return nil, fmt.Errorf("insert platform payout reconciled event: %w", err)
 	}
 
+	// Write approved lifecycle event to payout_reconciliation_case_events in the same tx (Finding 6).
+	approveReason := strings.TrimSpace(checkerNotes)
+	if approveReason == "" {
+		approveReason = "approved by independent checker"
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO payout_reconciliation_case_events
+		  (case_id, event_type, actor_id, reason, evidence_ref, evidence_hash, metadata, created_at)
+		VALUES ($1, 'approved', $2, $3, $4, $5, $6, $7)`,
+		reconCase.ID, checkerID, approveReason, reconCase.EvidenceRef, reconCase.EvidenceHash,
+		[]byte(`{"source":"ApprovePayoutReconciliationCase"}`), now,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("insert approved case event: %w", err)
+	}
+
 	// Recalculate parent batch status if item belongs to a batch
 	if item.BatchID != nil {
 		if _, err := r.UpdateBatchStatusFromItemsTx(ctx, tx, *item.BatchID); err != nil {
@@ -3507,9 +3535,69 @@ func (r *PayoutRepo) RejectPayoutReconciliationCase(
 		return nil, fmt.Errorf("update reconciliation case rejected: %w", err)
 	}
 
+	// Write rejected lifecycle event in the same transaction (Finding 6).
+	_, err = tx.Exec(ctx, `
+		INSERT INTO payout_reconciliation_case_events
+		  (case_id, event_type, actor_id, reason, metadata, created_at)
+		VALUES ($1, 'rejected', $2, $3, $4, NOW())`,
+		reconCase.ID, checkerID, trimmedReason,
+		[]byte(`{"source":"RejectPayoutReconciliationCase"}`),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("insert rejected case event: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit reject reconciliation case tx: %w", err)
 	}
 
 	return &reconCase, nil
+}
+
+// ListPayoutReconciliationCaseEvents returns chronological lifecycle events for a reconciliation case.
+func (r *PayoutRepo) ListPayoutReconciliationCaseEvents(ctx context.Context, caseID uuid.UUID) ([]domain.PayoutReconciliationCaseEvent, error) {
+	tx, err := r.beginPlatformOpsTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM platform_payout_reconciliation_cases WHERE id = $1)`, caseID).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("check reconciliation case %s: %w", caseID, err)
+	}
+	if !exists {
+		return nil, domain.ErrNotFound
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, case_id, event_type, actor_id, reason, evidence_ref, evidence_hash, COALESCE(metadata::text, ''), created_at
+		FROM payout_reconciliation_case_events
+		WHERE case_id = $1
+		ORDER BY created_at ASC, id ASC`, caseID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list reconciliation case events: %w", err)
+	}
+	defer rows.Close()
+
+	var events []domain.PayoutReconciliationCaseEvent
+	for rows.Next() {
+		var ev domain.PayoutReconciliationCaseEvent
+		if err := rows.Scan(
+			&ev.ID, &ev.CaseID, &ev.EventType, &ev.ActorID, &ev.Reason,
+			&ev.EvidenceRef, &ev.EvidenceHash, &ev.Metadata, &ev.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan reconciliation case event: %w", err)
+		}
+		events = append(events, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate reconciliation case events: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit list reconciliation case events tx: %w", err)
+	}
+	return events, nil
 }

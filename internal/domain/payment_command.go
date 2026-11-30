@@ -27,9 +27,11 @@ var (
 	ErrPlatformRefundProviderUnavailable  = errors.New("cashfree gateway client is unavailable")
 	ErrPlatformRefundProviderFetchFailed  = errors.New("failed to fetch authoritative refund status from cashfree")
 	ErrPlatformRefundValidationFailed     = errors.New("cashfree refund response failed identity or amount validation")
-	ErrPlatformRefundRequeueBlocked       = errors.New("refund already exists at cashfree; requeue is blocked")
+	ErrPlatformRefundRequeueBlocked         = errors.New("refund already exists at cashfree; requeue is blocked")
 	ErrPlatformRefundInvalidStateForRequeue = errors.New("refund is not eligible for requeue (must be initiated without cf_refund_id)")
-	ErrPlatformRefundOperationInFlight    = errors.New("refund operation lock is currently held")
+	ErrPlatformRefundOperationInFlight      = errors.New("refund operation lock is currently held")
+	ErrPlatformRefundAuditFailed            = errors.New("platform refund: audit write failed; operation aborted")
+	ErrPlatformRefundRequeueAlreadyUsed     = errors.New("refund command has already been requeued once; requeue is not repeatable")
 )
 
 const (

@@ -259,6 +259,18 @@ type CreatePayoutReconciliationCaseParams struct {
 	MakerID        uuid.UUID
 }
 
+type PayoutReconciliationCaseEvent struct {
+	ID           int64     `json:"id"`
+	CaseID       uuid.UUID `json:"case_id"`
+	EventType    string    `json:"event_type"`
+	ActorID      uuid.UUID `json:"actor_id"`
+	Reason       string    `json:"reason"`
+	EvidenceRef  *string   `json:"evidence_ref,omitempty"`
+	EvidenceHash *string   `json:"evidence_hash,omitempty"`
+	Metadata     string    `json:"metadata,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
 // ComputeBatchChecksum computes HMAC-SHA256 over deterministic concatenation of payout items.
 func ComputeBatchChecksum(secret []byte, items []PayoutItem) string {
 	h := hmac.New(sha256.New, secret)

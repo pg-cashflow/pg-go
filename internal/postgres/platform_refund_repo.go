@@ -716,6 +716,7 @@ func (r *PlatformRefundRepo) ApplyRefundRequeue(ctx context.Context, params doma
 			  AND command_type = $5
 			  AND status = 'dead_letter'
 			  AND fence_token = $6
+			  AND requeue_count = 0
 			RETURNING fence_token, max_attempts, requeue_count, last_requeued_at`,
 			cmd.ID, extraAttempts, params.ActorID, params.Reason,
 			domain.PaymentCommandRefundDispatch, prevFence,

@@ -21,6 +21,7 @@ type mockRecoveryRepo struct {
 	requeueRes   *domain.PlatformRefundRecoveryResult
 	requeueErr   error
 	rejectedIn   *domain.RecordRejectedAuditParams
+	rejectedErr  error
 }
 
 func (m *mockRecoveryRepo) ListRefundDeadLetters(_ context.Context, _ domain.PlatformRefundDeadLetterFilter) ([]domain.PlatformRefundDeadLetterItem, int, error) {
@@ -42,6 +43,9 @@ func (m *mockRecoveryRepo) ApplyRefundRequeue(_ context.Context, params domain.A
 }
 func (m *mockRecoveryRepo) RecordRejectedRecoveryAudit(_ context.Context, params domain.RecordRejectedAuditParams) (*domain.PlatformRefundRecoveryAuditEntry, error) {
 	m.rejectedIn = &params
+	if m.rejectedErr != nil {
+		return nil, m.rejectedErr
+	}
 	return &domain.PlatformRefundRecoveryAuditEntry{ID: 1, Outcome: "rejected"}, nil
 }
 
@@ -67,6 +71,7 @@ func makeTestRecoveryContext() *domain.PlatformRefundRecoveryContext {
 			SourceID:    refundID,
 			Status:      domain.PaymentCommandStatusDeadLetter,
 			FenceToken:  4,
+			RequeueCount: 0,
 		},
 		Refund: &domain.GatewayRefund{
 			ID:              refundID,
@@ -80,6 +85,8 @@ func makeTestRecoveryContext() *domain.PlatformRefundRecoveryContext {
 	}
 }
 
+// TestPlatformRefundRecoveryService_404IsInconclusive verifies that ReconcileDeadLetter
+// routes to needs_review on HTTP 404 without completing the command.
 func TestPlatformRefundRecoveryService_404IsInconclusive(t *testing.T) {
 	rc := makeTestRecoveryContext()
 	repo := &mockRecoveryRepo{
@@ -115,6 +122,8 @@ func TestPlatformRefundRecoveryService_404IsInconclusive(t *testing.T) {
 	}
 }
 
+// TestPlatformRefundRecoveryService_RequeueBlockedWhenExistsAtCashfree verifies that
+// RequeueDeadLetter is blocked when Cashfree returns a successful fetch (refund exists).
 func TestPlatformRefundRecoveryService_RequeueBlockedWhenExistsAtCashfree(t *testing.T) {
 	rc := makeTestRecoveryContext()
 	repo := &mockRecoveryRepo{ctxResult: rc}
@@ -144,32 +153,107 @@ func TestPlatformRefundRecoveryService_RequeueBlockedWhenExistsAtCashfree(t *tes
 	}
 }
 
-func TestPlatformRefundRecoveryService_RequeueAllowedOnlyOn404AndInitiated(t *testing.T) {
+// TestPlatformRefundRecoveryService_404BlocksRequeue verifies that RequeueDeadLetter
+// returns ErrPlatformRefundRequeueBlocked and routes to needs_review on HTTP 404.
+// A 404 from Cashfree is inconclusive and must never authorize requeue.
+func TestPlatformRefundRecoveryService_404BlocksRequeue(t *testing.T) {
 	rc := makeTestRecoveryContext()
 	repo := &mockRecoveryRepo{
-		ctxResult:  rc,
-		requeueRes: &domain.PlatformRefundRecoveryResult{Outcome: "requeued"},
+		ctxResult:    rc,
+		// ApplyRefundReconcile is used to route to needs_review atomically.
+		reconcileRes: &domain.PlatformRefundRecoveryResult{Inconclusive: true, Outcome: "inconclusive_404_requeue_blocked"},
 	}
 	cf := &mockRecoveryCashfree{
 		err: &cashfree.APIError{StatusCode: http.StatusNotFound, Body: "not found"},
 	}
 	svc := NewPlatformRefundRecoveryService(repo, cf)
 
-	res, err := svc.RequeueDeadLetter(context.Background(), uuid.New(), 101, domain.PlatformRefundRequeueRequest{
-		Reason:  "Safe controlled requeue after 404",
+	_, err := svc.RequeueDeadLetter(context.Background(), uuid.New(), 101, domain.PlatformRefundRequeueRequest{
+		Reason:  "Provider 404 — attempting requeue",
 		Confirm: true,
 	})
-	if err != nil {
-		t.Fatalf("expected nil error, got %v", err)
+
+	// Must be blocked.
+	if !errors.Is(err, domain.ErrPlatformRefundRequeueBlocked) {
+		t.Fatalf("expected ErrPlatformRefundRequeueBlocked on 404, got %v", err)
 	}
-	if res.Outcome != "requeued" {
-		t.Fatalf("expected requeued outcome, got %+v", res)
+	// Must NOT call ApplyRefundRequeue.
+	if repo.requeueIn != nil {
+		t.Fatal("ApplyRefundRequeue must NOT be called on 404 (inconclusive)")
 	}
-	if repo.requeueIn == nil {
-		t.Fatal("expected ApplyRefundRequeue to be called")
+	// Must call ApplyRefundReconcile to atomically route refund to needs_review.
+	if repo.reconcileIn == nil {
+		t.Fatal("expected ApplyRefundReconcile to be called (needs_review routing)")
 	}
+	if repo.reconcileIn.CompleteCommand {
+		t.Fatal("command must remain in dead_letter — CompleteCommand must be false")
+	}
+	if repo.reconcileIn.TargetRefundStatus != domain.RefundStatusNeedsReview {
+		t.Fatalf("expected TargetRefundStatus=needs_review, got %q", repo.reconcileIn.TargetRefundStatus)
+	}
+	// Original idempotency key must be preserved.
 	wantKey := domain.CashfreeRefundIdempotencyKey(rc.Refund.ID)
-	if repo.requeueIn.XIdempotencyKey != wantKey {
-		t.Fatalf("expected original x-idempotency-key %q, got %q", wantKey, repo.requeueIn.XIdempotencyKey)
+	if repo.reconcileIn.XIdempotencyKey != wantKey {
+		t.Fatalf("expected original x-idempotency-key %q, got %q", wantKey, repo.reconcileIn.XIdempotencyKey)
+	}
+}
+
+// TestPlatformRefundRecoveryService_RequeueBlockedWhenAlreadyRequeued verifies that
+// a command with requeue_count > 0 is permanently blocked from a second requeue.
+func TestPlatformRefundRecoveryService_RequeueBlockedWhenAlreadyRequeued(t *testing.T) {
+	rc := makeTestRecoveryContext()
+	rc.Command.RequeueCount = 1 // already requeued once
+
+	repo := &mockRecoveryRepo{ctxResult: rc}
+	cf := &mockRecoveryCashfree{} // should never be called
+	svc := NewPlatformRefundRecoveryService(repo, cf)
+
+	_, err := svc.RequeueDeadLetter(context.Background(), uuid.New(), 101, domain.PlatformRefundRequeueRequest{
+		Reason:  "Attempt second requeue",
+		Confirm: true,
+	})
+
+	if !errors.Is(err, domain.ErrPlatformRefundRequeueAlreadyUsed) {
+		t.Fatalf("expected ErrPlatformRefundRequeueAlreadyUsed, got %v", err)
+	}
+	// Must not touch Cashfree or the DB.
+	if repo.requeueIn != nil {
+		t.Fatal("ApplyRefundRequeue must NOT be called for already-requeued command")
+	}
+	if repo.reconcileIn != nil {
+		t.Fatal("ApplyRefundReconcile must NOT be called for already-requeued command")
+	}
+}
+
+// TestPlatformRefundRecoveryService_AuditFailureFailsClosed verifies that an audit write
+// failure during requeue blocks the operation (fail closed).
+func TestPlatformRefundRecoveryService_AuditFailureFailsClosed(t *testing.T) {
+	rc := makeTestRecoveryContext()
+	repo := &mockRecoveryRepo{
+		ctxResult:   rc,
+		rejectedErr: errors.New("db connection lost"),
+	}
+	cf := &mockRecoveryCashfree{
+		resp: &cashfree.RefundDetails{
+			CFRefundID:   "cf_rf_777",
+			RefundID:     "rfnd_ref_abc",
+			OrderID:      "ord_test_1",
+			AmountPaise:  250000,
+			RefundStatus: "PENDING",
+		},
+	}
+	svc := NewPlatformRefundRecoveryService(repo, cf)
+
+	_, err := svc.RequeueDeadLetter(context.Background(), uuid.New(), 101, domain.PlatformRefundRequeueRequest{
+		Reason:  "Requeue attempt",
+		Confirm: true,
+	})
+
+	if !errors.Is(err, domain.ErrPlatformRefundAuditFailed) {
+		t.Fatalf("expected ErrPlatformRefundAuditFailed when audit write fails, got %v", err)
+	}
+	// Requeue must not proceed.
+	if repo.requeueIn != nil {
+		t.Fatal("ApplyRefundRequeue must NOT be called when audit fails")
 	}
 }

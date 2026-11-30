@@ -331,6 +331,34 @@ func (h *Handlers) PlatformGetPayoutReconciliationCase(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"case": reconCase})
 }
 
+// PlatformListPayoutReconciliationCaseEvents handles GET /api/platform/payouts/reconcile-cases/:id/events.
+func (h *Handlers) PlatformListPayoutReconciliationCaseEvents(c *gin.Context) {
+	caseID, ok := ParseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+
+	store := h.getPayoutPlatformStore()
+	if store == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "payout store not configured"})
+		return
+	}
+
+	events, err := store.ListPayoutReconciliationCaseEvents(c.Request.Context(), caseID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "reconciliation case not found"})
+			return
+		}
+		respondErr(c, err)
+		return
+	}
+	if events == nil {
+		events = []domain.PayoutReconciliationCaseEvent{}
+	}
+	c.JSON(http.StatusOK, gin.H{"events": events})
+}
+
 type platformApproveReconciliationCaseRequest struct {
 	Notes string `json:"notes"`
 }

@@ -47,6 +47,10 @@ func mapPlatformRefundRecoveryErr(err error) error {
 		return clientErr(http.StatusUnprocessableEntity, "Cashfree refund status failed identity or amount validation; routed to needs_review")
 	case errors.Is(err, domain.ErrPlatformRefundProviderUnavailable), errors.Is(err, domain.ErrPlatformRefundProviderFetchFailed):
 		return clientErr(http.StatusBadGateway, "unable to verify authoritative refund status from Cashfree")
+	case errors.Is(err, domain.ErrPlatformRefundRequeueAlreadyUsed):
+		return clientErr(http.StatusConflict, "this refund command has already been requeued once; requeue is not repeatable")
+	case errors.Is(err, domain.ErrPlatformRefundAuditFailed):
+		return clientErr(http.StatusInternalServerError, "recovery audit write failed; operation aborted to preserve consistency")
 	default:
 		return err
 	}

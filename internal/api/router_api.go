@@ -84,6 +84,7 @@ func registerPlatformRoutes(platform *gin.RouterGroup, h *Handlers) {
 		payouts.POST("/items/:id/reconcile-case", h.PlatformCreatePayoutReconciliationCase)
 		payouts.GET("/reconcile-cases", h.PlatformListPayoutReconciliationCases)
 		payouts.GET("/reconcile-cases/:id", h.PlatformGetPayoutReconciliationCase)
+		payouts.GET("/reconcile-cases/:id/events", h.PlatformListPayoutReconciliationCaseEvents)
 		payouts.POST("/reconcile-cases/:id/approve", h.PlatformApprovePayoutReconciliationCase)
 		payouts.POST("/reconcile-cases/:id/reject", h.PlatformRejectPayoutReconciliationCase)
 	}

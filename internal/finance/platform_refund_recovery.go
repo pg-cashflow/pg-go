@@ -160,12 +160,13 @@ func (s *PlatformRefundRecoveryService) ReconcileDeadLetter(
 				targetStatus = domain.RefundStatusNeedsReview
 			}
 			ev, _ := json.Marshal(map[string]any{
-				"http_status":      http.StatusNotFound,
-				"order_id":         orderID,
-				"refund_reference": refundRef,
+				"http_status":       http.StatusNotFound,
+				"order_id":          orderID,
+				"refund_reference":  refundRef,
 				"x_idempotency_key": xIdempotencyKey,
-				"inconclusive":     true,
+				"inconclusive":      true,
 			})
+			// ApplyRefundReconcile is transactional: audit + state in one tx (fail closed).
 			return s.repo.ApplyRefundReconcile(ctx, domain.ApplyRefundReconcileParams{
 				CommandID:          commandID,
 				ActorID:            actorID,
@@ -205,6 +206,7 @@ func (s *PlatformRefundRecoveryService) ReconcileDeadLetter(
 			"refund_reference": refundRef,
 			"provider_payload": cfResp,
 		})
+		// Fail closed: propagate reconcile error rather than discarding it.
 		if _, reconErr := s.repo.ApplyRefundReconcile(ctx, domain.ApplyRefundReconcileParams{
 			CommandID:          commandID,
 			ActorID:            actorID,
@@ -243,9 +245,16 @@ func (s *PlatformRefundRecoveryService) ReconcileDeadLetter(
 	})
 }
 
-// RequeueDeadLetter verifies provider absence (404) and local initiated/empty-cf_refund_id
-// invariants before atomically requeuing the dead-letter command with its original
-// refund_reference and deterministic x-idempotency-key.
+// RequeueDeadLetter performs a controlled requeue of a dead-lettered cashfree_refund_dispatch
+// command, preserving the original refund_reference and deterministic x-idempotency-key.
+//
+// SAFETY INVARIANTS:
+//   - HTTP 404 from Cashfree is INCONCLUSIVE: it does NOT authorize requeue.
+//     The refund is instead routed to needs_review and the command stays in dead_letter.
+//     Use ReconcileDeadLetter to process subsequent authoritative provider responses.
+//   - Requeue is one-time only. A command with requeue_count > 0 is permanently blocked.
+//   - Refund must already exist at Cashfree (non-404 fetch success) to block requeue.
+//   - Audit failures are propagated, never silently discarded (fail closed).
 func (s *PlatformRefundRecoveryService) RequeueDeadLetter(
 	ctx context.Context,
 	actorID uuid.UUID,
@@ -274,6 +283,11 @@ func (s *PlatformRefundRecoveryService) RequeueDeadLetter(
 		return nil, domain.ErrPlatformRefundFenceMismatch
 	}
 
+	// FINDING 2 — One-time requeue enforcement: service-layer guard before any DB write.
+	if rc.Command.RequeueCount > 0 {
+		return nil, fmt.Errorf("%w: requeue_count=%d", domain.ErrPlatformRefundRequeueAlreadyUsed, rc.Command.RequeueCount)
+	}
+
 	if s.locker != nil {
 		acquired, unlock, lockErr := s.locker.TryLockRefundOperation(ctx, rc.Refund.ID)
 		if lockErr != nil {
@@ -293,7 +307,7 @@ func (s *PlatformRefundRecoveryService) RequeueDeadLetter(
 	xIdempotencyKey := domain.CashfreeRefundIdempotencyKey(rc.Refund.ID)
 	cfResp, fetchErr := s.client.FetchRefundStatus(ctx, orderID, refundRef)
 	if fetchErr == nil {
-		// Refund already exists at Cashfree (any status): block requeue and record audit.
+		// Refund already exists at Cashfree (any status): block requeue and record audit (fail closed).
 		provStatus := "UNKNOWN"
 		var cfIDPtr *string
 		if cfResp != nil {
@@ -311,7 +325,8 @@ func (s *PlatformRefundRecoveryService) RequeueDeadLetter(
 			"refund_reference": refundRef,
 			"provider_payload": cfResp,
 		})
-		_, _ = s.repo.RecordRejectedRecoveryAudit(ctx, domain.RecordRejectedAuditParams{
+		// FINDING 4 — Audit failures fail closed.
+		if _, auditErr := s.repo.RecordRejectedRecoveryAudit(ctx, domain.RecordRejectedAuditParams{
 			CommandID:       commandID,
 			PropertyID:      rc.Command.PropertyID,
 			RefundID:        rc.Refund.ID,
@@ -326,26 +341,57 @@ func (s *PlatformRefundRecoveryService) RequeueDeadLetter(
 			RefundReference: rc.Refund.RefundReference,
 			XIdempotencyKey: xIdempotencyKey,
 			EvidencePayload: ev,
-		})
+		}); auditErr != nil {
+			return nil, fmt.Errorf("%w: %v", domain.ErrPlatformRefundAuditFailed, auditErr)
+		}
 		return nil, fmt.Errorf("%w: provider status is %s", domain.ErrPlatformRefundRequeueBlocked, provStatus)
 	}
 
 	if !isCashfreeNotFoundError(fetchErr) {
+		// Non-404 fetch error (timeout, 5xx, network): preserve dead_letter, return error.
 		return nil, fmt.Errorf("%w: %v", domain.ErrPlatformRefundProviderFetchFailed, fetchErr)
 	}
 
-	// Provider returned 404; verify local refund is still eligible for dispatch ('initiated' & empty cf_refund_id).
-	if domain.NormalizeRefundStatus(rc.Refund.Status) != domain.RefundStatusInitiated ||
-		(rc.Refund.CFRefundID != nil && strings.TrimSpace(*rc.Refund.CFRefundID) != "") {
-		provStatus := "NOT_FOUND_404"
-		ev, _ := json.Marshal(map[string]any{
-			"blocked_reason":   "local_refund_not_eligible_for_requeue",
-			"local_status":     rc.Refund.Status,
-			"has_cf_refund_id": rc.Refund.CFRefundID != nil && strings.TrimSpace(*rc.Refund.CFRefundID) != "",
-			"order_id":         orderID,
-			"refund_reference": refundRef,
+	// FINDING 1 — HTTP 404 is INCONCLUSIVE. Cashfree may or may not have created the refund.
+	// We MUST NOT requeue. Route refund to needs_review; keep command in dead_letter.
+	// Use ApplyRefundReconcile (transactional) so the state change and audit are atomic.
+	provStatus404 := "NOT_FOUND_404"
+	inconclusiveEv, _ := json.Marshal(map[string]any{
+		"blocked_reason":    "cashfree_404_inconclusive_requeue_blocked",
+		"http_status":       http.StatusNotFound,
+		"order_id":          orderID,
+		"refund_reference":  refundRef,
+		"x_idempotency_key": xIdempotencyKey,
+		"local_status":      rc.Refund.Status,
+		"policy":            "HTTP 404 does not authorize requeue; refund routed to needs_review",
+	})
+
+	normLocal := domain.NormalizeRefundStatus(rc.Refund.Status)
+	targetStatus := ""
+	if normLocal == domain.RefundStatusInitiated || normLocal == domain.RefundStatusPending {
+		targetStatus = domain.RefundStatusNeedsReview
+	}
+
+	// Atomic: state change + audit in one transaction (fail closed via ApplyRefundReconcile).
+	_, reconcileErr := s.repo.ApplyRefundReconcile(ctx, domain.ApplyRefundReconcileParams{
+		CommandID:          commandID,
+		ActorID:            actorID,
+		Reason:             reason + " [requeue blocked: Cashfree 404 inconclusive — routed to needs_review]",
+		ExpectedFenceToken: req.ExpectedFenceToken,
+		TargetRefundStatus: targetStatus,
+		CompleteCommand:    false, // keep command in dead_letter
+		Outcome:            "inconclusive_404_requeue_blocked",
+		ProviderStatus:     &provStatus404,
+		XIdempotencyKey:    xIdempotencyKey,
+		EvidencePayload:    inconclusiveEv,
+	})
+	if reconcileErr != nil {
+		// Route-to-needs_review failed; record a secondary rejected audit (fail closed).
+		fallbackEv, _ := json.Marshal(map[string]any{
+			"reconcile_err": reconcileErr.Error(),
+			"order_id":      orderID,
 		})
-		_, _ = s.repo.RecordRejectedRecoveryAudit(ctx, domain.RecordRejectedAuditParams{
+		if _, auditErr := s.repo.RecordRejectedRecoveryAudit(ctx, domain.RecordRejectedAuditParams{
 			CommandID:       commandID,
 			PropertyID:      rc.Command.PropertyID,
 			RefundID:        rc.Refund.ID,
@@ -355,30 +401,17 @@ func (s *PlatformRefundRecoveryService) RequeueDeadLetter(
 			CommandStatus:   string(rc.Command.Status),
 			RefundStatus:    rc.Refund.Status,
 			FenceToken:      rc.Command.FenceToken,
-			ProviderStatus:  &provStatus,
+			ProviderStatus:  &provStatus404,
 			CFRefundID:      rc.Refund.CFRefundID,
 			RefundReference: rc.Refund.RefundReference,
 			XIdempotencyKey: xIdempotencyKey,
-			EvidencePayload: ev,
-		})
-		return nil, domain.ErrPlatformRefundInvalidStateForRequeue
+			EvidencePayload: fallbackEv,
+		}); auditErr != nil {
+			return nil, fmt.Errorf("%w: %v", domain.ErrPlatformRefundAuditFailed, auditErr)
+		}
+		return nil, fmt.Errorf("platform refund requeue: 404 inconclusive needs_review routing failed: %w", reconcileErr)
 	}
 
-	ev, _ := json.Marshal(map[string]any{
-		"http_status":       http.StatusNotFound,
-		"order_id":          orderID,
-		"refund_reference":  refundRef,
-		"x_idempotency_key": xIdempotencyKey,
-		"confirm":           req.Confirm,
-	})
-	return s.repo.ApplyRefundRequeue(ctx, domain.ApplyRefundRequeueParams{
-		CommandID:          commandID,
-		ActorID:            actorID,
-		Reason:             reason,
-		ExpectedFenceToken: req.ExpectedFenceToken,
-		ExtraAttempts:      5,
-		ProviderStatus:     "NOT_FOUND_404",
-		XIdempotencyKey:    xIdempotencyKey,
-		EvidencePayload:    ev,
-	})
+	// Requeue did NOT happen. Return blocked error so the caller is informed.
+	return nil, fmt.Errorf("%w: Cashfree returned HTTP 404 (inconclusive); refund routed to needs_review; use reconcile to resolve", domain.ErrPlatformRefundRequeueBlocked)
 }

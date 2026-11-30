@@ -413,6 +413,7 @@ type PayoutPlatformStore interface {
 	ListPayoutReconciliationCases(ctx context.Context, status *domain.PayoutReconciliationCaseStatus, limit, offset int) ([]domain.PlatformPayoutReconciliationCase, error)
 	ApprovePayoutReconciliationCase(ctx context.Context, caseID uuid.UUID, checkerID uuid.UUID, checkerNotes string) (*domain.PayoutItem, error)
 	RejectPayoutReconciliationCase(ctx context.Context, caseID uuid.UUID, checkerID uuid.UUID, rejectionReason string) (*domain.PlatformPayoutReconciliationCase, error)
+	ListPayoutReconciliationCaseEvents(ctx context.Context, caseID uuid.UUID) ([]domain.PayoutReconciliationCaseEvent, error)
 }
 
 // PaymentIntentQuarantineStore defines store operations for reading quarantined payment orders.

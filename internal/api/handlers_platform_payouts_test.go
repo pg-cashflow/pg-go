@@ -189,6 +189,13 @@ func (m *mockPlatformPayoutStore) RejectPayoutReconciliationCase(ctx context.Con
 	return c, nil
 }
 
+func (m *mockPlatformPayoutStore) ListPayoutReconciliationCaseEvents(ctx context.Context, caseID uuid.UUID) ([]domain.PayoutReconciliationCaseEvent, error) {
+	if _, ok := m.casesByID[caseID]; !ok {
+		return nil, domain.ErrNotFound
+	}
+	return []domain.PayoutReconciliationCaseEvent{}, nil
+}
+
 func setupPlatformPayoutTest(t *testing.T, store *mockPlatformPayoutStore) (*gin.Engine, string, *domain.User) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
