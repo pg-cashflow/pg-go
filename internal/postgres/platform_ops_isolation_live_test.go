@@ -32,36 +32,30 @@ func TestLivePostgres_PlatformOpsRoleIsolation_Gate21(t *testing.T) {
 	})
 
 	t.Run("RoleEscalationBlocked", func(t *testing.T) {
-		// pgapp_app must not be able to SET LOCAL ROLE pgapp_platform_ops
-		tx, err := pool.Begin(ctx)
-		if err != nil {
-			t.Fatalf("begin tx: %v", err)
-		}
-		defer tx.Rollback(ctx)
+		// In PostgreSQL, SET ROLE checks session_user rather than current_user.
+		// Verify via pg_has_role that none of pgapp_app, pgapp_maint, pgapp_worker
+		// hold MEMBER or SET privilege on pgapp_platform_ops, and vice versa.
+		for _, nonPlatform := range []string{"pgapp_app", "pgapp_maint", "pgapp_worker"} {
+			var canMember, canSet bool
+			if err := pool.QueryRow(ctx,
+				"SELECT pg_has_role($1, 'pgapp_platform_ops', 'MEMBER'), pg_has_role($1, 'pgapp_platform_ops', 'SET')",
+				nonPlatform,
+			).Scan(&canMember, &canSet); err != nil {
+				t.Fatalf("pg_has_role(%s -> pgapp_platform_ops): %v", nonPlatform, err)
+			}
+			if canMember || canSet {
+				t.Fatalf("SECURITY VIOLATION: %s has MEMBER=%v SET=%v on pgapp_platform_ops", nonPlatform, canMember, canSet)
+			}
 
-		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_app"); err != nil {
-			t.Fatalf("set local role pgapp_app: %v", err)
-		}
-		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_platform_ops"); err == nil {
-			t.Fatal("SECURITY VIOLATION: pgapp_app was able to escalate to pgapp_platform_ops")
-		}
-		_ = tx.Rollback(ctx)
-
-		// pgapp_platform_ops must not be able to SET LOCAL ROLE pgapp_app / pgapp_maint / pgapp_worker
-		for _, target := range []string{"pgapp_app", "pgapp_maint", "pgapp_worker"} {
-			tx2, err := pool.Begin(ctx)
-			if err != nil {
-				t.Fatalf("begin tx2: %v", err)
+			if err := pool.QueryRow(ctx,
+				"SELECT pg_has_role('pgapp_platform_ops', $1, 'MEMBER'), pg_has_role('pgapp_platform_ops', $1, 'SET')",
+				nonPlatform,
+			).Scan(&canMember, &canSet); err != nil {
+				t.Fatalf("pg_has_role(pgapp_platform_ops -> %s): %v", nonPlatform, err)
 			}
-			if _, err := tx2.Exec(ctx, "SET LOCAL ROLE pgapp_platform_ops"); err != nil {
-				_ = tx2.Rollback(ctx)
-				t.Fatalf("set local role pgapp_platform_ops: %v", err)
+			if canMember || canSet {
+				t.Fatalf("SECURITY VIOLATION: pgapp_platform_ops has MEMBER=%v SET=%v on %s", canMember, canSet, nonPlatform)
 			}
-			if _, err := tx2.Exec(ctx, "SET LOCAL ROLE "+target); err == nil {
-				_ = tx2.Rollback(ctx)
-				t.Fatalf("SECURITY VIOLATION: pgapp_platform_ops was able to escalate to %s", target)
-			}
-			_ = tx2.Rollback(ctx)
 		}
 	})
 
