@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pg-cashflow/pg-go/internal/domain"
@@ -18,6 +19,24 @@ type mockCommandTx struct {
 	lastSQL      string
 	lastArgs     []any
 	rowsAffected *int64
+	queryRowFn   func(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (m *mockCommandTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	m.lastSQL = sql
+	m.lastArgs = args
+	if m.queryRowFn != nil {
+		return m.queryRowFn(ctx, sql, args...)
+	}
+	return nil
+}
+
+type mockCommandRow struct {
+	scanFn func(dest ...any) error
+}
+
+func (r *mockCommandRow) Scan(dest ...any) error {
+	return r.scanFn(dest...)
 }
 
 func (m *mockCommandTx) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
@@ -137,4 +156,124 @@ func TestPaymentCommandRepo_RecordCommandFailureTx_DeadLetter(t *testing.T) {
 			t.Fatalf("expected SQL to check status processing, got: %s", tx.lastSQL)
 		}
 	})
+
+	t.Run("requeued command uses LastRequeuedAt instead of CreatedAt for retry age", func(t *testing.T) {
+		tx := &mockCommandTx{}
+		recentRequeue := time.Now().Add(-1 * time.Hour)
+		cmd := &domain.PaymentCommand{
+			ID:             106,
+			AttemptCount:   13,
+			MaxAttempts:    17,
+			CreatedAt:      time.Now().Add(-72 * time.Hour),
+			LastRequeuedAt: &recentRequeue,
+			FenceToken:     9,
+		}
+
+		err := repo.RecordCommandFailureTx(ctx, tx, cmd, "transient 503 after requeue", 15*time.Second)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cmd.Status != domain.PaymentCommandStatusPending {
+			t.Fatalf("expected requeued command within 48h of LastRequeuedAt to stay pending, got %s", cmd.Status)
+		}
+		if !strings.Contains(tx.lastSQL, "status = 'pending'") {
+			t.Fatalf("expected SQL to set status pending, got: %s", tx.lastSQL)
+		}
+	})
+
+	t.Run("requeued command dead-letters when LastRequeuedAt exceeds MaxPaymentCommandRetryAge", func(t *testing.T) {
+		tx := &mockCommandTx{}
+		staleRequeue := time.Now().Add(-49 * time.Hour)
+		cmd := &domain.PaymentCommand{
+			ID:             107,
+			AttemptCount:   13,
+			MaxAttempts:    17,
+			CreatedAt:      time.Now().Add(-96 * time.Hour),
+			LastRequeuedAt: &staleRequeue,
+			FenceToken:     10,
+		}
+
+		err := repo.RecordCommandFailureTx(ctx, tx, cmd, "expired post-requeue age", 15*time.Second)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cmd.Status != domain.PaymentCommandStatusDeadLetter {
+			t.Fatalf("expected status dead_letter when LastRequeuedAt > 48h, got %s", cmd.Status)
+		}
+	})
+}
+
+func TestPaymentCommandRepo_LockAndClaimCommandTx_ScansRecoveryColumns(t *testing.T) {
+	repo := NewPaymentCommandRepo(nil)
+	ctx := context.Background()
+
+	propID := uuid.New()
+	sourceID := uuid.New()
+	actorID := uuid.New()
+	createdAt := time.Now().Add(-72 * time.Hour).UTC()
+	requeuedAt := time.Now().Add(-1 * time.Hour).UTC()
+	reconciledAt := time.Now().Add(-2 * time.Hour).UTC()
+	requeueReason := "Cashfree confirmed 404; safe retry"
+	outcome := "inconclusive_404"
+	provStatus := "NOT_FOUND_404"
+
+	var queries []string
+	tx := &mockCommandTx{
+		queryRowFn: func(ctx context.Context, sql string, args ...any) pgx.Row {
+			queries = append(queries, sql)
+			if strings.Contains(sql, "FOR UPDATE SKIP LOCKED") {
+				return &mockCommandRow{
+					scanFn: func(dest ...any) error {
+						if len(dest) != 24 {
+							return fmt.Errorf("expected 24 scanned columns in LockAndClaimCommandTx, got %d", len(dest))
+						}
+						*dest[0].(*int64) = 555
+						*dest[1].(*string) = domain.PaymentCommandRefundDispatch
+						*dest[2].(*uuid.UUID) = propID
+						*dest[3].(*uuid.UUID) = sourceID
+						*dest[4].(*[]byte) = []byte(`{}`)
+						*dest[5].(*string) = "refund_dispatch:" + sourceID.String()
+						*dest[6].(*domain.PaymentCommandStatus) = domain.PaymentCommandStatusPending
+						*dest[7].(*int) = 12
+						*dest[8].(*int) = 17
+						*dest[11].(*time.Time) = time.Now().UTC()
+						*dest[12].(*time.Time) = createdAt
+						*dest[15].(*int64) = 6
+						*dest[16].(*int) = 1
+						*dest[17].(**time.Time) = &requeuedAt
+						*dest[18].(**uuid.UUID) = &actorID
+						*dest[19].(**string) = &requeueReason
+						*dest[20].(**time.Time) = &reconciledAt
+						*dest[21].(**uuid.UUID) = &actorID
+						*dest[22].(**string) = &outcome
+						*dest[23].(**string) = &provStatus
+						return nil
+					},
+				}
+			}
+			return &mockCommandRow{
+				scanFn: func(dest ...any) error {
+					*dest[0].(*int64) = 7
+					return nil
+				},
+			}
+		},
+	}
+
+	cmd, err := repo.LockAndClaimCommandTx(ctx, tx, 555, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cmd == nil {
+		t.Fatal("expected claimed command, got nil")
+	}
+	if cmd.LastRequeuedAt == nil || !cmd.LastRequeuedAt.Equal(requeuedAt) {
+		t.Fatalf("expected LastRequeuedAt=%v, got %v", requeuedAt, cmd.LastRequeuedAt)
+	}
+	if cmd.RequeueCount != 1 || cmd.FenceToken != 7 || cmd.AttemptCount != 13 {
+		t.Fatalf("unexpected claimed command state: requeue_count=%d fence=%d attempts=%d", cmd.RequeueCount, cmd.FenceToken, cmd.AttemptCount)
+	}
+	if !cmd.RetryWindowStart().Equal(requeuedAt) {
+		t.Fatalf("expected RetryWindowStart()=%v, got %v", requeuedAt, cmd.RetryWindowStart())
+	}
 }

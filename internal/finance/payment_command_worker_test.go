@@ -105,3 +105,34 @@ func TestPaymentCommandWorker_ComputeBackoff(t *testing.T) {
 		t.Errorf("expected backoff capped at 900s, got %v", bMax)
 	}
 }
+
+func TestPaymentCommandWorker_RetryAgeAfterRequeue(t *testing.T) {
+	recentRequeue := time.Now().Add(-2 * time.Hour)
+	staleRequeue := time.Now().Add(-49 * time.Hour)
+
+	requeuedFresh := &domain.PaymentCommand{
+		ID:             201,
+		AttemptCount:   13,
+		MaxAttempts:    17,
+		CreatedAt:      time.Now().Add(-72 * time.Hour),
+		LastRequeuedAt: &recentRequeue,
+	}
+	anchor := requeuedFresh.RetryWindowStart()
+	isDeadLetter := requeuedFresh.AttemptCount >= requeuedFresh.MaxAttempts || (!anchor.IsZero() && time.Since(anchor) > domain.MaxPaymentCommandRetryAge)
+	if isDeadLetter {
+		t.Fatalf("expected requeued command within 48h of LastRequeuedAt not to be dead-lettered (anchor=%v)", anchor)
+	}
+
+	requeuedExpired := &domain.PaymentCommand{
+		ID:             202,
+		AttemptCount:   13,
+		MaxAttempts:    17,
+		CreatedAt:      time.Now().Add(-96 * time.Hour),
+		LastRequeuedAt: &staleRequeue,
+	}
+	expiredAnchor := requeuedExpired.RetryWindowStart()
+	isExpiredDeadLetter := requeuedExpired.AttemptCount >= requeuedExpired.MaxAttempts || (!expiredAnchor.IsZero() && time.Since(expiredAnchor) > domain.MaxPaymentCommandRetryAge)
+	if !isExpiredDeadLetter {
+		t.Fatalf("expected requeued command >48h past LastRequeuedAt to dead-letter (anchor=%v)", expiredAnchor)
+	}
+}
