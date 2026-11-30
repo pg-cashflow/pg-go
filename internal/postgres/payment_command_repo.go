@@ -102,7 +102,9 @@ func (r *PaymentCommandRepo) LockAndClaimCommandTx(ctx context.Context, tx pgx.T
 	err := tx.QueryRow(ctx, `
 		SELECT id, command_type, property_id, source_id, payload, idempotency_key,
 		       status, attempt_count, max_attempts, last_error, locked_until, next_retry_at,
-		       created_at, processed_at, failed_at, fence_token
+		       created_at, processed_at, failed_at, fence_token,
+		       requeue_count, last_requeued_at, last_requeued_by, last_requeue_reason,
+		       last_reconciled_at, last_reconciled_by, last_reconcile_outcome, last_provider_status
 		FROM payment_commands
 		WHERE id = $1
 		  AND status IN ('pending', 'processing')
@@ -112,6 +114,8 @@ func (r *PaymentCommandRepo) LockAndClaimCommandTx(ctx context.Context, tx pgx.T
 		&cmd.ID, &cmd.CommandType, &cmd.PropertyID, &cmd.SourceID, &cmd.Payload, &cmd.IdempotencyKey,
 		&cmd.Status, &cmd.AttemptCount, &cmd.MaxAttempts, &lastError, &lockedUntil, &cmd.NextRetryAt,
 		&cmd.CreatedAt, &processedAt, &failedAt, &cmd.FenceToken,
+		&cmd.RequeueCount, &cmd.LastRequeuedAt, &cmd.LastRequeuedBy, &cmd.LastRequeueReason,
+		&cmd.LastReconciledAt, &cmd.LastReconciledBy, &cmd.LastReconcileOutcome, &cmd.LastProviderStatus,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -190,7 +194,8 @@ func (r *PaymentCommandRepo) RecordCommandFailureTx(
 	errorMsg string,
 	retryDelay time.Duration,
 ) error {
-	if cmd.AttemptCount >= cmd.MaxAttempts || (!cmd.CreatedAt.IsZero() && time.Since(cmd.CreatedAt) > domain.MaxPaymentCommandRetryAge) {
+	retryAnchor := cmd.RetryWindowStart()
+	if cmd.AttemptCount >= cmd.MaxAttempts || (!retryAnchor.IsZero() && time.Since(retryAnchor) > domain.MaxPaymentCommandRetryAge) {
 		reason := "exceeded max attempts"
 		if cmd.AttemptCount < cmd.MaxAttempts {
 			reason = "exceeded max retry age"
@@ -202,6 +207,7 @@ func (r *PaymentCommandRepo) RecordCommandFailureTx(
 			"idempotency_key", cmd.IdempotencyKey,
 			"attempts", cmd.AttemptCount,
 			"created_at", cmd.CreatedAt,
+			"last_requeued_at", cmd.LastRequeuedAt,
 			"error", errorMsg,
 		)
 		cmd.Status = domain.PaymentCommandStatusDeadLetter

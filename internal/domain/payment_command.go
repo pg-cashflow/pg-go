@@ -76,6 +76,18 @@ type PaymentCommand struct {
 	LastProviderStatus   *string              `json:"last_provider_status,omitempty"`
 }
 
+// RetryWindowStart returns the anchor timestamp for MaxPaymentCommandRetryAge:
+// LastRequeuedAt when a dead-lettered command has been explicitly requeued, otherwise CreatedAt.
+func (c *PaymentCommand) RetryWindowStart() time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	if c.LastRequeuedAt != nil && !c.LastRequeuedAt.IsZero() {
+		return *c.LastRequeuedAt
+	}
+	return c.CreatedAt
+}
+
 // Platform refund dead-letter recovery types.
 
 // PlatformRefundDeadLetterFilter configures listing of dead-letter refund commands.

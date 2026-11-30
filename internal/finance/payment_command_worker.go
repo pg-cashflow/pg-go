@@ -115,7 +115,8 @@ func (w *PaymentCommandWorker) ProcessSingleCommand(ctx context.Context, id int6
 	}
 
 	retryDelay := w.computeBackoff(cmd.AttemptCount)
-	isDeadLetter := cmd.AttemptCount >= cmd.MaxAttempts || time.Since(cmd.CreatedAt) > domain.MaxPaymentCommandRetryAge
+	retryAnchor := cmd.RetryWindowStart()
+	isDeadLetter := cmd.AttemptCount >= cmd.MaxAttempts || (!retryAnchor.IsZero() && time.Since(retryAnchor) > domain.MaxPaymentCommandRetryAge)
 	if err := w.repo.RecordCommandFailureTx(ctx, updateTx, cmd, execErr.Error(), retryDelay); err != nil {
 		if errors.Is(err, domain.ErrPaymentCommandLeaseLost) {
 			slog.Warn("payment command lease lost; skipping failure write", "command_id", cmd.ID, "fence_token", cmd.FenceToken)

@@ -686,7 +686,8 @@ func (r *PlatformRefundRepo) ApplyRefundRequeue(ctx context.Context, params doma
 		}
 
 		if domain.NormalizeRefundStatus(rf.Status) != domain.RefundStatusInitiated ||
-			(rf.CFRefundID != nil && strings.TrimSpace(*rf.CFRefundID) != "") {
+			(rf.CFRefundID != nil && strings.TrimSpace(*rf.CFRefundID) != "") ||
+			(rf.ProviderRefundID != nil && strings.TrimSpace(*rf.ProviderRefundID) != "") {
 			return domain.ErrPlatformRefundInvalidStateForRequeue
 		}
 
