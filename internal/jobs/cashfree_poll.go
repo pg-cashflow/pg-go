@@ -90,6 +90,11 @@ type RefundOperationLocker interface {
 	TryLockRefundOperation(ctx context.Context, refundID uuid.UUID) (acquired bool, unlock func(), err error)
 }
 
+// OrderSettlementSyncer reconciles unsettled paid Cashfree orders into gateway_settlements and the ledger.
+type OrderSettlementSyncer interface {
+	SyncPendingOrderSettlements(ctx context.Context, source domain.IngestionSource, limit int) (int, error)
+}
+
 // RefundStuckAlerter notifies operators when a refund is stuck or transitions to needs_review.
 type RefundStuckAlerter interface {
 	NotifyRefundStuck(ctx context.Context, refundID, orderID string, amountPaise int64, reason string, age time.Duration) error
@@ -107,6 +112,7 @@ type CashfreePollJob struct {
 	RefundLocker     RefundOperationLocker
 	Referrals        ReferralClawback
 	RefundAlerter    RefundStuckAlerter
+	SettlementSyncer OrderSettlementSyncer
 	StaleAfter       time.Duration
 	RefundStaleAfter time.Duration
 	Now              func() time.Time
@@ -121,6 +127,11 @@ func (j *CashfreePollJob) Run(ctx context.Context) error {
 	}
 	if j.Refunds != nil && j.RefundClient != nil {
 		if err := j.runRefunds(ctx); err != nil {
+			return err
+		}
+	}
+	if j.SettlementSyncer != nil {
+		if _, err := j.SettlementSyncer.SyncPendingOrderSettlements(ctx, domain.IngestionOrderFetch, 50); err != nil {
 			return err
 		}
 	}

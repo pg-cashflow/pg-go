@@ -306,15 +306,20 @@ func (r *KYCRepo) RevokeConsent(ctx context.Context, tenantID uuid.UUID, actor s
 			return fmt.Errorf("kyc: revoke verification records: %w", err)
 		}
 
-		// 3. Clear tenant profile Aadhaar last 4
+		// 3. Clear tenant profile Aadhaar last 4 and any minor/guardian PII
 		_, err = tx.Exec(ctx, `
 			UPDATE tenants
 			SET aadhaar_last4 = NULL,
-				updated_at = $2
+			    guardian_name = NULL,
+			    guardian_phone = NULL,
+			    guardian_relation = NULL,
+			    guardian_kyc_reference_id = NULL,
+			    guardian_consent_verified_at = NULL,
+			    updated_at = $2
 			WHERE id = $1
 		`, tenantID, now)
 		if err != nil {
-			return fmt.Errorf("kyc: clear tenant aadhaar_last4: %w", err)
+			return fmt.Errorf("kyc: clear tenant pii fields: %w", err)
 		}
 
 		// 3b. Reconcile any outstanding webhook inbox items for this tenant's verifications

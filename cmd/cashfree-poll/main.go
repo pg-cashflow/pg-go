@@ -11,6 +11,7 @@ import (
 	"github.com/joho/godotenv"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/config"
+	"github.com/pg-cashflow/pg-go/internal/finance"
 	"github.com/pg-cashflow/pg-go/internal/jobs"
 	"github.com/pg-cashflow/pg-go/internal/payment"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
@@ -66,16 +67,23 @@ func main() {
 	})
 
 	cfClient := cashfree.NewClient(cfCfg)
+	financeRepo := postgres.NewFinanceRepo(pool)
+	financeSvc := finance.NewService(financeRepo, nil)
+	settlementRepo := postgres.NewSettlementRepo(pool)
+	settlementReconciler := finance.NewSettlementReconciler(settlementRepo, intentRepo, dueRepo, paymentRepo, financeSvc)
+	settlementReconciler.OrderFetcher = cfClient
+
 	job := &jobs.CashfreePollJob{
-		Intents:      intentRepo,
-		Dues:         dueRepo,
-		Client:       cfClient,
-		Settle:       paySvc,
-		OrderSettler: orderSettler,
-		Refunds:      paymentRepo,
-		RefundClient: cfClient,
-		Referrals:    referralSvc,
-		Log:          slog.Default(),
+		Intents:          intentRepo,
+		Dues:             dueRepo,
+		Client:           cfClient,
+		Settle:           paySvc,
+		OrderSettler:     orderSettler,
+		Refunds:          paymentRepo,
+		RefundClient:     cfClient,
+		Referrals:        referralSvc,
+		SettlementSyncer: settlementReconciler,
+		Log:              slog.Default(),
 	}
 	release, acquired, err := jobs.AcquireJobLock(ctx, pool, jobs.CashfreePollLockName)
 	if err != nil {
