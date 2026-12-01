@@ -123,7 +123,7 @@ func RequireOwnerOrManagerOrTenant(jwtSecret string, users UserLookup) gin.Handl
 func RequireActiveTenantIfTenant(tenantRepo TenantRepository) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims, ok := ClaimsFromContext(c)
-		if !ok || claims.Role != domain.RoleTenant {
+		if !ok || claims.Role != domain.RoleTenant || claims.TenantID == nil {
 			c.Next()
 			return
 		}

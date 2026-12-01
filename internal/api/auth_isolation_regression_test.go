@@ -39,6 +39,18 @@ type capStoreStub struct {
 func (s *capStoreStub) HasActive(_ context.Context, propID, userID uuid.UUID, capName string) (bool, error) {
 	return s.grants[propID.String()+"|"+userID.String()+"|"+capName], nil
 }
+func (s *capStoreStub) ListActive(context.Context, uuid.UUID, uuid.UUID) ([]string, error) {
+	return nil, nil
+}
+func (s *capStoreStub) Grant(context.Context, uuid.UUID, uuid.UUID, string, uuid.UUID) error {
+	return nil
+}
+func (s *capStoreStub) Revoke(context.Context, uuid.UUID, uuid.UUID, string) error {
+	return nil
+}
+func (s *capStoreStub) RevokeAll(context.Context, uuid.UUID, uuid.UUID) error {
+	return nil
+}
 
 type vacateUserRepoStub struct {
 	usersByID     map[uuid.UUID]*domain.User
