@@ -1,4 +1,4 @@
-.PHONY: migrate server test test-db coverage golden vet
+.PHONY: migrate server test test-db pg17-gate coverage golden vet
 
 migrate:
 	go run ./cmd/migrate/
@@ -12,6 +12,9 @@ test:
 test-db:
 	go clean -testcache
 	set REQUIRE_DB=1&& go test -count=1 ./...
+
+pg17-gate:
+	go run ./scripts/pg17_release_gate.go -out pg17-release-gate-report.json
 
 coverage:
 	go test -coverprofile=coverage.out ./...
