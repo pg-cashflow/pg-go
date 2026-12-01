@@ -468,17 +468,25 @@ func isFinancialMutation(c *gin.Context) bool {
 	}
 	m := c.Request.Method
 	p := c.Request.URL.Path
-	if m == http.MethodGet {
-		return strings.Contains(p, "/kyc/") ||
+	if m == http.MethodGet || m == http.MethodHead {
+		return strings.Contains(p, "/kyc") ||
 			strings.HasSuffix(p, "/id-photo") ||
-			strings.HasSuffix(p, "/export")
+			strings.HasSuffix(p, "/export") ||
+			strings.Contains(p, "/platform/") ||
+			strings.Contains(p, "/auth/sessions") ||
+			strings.Contains(p, "/bank-accounts") ||
+			strings.Contains(p, "/payouts") ||
+			strings.Contains(p, "/refund") ||
+			strings.Contains(p, "/finance/") ||
+			strings.Contains(p, "/managers") ||
+			strings.Contains(p, "/staff")
 	}
 	if m != http.MethodPost && m != http.MethodPut && m != http.MethodPatch && m != http.MethodDelete {
 		return false
 	}
 	return strings.Contains(p, "/finance/") ||
 		strings.Contains(p, "/pay") ||
-		strings.Contains(p, "/payouts/") ||
+		strings.Contains(p, "/payouts") ||
 		strings.Contains(p, "/refund") ||
 		strings.Contains(p, "/vacate") ||
 		strings.Contains(p, "/capital") ||

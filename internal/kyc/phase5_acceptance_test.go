@@ -242,6 +242,10 @@ func (r *fakePropertyIsolationRepo) VerifyPropertyOwnership(_ context.Context, _
 	return propertyID == r.validPropertyID, nil
 }
 
+func (r *fakePropertyIsolationRepo) RecordEvidenceAccess(_ context.Context, _, _ uuid.UUID, _, _ string) error {
+	return nil
+}
+
 func (r *fakePropertyIsolationRepo) GetKYCDocument(_ context.Context, _ uuid.UUID) ([]byte, string, error) {
 	return r.docBytes, r.contentType, nil
 }

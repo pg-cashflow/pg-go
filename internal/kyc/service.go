@@ -90,6 +90,7 @@ type KYCRepo interface {
 	ListPendingReviews(ctx context.Context, propertyID uuid.UUID) ([]domain.KYCVerification, error)
 	GetVerificationByID(ctx context.Context, id uuid.UUID) (*domain.KYCVerification, error)
 	GetKYCDocument(ctx context.Context, id uuid.UUID) ([]byte, string, error)
+	RecordEvidenceAccess(ctx context.Context, tenantID, verificationID uuid.UUID, actor, accessType string) error
 	VerifyPropertyOwnership(ctx context.Context, verificationID, propertyID uuid.UUID) (bool, error)
 	RecordFailureAndCount(ctx context.Context, tenantID uuid.UUID, method domain.KYCMethod, reasonCode string, windowMinutes int) (int, error)
 	CountAndRecordOTPAttemptTx(ctx context.Context, tenantID uuid.UUID, maxAllowed int, window time.Duration) (int, error)
@@ -877,6 +878,11 @@ func (s *Service) GetAttestedPhoto(ctx context.Context, tenantID uuid.UUID) ([]b
 	return s.repo.GetAttestedPhoto(ctx, tenantID)
 }
 
+// RecordEvidenceAccess durably records an audit log entry when KYC evidence is accessed.
+func (s *Service) RecordEvidenceAccess(ctx context.Context, tenantID, verificationID uuid.UUID, actor, accessType string) error {
+	return s.repo.RecordEvidenceAccess(ctx, tenantID, verificationID, actor, accessType)
+}
+
 // GetKYCDocument retrieves the document file bytes or fallback photo for owner inspection.
 func (s *Service) GetKYCDocument(ctx context.Context, id, propertyID uuid.UUID) ([]byte, string, error) {
 	ok, err := s.repo.VerifyPropertyOwnership(ctx, id, propertyID)
@@ -1140,8 +1146,17 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 	if v == nil {
 		return nil, domain.ErrVerificationNotFound
 	}
+	if v.VendorReferenceID != "" && verificationIDStr != "" && v.VendorReferenceID != verificationIDStr {
+		return nil, fmt.Errorf("kyc service: digilocker callback verification_id mismatch (%s vs %s)", v.VendorReferenceID, verificationIDStr)
+	}
 	if v.CFReferenceID != nil && *v.CFReferenceID != "" && cfRefID != "" && *v.CFReferenceID != cfRefID {
 		return nil, fmt.Errorf("kyc service: digilocker callback cf_reference_id mismatch (%s vs %s)", *v.CFReferenceID, cfRefID)
+	}
+	if (v.CFReferenceID == nil || *v.CFReferenceID == "") && cfRefID != "" {
+		if err := s.repo.UpdateCFReferenceIDTx(ctx, v.ID, cfRefID); err != nil {
+			return nil, fmt.Errorf("kyc service: persist digilocker cf_reference_id: %w", err)
+		}
+		v.CFReferenceID = &cfRefID
 	}
 
 	// Terminal states and completed retrieval (pending_manual_review) are immutable to callbacks.
@@ -1210,8 +1225,12 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 			return s.repo.GetVerificationByID(ctx, v.ID)
 		}
 
-		tenantName, _ := s.repo.GetTenantName(ctx, v.TenantID)
-		nameMismatch := !domain.IsNameMatch(tenantName, doc.Name)
+		tenantName, err := s.repo.GetTenantName(ctx, v.TenantID)
+		if err != nil {
+			return nil, fmt.Errorf("kyc service: load tenant name for digilocker: %w", err)
+		}
+		nameCmp := domain.CompareNames(tenantName, doc.Name)
+		nameMismatch := !nameCmp.Matched
 
 		canonicalDOB, isDedupable, _ := domain.NormalizeDOB(doc.DOB)
 		var majorityDate *time.Time
@@ -1228,13 +1247,15 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 		_ = isDedupable
 		_ = majorityDate
 		ocrJSON, _ := json.Marshal(map[string]any{
-			"document_type": "aadhaar",
-			"source":        "digilocker",
-			"name":          doc.Name,
-			"dob":           doc.DOB,
-			"gender":        doc.Gender,
-			"masked_uid":    doc.MaskedUID,
-			"name_mismatch": nameMismatch,
+			"document_type":      "aadhaar",
+			"source":             "digilocker",
+			"name":               doc.Name,
+			"dob":                doc.DOB,
+			"gender":             doc.Gender,
+			"masked_uid":         doc.MaskedUID,
+			"name_mismatch":      nameMismatch,
+			"name_match_score":   nameCmp.Score,
+			"name_match_reason":  nameCmp.Reason,
 		})
 		return s.repo.SubmitManualReviewTx(ctx, v.ID, doc.MaskedUID, identityHash, string(ocrJSON), "", doc.PhotoBytes, "image/jpeg", actor, "aadhaar")
 	}

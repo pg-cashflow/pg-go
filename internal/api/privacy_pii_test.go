@@ -104,6 +104,9 @@ func (s *stubPIIKYCService) VerifyDocument(_ context.Context, _ uuid.UUID, _ io.
 func (s *stubPIIKYCService) GetAttestedPhoto(_ context.Context, _ uuid.UUID) ([]byte, error) {
 	return []byte("fake-attested-photo"), nil
 }
+func (s *stubPIIKYCService) RecordEvidenceAccess(_ context.Context, _, _ uuid.UUID, _, _ string) error {
+	return nil
+}
 func (s *stubPIIKYCService) GetKYCDocument(_ context.Context, _, _ uuid.UUID) ([]byte, string, error) {
 	return []byte("fake-document"), "application/pdf", nil
 }

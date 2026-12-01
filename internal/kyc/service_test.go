@@ -269,6 +269,9 @@ func (f *fakeRepo) SubmitManualReviewTx(_ context.Context, id uuid.UUID, maskedU
 	f.docContentType = docContentType
 	return v, nil
 }
+func (f *fakeRepo) RecordEvidenceAccess(_ context.Context, _, _ uuid.UUID, _, _ string) error {
+	return nil
+}
 func (f *fakeRepo) GetKYCDocument(_ context.Context, _ uuid.UUID) ([]byte, string, error) {
 	if len(f.attestedPhoto) > 0 {
 		return f.attestedPhoto, "image/jpeg", nil

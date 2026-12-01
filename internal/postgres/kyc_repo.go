@@ -317,6 +317,25 @@ func (r *KYCRepo) RevokeConsent(ctx context.Context, tenantID uuid.UUID, actor s
 			return fmt.Errorf("kyc: clear tenant aadhaar_last4: %w", err)
 		}
 
+		// 3b. Reconcile any outstanding webhook inbox items for this tenant's verifications
+		// so queued callbacks cannot re-process after DPDP consent revocation.
+		_, err = tx.Exec(ctx, `
+			UPDATE kyc_webhook_inbox
+			SET processing_status = 'processed',
+				processed_at = $2,
+				last_error = 'consent_revoked',
+				lease_token = NULL,
+				lease_expires_at = NULL
+			WHERE processing_status IN ('pending', 'processing', 'failed')
+			  AND (
+				verification_id IN (SELECT vendor_reference_id FROM kyc_verification WHERE tenant_id = $1 AND vendor_reference_id <> '')
+				OR reference_id IN (SELECT cf_reference_id FROM kyc_verification WHERE tenant_id = $1 AND cf_reference_id IS NOT NULL)
+			  )
+		`, tenantID, now)
+		if err != nil {
+			return fmt.Errorf("kyc: reconcile inbox on consent revocation: %w", err)
+		}
+
 		// 4. Audit trail entry
 		if err := r.appendAuditLogTx(ctx, tx, tenantID, actor, "consent_revoked", "consent revoked and PII scrubbed", now); err != nil {
 			return fmt.Errorf("kyc: append revoke audit log: %w", err)
@@ -1040,6 +1059,14 @@ func (r *KYCRepo) ExpireConsentWindowPendingDigiLocker(ctx context.Context, cuto
 		UPDATE kyc_verification
 		SET status = 'failed',
 			failure_reason = 'consent_window_expired',
+			masked_uid = NULL,
+			identity_hash = NULL,
+			attested_photo_bytes = NULL,
+			photo_stored = FALSE,
+			document_bytes = NULL,
+			document_content_type = NULL,
+			document_url = NULL,
+			ocr_data = NULL,
 			updated_at = NOW()
 		WHERE status = 'pending'
 		  AND method = 'digilocker'
@@ -1101,6 +1128,9 @@ func (r *KYCRepo) ExpireLapsedVerifications(ctx context.Context, now time.Time) 
 				UPDATE kyc_verification
 				SET status = 'expired',
 					document_bytes = NULL,
+					document_content_type = NULL,
+					document_url = NULL,
+					ocr_data = NULL,
 					attested_photo_bytes = NULL,
 					photo_stored = FALSE,
 					failure_reason = 'validity period lapsed',
@@ -1374,6 +1404,16 @@ func (r *KYCRepo) SubmitManualReviewTx(
 			isDedupable = false
 		}
 
+		nameMismatch := false
+		if ocrData != "" {
+			var parsedOCR struct {
+				NameMismatch bool `json:"name_mismatch"`
+			}
+			if jErr := json.Unmarshal([]byte(ocrData), &parsedOCR); jErr == nil {
+				nameMismatch = parsedOCR.NameMismatch
+			}
+		}
+
 		updated, err = r.scanKYCVerification(tx.QueryRow(ctx, `
 			UPDATE kyc_verification
 			SET status = 'pending_manual_review',
@@ -1385,10 +1425,11 @@ func (r *KYCRepo) SubmitManualReviewTx(
 				document_content_type = $7,
 				is_dedupable = $8,
 				document_type = $9,
+				name_mismatch = $11,
 				updated_at = $10
 			WHERE id = $1 AND status IN ('pending', 'request_unknown')
 			RETURNING `+kycVerificationCols+`
-		`, verificationID, maskedUID, identityHash, ocrToStore, documentURL, encDocBytes, documentContentType, isDedupable, docTypeVal, now))
+		`, verificationID, maskedUID, identityHash, ocrToStore, documentURL, encDocBytes, documentContentType, isDedupable, docTypeVal, now, nameMismatch))
 		if err != nil {
 			return fmt.Errorf("kyc: update verification to pending_manual_review: %w", err)
 		}
@@ -1492,6 +1533,29 @@ func (r *KYCRepo) UpdateVerificationPendingManualReviewTx(
 			return fmt.Errorf("kyc: append manual review audit log: %w", err)
 		}
 		return nil
+	})
+}
+
+// RecordEvidenceAccess writes a durable hash-chained audit entry to kyc_audit_log
+// whenever a reviewer accesses KYC identity documents or attested photos.
+func (r *KYCRepo) RecordEvidenceAccess(ctx context.Context, tenantID, verificationID uuid.UUID, actor, accessType string) error {
+	now := time.Now().UTC()
+	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+		resolvedTenantID := tenantID
+		if resolvedTenantID == uuid.Nil && verificationID != uuid.Nil {
+			if err := tx.QueryRow(ctx, `SELECT tenant_id FROM kyc_verification WHERE id = $1`, verificationID).Scan(&resolvedTenantID); err != nil {
+				return fmt.Errorf("kyc: resolve tenant for evidence audit: %w", err)
+			}
+		}
+		if resolvedTenantID == uuid.Nil {
+			return errors.New("kyc: tenant_id or verification_id required for evidence access audit")
+		}
+		var exists int
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, resolvedTenantID).Scan(&exists); err != nil {
+			return fmt.Errorf("kyc: lock tenant for evidence audit: %w", err)
+		}
+		details := fmt.Sprintf("access_type=%s verification_id=%s", accessType, verificationID)
+		return r.appendAuditLogTx(ctx, tx, resolvedTenantID, actor, "evidence_accessed", details, now)
 	})
 }
 

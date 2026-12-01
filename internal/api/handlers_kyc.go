@@ -644,6 +644,10 @@ func (h *Handlers) OwnerClearDuplicateKYC(c *gin.Context) {
 		apierr.RespondClientErr(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
 		return
 	}
+	if claims.Role != domain.RoleOwner {
+		apierr.RespondClientErr(c, http.StatusForbidden, "only property owners may perform kyc review actions", apierr.CodeAuthForbidden)
+		return
+	}
 	actor := fmt.Sprintf("owner:%s", claims.UserID)
 
 	if err := svc.ClearDuplicateFlag(c.Request.Context(), v.ID, actor, body.Reason); err != nil {
@@ -745,6 +749,10 @@ func (h *Handlers) OwnerRecordGuardianConsent(c *gin.Context) {
 		apierr.RespondClientErr(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
 		return
 	}
+	if claims.Role != domain.RoleOwner {
+		apierr.RespondClientErr(c, http.StatusForbidden, "only property owners may perform kyc review actions", apierr.CodeAuthForbidden)
+		return
+	}
 	actor := fmt.Sprintf("owner:%s", claims.UserID)
 
 	var refID string
@@ -821,6 +829,10 @@ func (h *Handlers) OwnerApproveGuardianConsent(c *gin.Context) {
 		apierr.RespondClientErr(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
 		return
 	}
+	if claims.Role != domain.RoleOwner {
+		apierr.RespondClientErr(c, http.StatusForbidden, "only property owners may perform kyc review actions", apierr.CodeAuthForbidden)
+		return
+	}
 	actor := fmt.Sprintf("owner:%s", claims.UserID)
 	updatedTenant, err := reviewer.ApproveGuardianConsent(c.Request.Context(), tenantID, propertyID, claims.UserID, actor)
 	if err != nil {
@@ -859,6 +871,10 @@ func (h *Handlers) OwnerRejectGuardianConsent(c *gin.Context) {
 		apierr.RespondClientErr(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
 		return
 	}
+	if claims.Role != domain.RoleOwner {
+		apierr.RespondClientErr(c, http.StatusForbidden, "only property owners may perform kyc review actions", apierr.CodeAuthForbidden)
+		return
+	}
 	actor := fmt.Sprintf("owner:%s", claims.UserID)
 	updatedTenant, err := reviewer.RejectGuardianConsent(c.Request.Context(), tenantID, propertyID, claims.UserID, body.Reason, actor)
 	if err != nil {
@@ -873,6 +889,11 @@ func (h *Handlers) OwnerRejectGuardianConsent(c *gin.Context) {
 func (h *Handlers) OwnerTenantKYCPhoto(c *gin.Context) {
 	svc := h.kycSvcOrErr(c)
 	if svc == nil {
+		return
+	}
+	claims, ok := auth.ClaimsFromContext(c)
+	if !ok || claims.Role != domain.RoleOwner {
+		apierr.RespondClientErr(c, http.StatusForbidden, "only property owners may access kyc evidence", apierr.CodeAuthForbidden)
 		return
 	}
 	propertyID, ok := propertyIDFromClaims(c)
@@ -899,6 +920,11 @@ func (h *Handlers) OwnerTenantKYCPhoto(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "no kyc photo"})
 		return
 	}
+	actor := fmt.Sprintf("owner:%s", claims.UserID)
+	if err := svc.RecordEvidenceAccess(c.Request.Context(), tenantID, uuid.Nil, actor, "attested_photo"); err != nil {
+		respondErr(c, err)
+		return
+	}
 	c.Header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
 	c.Header("Pragma", "no-cache")
 	c.Header("X-Content-Type-Options", "nosniff")
@@ -912,6 +938,11 @@ func (h *Handlers) OwnerTenantKYCPhoto(c *gin.Context) {
 func (h *Handlers) OwnerKYCDocument(c *gin.Context) {
 	svc := h.kycSvcOrErr(c)
 	if svc == nil {
+		return
+	}
+	claims, ok := auth.ClaimsFromContext(c)
+	if !ok || claims.Role != domain.RoleOwner {
+		apierr.RespondClientErr(c, http.StatusForbidden, "only property owners may access kyc evidence", apierr.CodeAuthForbidden)
 		return
 	}
 	propertyID, ok := propertyIDFromClaims(c)
@@ -942,6 +973,11 @@ func (h *Handlers) OwnerKYCDocument(c *gin.Context) {
 	sniffed, sniffErr := kycsvc.SniffDocumentMIME(b)
 	if sniffErr != nil {
 		apierr.RespondClientErr(c, http.StatusUnsupportedMediaType, "stored document is not a supported type", apierr.CodeRequestInvalidBody)
+		return
+	}
+	actor := fmt.Sprintf("owner:%s", claims.UserID)
+	if err := svc.RecordEvidenceAccess(c.Request.Context(), uuid.Nil, id, actor, "kyc_document"); err != nil {
+		respondErr(c, err)
 		return
 	}
 	c.Header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
@@ -988,6 +1024,10 @@ func (h *Handlers) OwnerKYCApprove(c *gin.Context) {
 		apierr.RespondClientErr(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
 		return
 	}
+	if claims.Role != domain.RoleOwner {
+		apierr.RespondClientErr(c, http.StatusForbidden, "only property owners may perform kyc review actions", apierr.CodeAuthForbidden)
+		return
+	}
 	propertyID, ok := propertyIDFromClaims(c)
 	if !ok {
 		return
@@ -1024,6 +1064,10 @@ func (h *Handlers) OwnerKYCReject(c *gin.Context) {
 	claims, ok := auth.ClaimsFromContext(c)
 	if !ok {
 		apierr.RespondClientErr(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
+		return
+	}
+	if claims.Role != domain.RoleOwner {
+		apierr.RespondClientErr(c, http.StatusForbidden, "only property owners may perform kyc review actions", apierr.CodeAuthForbidden)
 		return
 	}
 	propertyID, ok := propertyIDFromClaims(c)

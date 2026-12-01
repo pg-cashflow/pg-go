@@ -891,38 +891,55 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 		LastUsedAt: now,
 	}
 
-	// Pre-validate user existence and status before committing rotation transaction,
-	// and reuse the loaded user/tenant after rotation to avoid duplicate DB round trips (F3).
+	// Pre-validate refresh token, user existence/status, and tenant status BEFORE
+	// committing rotation so transient lookup errors fail closed without consuming
+	// the valid refresh token.
 	var preUser *domain.User
 	var preStatusVerified bool
-	if existingRT, err := s.refreshRepo.GetRefreshTokenByHash(ctx, oldHash); err == nil && existingRT != nil {
-		if u, uerr := s.users.GetByID(ctx, existingRT.UserID); uerr == nil && u != nil {
-			if u.IsDisabled() {
-				if s.refreshRepo != nil {
-					InvalidateFamily(existingRT.FamilyID)
-					_ = s.refreshRepo.RevokeFamily(context.WithoutCancel(ctx), existingRT.FamilyID)
+	existingRT, err := s.refreshRepo.GetRefreshTokenByHash(ctx, oldHash)
+	if err != nil {
+		if errors.Is(err, domain.ErrRefreshTokenNotFound) {
+			return "", "", nil, ErrInvalidToken
+		}
+		return "", "", nil, fmt.Errorf("preflight refresh token: %w", err)
+	}
+	if existingRT != nil {
+		u, uerr := s.users.GetByID(ctx, existingRT.UserID)
+		if uerr != nil {
+			if errors.Is(uerr, pgx.ErrNoRows) || errors.Is(uerr, domain.ErrNotFound) {
+				if rerr := s.revokeFamilyChecked(ctx, existingRT.FamilyID); rerr != nil {
+					return "", "", nil, rerr
 				}
 				return "", "", nil, ErrAccessRevoked
 			}
-			tenantVerified := true
-			if u.TenantID != nil && s.tenants != nil {
-				if t, terr := s.tenants.GetByID(ctx, *u.TenantID); terr == nil && t != nil {
-					if !t.CanSignIn() {
-						if s.refreshRepo != nil {
-							InvalidateFamily(existingRT.FamilyID)
-							_ = s.refreshRepo.RevokeFamily(context.WithoutCancel(ctx), existingRT.FamilyID)
-						}
-						return "", "", nil, ErrTenantVacated
-					}
-				} else if terr != nil {
-					tenantVerified = false
-				}
+			return "", "", nil, fmt.Errorf("preflight load user: %w", uerr)
+		}
+		if u == nil || u.IsDisabled() {
+			if rerr := s.revokeFamilyChecked(ctx, existingRT.FamilyID); rerr != nil {
+				return "", "", nil, rerr
 			}
-			if tenantVerified {
-				preUser = u
-				preStatusVerified = true
+			return "", "", nil, ErrAccessRevoked
+		}
+		if u.TenantID != nil && s.tenants != nil {
+			t, terr := s.tenants.GetByID(ctx, *u.TenantID)
+			if terr != nil {
+				if errors.Is(terr, pgx.ErrNoRows) || errors.Is(terr, domain.ErrNotFound) {
+					if rerr := s.revokeFamilyChecked(ctx, existingRT.FamilyID); rerr != nil {
+						return "", "", nil, rerr
+					}
+					return "", "", nil, ErrTenantVacated
+				}
+				return "", "", nil, fmt.Errorf("preflight load tenant: %w", terr)
+			}
+			if t != nil && !t.CanSignIn() {
+				if rerr := s.revokeFamilyChecked(ctx, existingRT.FamilyID); rerr != nil {
+					return "", "", nil, rerr
+				}
+				return "", "", nil, ErrTenantVacated
 			}
 		}
+		preUser = u
+		preStatusVerified = true
 	}
 
 	rotatedRT, err := s.refreshRepo.RotateTokenTx(ctx, oldHash, newRT)
@@ -951,9 +968,8 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 					return "", "", nil, fmt.Errorf("grace-window load user: %w", uerr)
 				}
 				if user.IsDisabled() {
-					if s.refreshRepo != nil {
-						InvalidateFamily(rotatedRT.FamilyID)
-						_ = s.refreshRepo.RevokeFamily(context.WithoutCancel(ctx), rotatedRT.FamilyID)
+					if rerr := s.revokeFamilyChecked(ctx, rotatedRT.FamilyID); rerr != nil {
+						return "", "", nil, rerr
 					}
 					return "", "", nil, ErrAccessRevoked
 				}
@@ -963,9 +979,8 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 						return "", "", nil, fmt.Errorf("grace-window load tenant: %w", terr)
 					}
 					if t != nil && !t.CanSignIn() {
-						if s.refreshRepo != nil {
-							InvalidateFamily(rotatedRT.FamilyID)
-							_ = s.refreshRepo.RevokeFamily(context.WithoutCancel(ctx), rotatedRT.FamilyID)
+						if rerr := s.revokeFamilyChecked(ctx, rotatedRT.FamilyID); rerr != nil {
+							return "", "", nil, rerr
 						}
 						return "", "", nil, ErrTenantVacated
 					}
@@ -990,9 +1005,8 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 			return "", "", nil, fmt.Errorf("load user: %w", err)
 		}
 		if user.IsDisabled() {
-			if s.refreshRepo != nil {
-				InvalidateFamily(rotatedRT.FamilyID)
-				_ = s.refreshRepo.RevokeFamily(context.WithoutCancel(ctx), rotatedRT.FamilyID)
+			if rerr := s.revokeFamilyChecked(ctx, rotatedRT.FamilyID); rerr != nil {
+				return "", "", nil, rerr
 			}
 			return "", "", nil, ErrAccessRevoked
 		}
@@ -1004,9 +1018,8 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 				return "", "", nil, fmt.Errorf("load tenant: %w", err)
 			}
 			if t != nil && !t.CanSignIn() {
-				if s.refreshRepo != nil {
-					InvalidateFamily(rotatedRT.FamilyID)
-					_ = s.refreshRepo.RevokeFamily(context.WithoutCancel(ctx), rotatedRT.FamilyID)
+				if rerr := s.revokeFamilyChecked(ctx, rotatedRT.FamilyID); rerr != nil {
+					return "", "", nil, rerr
 				}
 				return "", "", nil, ErrTenantVacated
 			}
@@ -1020,6 +1033,17 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 	setCachedTokenVersion(user.ID, user.TokenVersion)
 
 	return newAccessToken, newPlaintext, user, nil
+}
+
+func (s *Service) revokeFamilyChecked(ctx context.Context, familyID uuid.UUID) error {
+	InvalidateFamily(familyID)
+	if s.refreshRepo == nil {
+		return nil
+	}
+	if err := s.refreshRepo.RevokeFamily(context.WithoutCancel(ctx), familyID); err != nil {
+		return fmt.Errorf("revoke session family: %w", err)
+	}
+	return nil
 }
 
 // RevokeUserSessions revokes all stored refresh tokens for a user.

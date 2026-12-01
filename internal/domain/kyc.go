@@ -212,31 +212,86 @@ func (v *KYCVerification) TrustTier() string {
 	}
 }
 
-// IsNameMatch compares two names using token-set overlap after normalization.
-func IsNameMatch(profileName, attestedName string) bool {
+// NameComparisonResult holds structured comparison output between profile and attested names.
+type NameComparisonResult struct {
+	Matched      bool    `json:"matched"`
+	Score        float64 `json:"score"`
+	Reason       string  `json:"reason"`
+	ProfileNorm  string  `json:"profile_norm"`
+	AttestedNorm string  `json:"attested_norm"`
+}
+
+// CompareNames performs a symmetric token-level comparison after normalization.
+// A match requires exact normalized equality OR >= 2/3 token overlap on BOTH sides
+// (handling single-character initials only when remaining full tokens match).
+func CompareNames(profileName, attestedName string) NameComparisonResult {
 	normProfile := NormalizeName(profileName)
 	normAttested := NormalizeName(attestedName)
+	res := NameComparisonResult{
+		ProfileNorm:  normProfile,
+		AttestedNorm: normAttested,
+	}
 	if normProfile == "" || normAttested == "" {
-		return false
+		res.Reason = "empty_name"
+		return res
 	}
 	if normProfile == normAttested {
-		return true
+		res.Matched = true
+		res.Score = 1.0
+		res.Reason = "exact_normalized_match"
+		return res
 	}
 	pTokens := strings.Fields(normProfile)
 	aTokens := strings.Fields(normAttested)
 	if len(pTokens) == 0 || len(aTokens) == 0 {
-		return false
+		res.Reason = "empty_tokens"
+		return res
 	}
-	matchCount := 0
+
+	tokenMatch := func(t1, t2 string) bool {
+		return t1 == t2 || (len(t1) == 1 && strings.HasPrefix(t2, t1)) || (len(t2) == 1 && strings.HasPrefix(t1, t2))
+	}
+
+	pMatched := 0
 	for _, pt := range pTokens {
 		for _, at := range aTokens {
-			if pt == at || (len(pt) == 1 && strings.HasPrefix(at, pt)) || (len(at) == 1 && strings.HasPrefix(pt, at)) {
-				matchCount++
+			if tokenMatch(pt, at) {
+				pMatched++
 				break
 			}
 		}
 	}
-	return matchCount > 0 && matchCount >= (len(pTokens)+1)/2
+	aMatched := 0
+	for _, at := range aTokens {
+		for _, pt := range pTokens {
+			if tokenMatch(at, pt) {
+				aMatched++
+				break
+			}
+		}
+	}
+
+	pRatio := float64(pMatched) / float64(len(pTokens))
+	aRatio := float64(aMatched) / float64(len(aTokens))
+	if pRatio < aRatio {
+		res.Score = pRatio
+	} else {
+		res.Score = aRatio
+	}
+
+	// Symmetric threshold: both sides must have >= 2/3 token coverage (prevents 1-of-2 false matches).
+	if pMatched > 0 && aMatched > 0 && pRatio >= 0.66 && aRatio >= 0.66 {
+		res.Matched = true
+		res.Reason = "symmetric_token_match"
+		return res
+	}
+	res.Reason = "token_mismatch"
+	return res
+}
+
+// IsNameMatch compares two names using structured symmetric token comparison.
+func IsNameMatch(profileName, attestedName string) bool {
+	return CompareNames(profileName, attestedName).Matched
 }
 
 type KYCAuditLog struct {

@@ -221,6 +221,7 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 		if activeCount > 0 && current.RevokedAt != nil && time.Since(*current.RevokedAt) <= domain.RefreshGraceWindow && replacedBy != nil {
 			var leaf *domain.RefreshToken
 			walkID := replacedBy
+			exhausted := true
 			for depth := 0; depth < maxGraceChainDepth && walkID != nil; depth++ {
 				var node domain.RefreshToken
 				var nodeReplacedBy *uuid.UUID
@@ -235,13 +236,44 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 					&node.RevokedAt, &node.FamilyStartedAt, &node.CreatedAt, &nodeReplacedBy,
 				)
 				if err != nil {
-					break // Node missing or query error — stop walk, fall through to family revoke
+					if errors.Is(err, pgx.ErrNoRows) {
+						exhausted = false
+						break
+					}
+					return nil, fmt.Errorf("walk grace chain: %w", err)
 				}
 				if !node.Revoked {
-					leaf = &node
+					if !time.Now().UTC().After(node.ExpiresAt) {
+						leaf = &node
+					}
+					exhausted = false
 					break
 				}
 				walkID = nodeReplacedBy
+			}
+
+			// If the 16-hop walk reached maxGraceChainDepth without finding the leaf,
+			// resolve the active unrevoked leaf in the family directly instead of
+			// falsely revoking a valid session family as a replay attack.
+			if leaf == nil && exhausted && walkID != nil {
+				var node domain.RefreshToken
+				err := tx.QueryRow(ctx, `
+					SELECT id, user_id, family_id, token_hash, expires_at, revoked, revoked_at, family_started_at, created_at
+					FROM refresh_tokens
+					WHERE family_id = $1 AND revoked = FALSE AND expires_at > NOW()
+					ORDER BY created_at DESC, id DESC
+					LIMIT 1
+					FOR UPDATE
+				`, current.FamilyID).Scan(
+					&node.ID, &node.UserID, &node.FamilyID,
+					&node.TokenHash, &node.ExpiresAt, &node.Revoked,
+					&node.RevokedAt, &node.FamilyStartedAt, &node.CreatedAt,
+				)
+				if err == nil {
+					leaf = &node
+				} else if !errors.Is(err, pgx.ErrNoRows) {
+					return nil, fmt.Errorf("resolve grace leaf fallback: %w", err)
+				}
 			}
 
 			if leaf != nil {

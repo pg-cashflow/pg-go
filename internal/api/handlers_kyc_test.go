@@ -74,6 +74,9 @@ func (f *fakeKYCSvc) GetAttestedPhoto(ctx context.Context, tenantID uuid.UUID) (
 	}
 	return []byte{0x89, 0x50, 0x4E, 0x47}, nil
 }
+func (f *fakeKYCSvc) RecordEvidenceAccess(_ context.Context, _, _ uuid.UUID, _, _ string) error {
+	return nil
+}
 func (f *fakeKYCSvc) GetKYCDocument(ctx context.Context, id, propertyID uuid.UUID) ([]byte, string, error) {
 	return []byte("%PDF-1.4 mock"), "application/pdf", nil
 }

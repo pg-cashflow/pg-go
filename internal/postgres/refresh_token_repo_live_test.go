@@ -418,3 +418,75 @@ func TestLivePostgresGraceWindowChainRevocation(t *testing.T) {
 		t.Fatal("family was incorrectly fully revoked inside the grace window — P1-A defect not fixed")
 	}
 }
+
+// TestLiveRefreshTokenRepo_GraceChainOver16HopsPreservesFamily verifies that
+// when a refresh token family has >16 sequential rotations within RefreshGraceWindow,
+// replaying an earlier consumed token resolves the active leaf instead of falsely
+// revoking the entire session family.
+func TestLiveRefreshTokenRepo_GraceChainOver16HopsPreservesFamily(t *testing.T) {
+	pool, _ := setupLiveTestPool(t, 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	repo := NewRefreshTokenRepo(pool)
+
+	userID := uuid.New()
+	phone := "+9197777" + uuid.New().String()[:5]
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, phone, role) VALUES ($1, $2, 'tenant')`, userID, phone); err != nil {
+		t.Fatalf("insert test user: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM refresh_tokens WHERE user_id = $1`, userID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, userID)
+	})
+
+	familyID := uuid.New()
+	rootHash := "grace18_root_" + uuid.New().String()[:8]
+	now := time.Now().UTC()
+	if err := repo.StoreRefreshToken(ctx, &domain.RefreshToken{
+		ID:              uuid.New(),
+		UserID:          userID,
+		FamilyID:        familyID,
+		TokenHash:       rootHash,
+		ExpiresAt:       now.Add(30 * 24 * time.Hour),
+		FamilyStartedAt: now,
+		CreatedAt:       now,
+	}); err != nil {
+		t.Fatalf("create root token: %v", err)
+	}
+
+	curHash := rootHash
+	var lastLeaf *domain.RefreshToken
+	for i := 0; i < 18; i++ {
+		nextHash := "grace18_hop_" + uuid.New().String()
+		rotated, err := repo.RotateTokenTx(ctx, curHash, &domain.RefreshToken{
+			TokenHash: nextHash,
+			ExpiresAt: time.Now().UTC().Add(30 * 24 * time.Hour),
+		})
+		if err != nil {
+			t.Fatalf("hop %d rotate failed: %v", i+1, err)
+		}
+		lastLeaf = rotated
+		curHash = nextHash
+	}
+
+	// Replay rootHash (18 hops behind active leaf, > maxGraceChainDepth=16) within grace window.
+	leaf, err := repo.RotateTokenTx(ctx, rootHash, &domain.RefreshToken{
+		TokenHash: "grace18_dup_" + uuid.New().String()[:8],
+		ExpiresAt: time.Now().UTC().Add(30 * 24 * time.Hour),
+	})
+	if !errors.Is(err, domain.ErrGraceWindow) {
+		t.Fatalf("expected ErrGraceWindow on 18-hop grace retry, got err=%v leaf=%v", err, leaf)
+	}
+	if leaf == nil || leaf.ID != lastLeaf.ID {
+		t.Fatalf("expected active leaf %s, got %v", lastLeaf.ID, leaf)
+	}
+
+	var allRevoked bool
+	if err := pool.QueryRow(ctx, `SELECT bool_and(revoked) FROM refresh_tokens WHERE family_id = $1`, familyID).Scan(&allRevoked); err != nil {
+		t.Fatalf("check family revoke state: %v", err)
+	}
+	if allRevoked {
+		t.Fatal("family was falsely revoked when grace chain exceeded 16 hops")
+	}
+}
