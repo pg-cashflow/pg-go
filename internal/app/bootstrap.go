@@ -565,6 +565,8 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		JoinIdempotency:                 joinIdempotencyRepo,
 		ReportStore:                     reportRepo,
 		IntentStore:                     intentRepo,
+		WebhookIntentLookup:             postgres.NewPaymentIntentRepo(maintPool),
+		WebhookDueLookup:                maintDueRepo,
 		IntentLifecycle:                 intentLifecycle,
 		OrderSettler:                    orderSettler,
 		FeatureKYCDigiLocker:            cfg.FeatureKYCDigiLocker,

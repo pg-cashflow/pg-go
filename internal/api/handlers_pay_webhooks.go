@@ -326,11 +326,47 @@ func (h *Handlers) CashfreeWebhook(c *gin.Context) {
 	}
 }
 
+func (h *Handlers) hasWebhookIntentLookup() bool {
+	return h.WebhookIntentLookup != nil || h.IntentStore != nil
+}
+
+func (h *Handlers) lookupWebhookIntentByOrderID(ctx context.Context, orderID string) (*domain.PaymentIntent, error) {
+	if h.WebhookIntentLookup != nil {
+		return h.WebhookIntentLookup.GetByOrderID(ctx, orderID)
+	}
+	if h.IntentStore != nil {
+		return h.IntentStore.GetByOrderID(ctx, orderID)
+	}
+	return nil, errors.New("webhook intent lookup unavailable")
+}
+
+func (h *Handlers) hasWebhookDueLookup() bool {
+	return h.WebhookDueLookup != nil || h.DueStore != nil
+}
+
+func (h *Handlers) lookupWebhookDueByID(ctx context.Context, dueID uuid.UUID) (*domain.Due, error) {
+	if h.WebhookDueLookup != nil {
+		return h.WebhookDueLookup.GetByID(ctx, dueID)
+	}
+	if h.DueStore != nil {
+		return h.DueStore.GetByID(ctx, dueID)
+	}
+	return nil, errors.New("webhook due lookup unavailable")
+}
+
+func optionalNonEmptyString(s string) *string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return nil
+	}
+	return &trimmed
+}
+
 func (h *Handlers) handlePaymentSuccessWebhook(c *gin.Context, succ cashfree.SuccessWebhook, evtRecord *domain.WebhookEvent, idempotencyHeader string) {
 	ctx := c.Request.Context()
 	// R7: Fail closed with HTTP 503 when the intent store is unavailable, so the provider retries.
-	if h.IntentStore == nil {
-		slog.Error("ALERT: payment success webhook received but IntentStore is unconfigured/unavailable", "order_id", succ.OrderID)
+	if !h.hasWebhookIntentLookup() {
+		slog.Error("ALERT: payment success webhook received but WebhookIntentLookup/IntentStore is unconfigured/unavailable", "order_id", succ.OrderID)
 		c.AbortWithStatus(http.StatusServiceUnavailable)
 		return
 	}
@@ -359,7 +395,7 @@ func (h *Handlers) handlePaymentSuccessWebhook(c *gin.Context, succ cashfree.Suc
 		return
 	}
 
-	intent, err := h.IntentStore.GetByOrderID(ctx, succ.OrderID)
+	intent, err := h.lookupWebhookIntentByOrderID(ctx, succ.OrderID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			if h.GatewayPaymentRepo != nil {
@@ -538,8 +574,8 @@ func (h *Handlers) handleRefundWebhook(c *gin.Context, ref cashfree.RefundWebhoo
 			p = payment
 		}
 	}
-	if p == nil && ref.OrderID != "" && h.IntentStore != nil {
-		if intent, err := h.IntentStore.GetByOrderID(ctx, ref.OrderID); err == nil && intent != nil {
+	if p == nil && ref.OrderID != "" && h.hasWebhookIntentLookup() {
+		if intent, err := h.lookupWebhookIntentByOrderID(ctx, ref.OrderID); err == nil && intent != nil {
 			if intent.CFPaymentID != nil && *intent.CFPaymentID != "" {
 				if payment, err := h.GatewayPaymentRepo.GetByCFPaymentID(ctx, *intent.CFPaymentID); err == nil && payment != nil {
 					p = payment
@@ -620,8 +656,8 @@ func (h *Handlers) handleRefundWebhook(c *gin.Context, ref cashfree.RefundWebhoo
 		return
 	}
 
-	if h.DueStore != nil && p.DueID != uuid.Nil {
-		_, err := h.DueStore.GetByID(ctx, p.DueID)
+	if h.hasWebhookDueLookup() && p.DueID != uuid.Nil {
+		_, err := h.lookupWebhookDueByID(ctx, p.DueID)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "due lookup failed"})
 			return
@@ -660,8 +696,8 @@ func (h *Handlers) handleRefundWebhook(c *gin.Context, ref cashfree.RefundWebhoo
 			}
 			rfRow = &domain.GatewayRefund{
 				PaymentID:       p.ID,
-				CFRefundID:      &ref.CFRefundID,
-				RefundReference: &ref.RefundID,
+				CFRefundID:      optionalNonEmptyString(ref.CFRefundID),
+				RefundReference: optionalNonEmptyString(ref.RefundID),
 				AmountPaise:     ref.RefundAmount,
 				Status:          dbRefundStatus,
 				Source:          source,
@@ -728,8 +764,8 @@ func (h *Handlers) handleRefundWebhook(c *gin.Context, ref cashfree.RefundWebhoo
 		dbRefundStatus := domain.NormalizeRefundStatus(ref.RefundStatus)
 		rfRow := &domain.GatewayRefund{
 			PaymentID:       p.ID,
-			CFRefundID:      &ref.CFRefundID,
-			RefundReference: &ref.RefundID,
+			CFRefundID:      optionalNonEmptyString(ref.CFRefundID),
+			RefundReference: optionalNonEmptyString(ref.RefundID),
 			AmountPaise:     ref.RefundAmount,
 			Status:          dbRefundStatus,
 			Source:          source,
@@ -777,10 +813,10 @@ func (h *Handlers) handleDisputeWebhook(c *gin.Context, disp cashfree.DisputeWeb
 	// outbox insert and event identity are committed together when the pool exists.
 	var propID uuid.UUID
 	var tenantID *uuid.UUID
-	if h.IntentStore != nil && strings.TrimSpace(disp.OrderID) != "" {
-		intent, err := h.IntentStore.GetByOrderID(ctx, disp.OrderID)
-		if err == nil && intent != nil && h.DueStore != nil {
-			if due, dueErr := h.DueStore.GetByID(ctx, intent.DueID); dueErr == nil && due != nil {
+	if h.hasWebhookIntentLookup() && strings.TrimSpace(disp.OrderID) != "" {
+		intent, err := h.lookupWebhookIntentByOrderID(ctx, disp.OrderID)
+		if err == nil && intent != nil && h.hasWebhookDueLookup() && intent.DueID != uuid.Nil {
+			if due, dueErr := h.lookupWebhookDueByID(ctx, intent.DueID); dueErr == nil && due != nil {
 				propID = due.PropertyID
 				tenantID = &due.TenantID
 			}

@@ -924,6 +924,15 @@ func (r *PaymentRepo) CreateOrUpdateRefund(ctx context.Context, ref *domain.Gate
 	if ref.Provider == "" {
 		ref.Provider = "cashfree"
 	}
+	if ref.CFRefundID != nil && strings.TrimSpace(*ref.CFRefundID) == "" {
+		ref.CFRefundID = nil
+	}
+	if ref.ProviderRefundID != nil && strings.TrimSpace(*ref.ProviderRefundID) == "" {
+		ref.ProviderRefundID = nil
+	}
+	if ref.RefundReference != nil && strings.TrimSpace(*ref.RefundReference) == "" {
+		ref.RefundReference = nil
+	}
 	if ref.Provider == "cashfree" {
 		if ref.CFRefundID == nil && ref.ProviderRefundID != nil {
 			ref.CFRefundID = ref.ProviderRefundID

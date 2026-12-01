@@ -55,6 +55,8 @@ type Deps struct {
 	JoinIdempotency      JoinIdempotencyStore
 	ReportStore          ReportStore
 	IntentStore          IntentStore
+	WebhookIntentLookup  WebhookIntentLookup
+	WebhookDueLookup     WebhookDueLookup
 	IntentLifecycle      IntentLifecycle
 	FeatureKYCDigiLocker bool
 	PaymentLookup        PaymentLookup

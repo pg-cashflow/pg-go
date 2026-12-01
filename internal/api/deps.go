@@ -224,6 +224,18 @@ type IntentStore interface {
 	LatestOpenForDue(ctx context.Context, dueID uuid.UUID) (*domain.PaymentIntent, error)
 }
 
+// WebhookIntentLookup resolves payment intents by provider order ID for
+// unauthenticated webhook callbacks that arrive without a property context.
+type WebhookIntentLookup interface {
+	GetByOrderID(ctx context.Context, orderID string) (*domain.PaymentIntent, error)
+}
+
+// WebhookDueLookup resolves dues by ID for unauthenticated webhook callbacks
+// that arrive without a property context.
+type WebhookDueLookup interface {
+	GetByID(ctx context.Context, id uuid.UUID) (*domain.Due, error)
+}
+
 // IntentLifecycle manages payment intent status transitions, retries, and verification lookups.
 type IntentLifecycle interface {
 	RecordAttemptFailed(ctx context.Context, orderID, cfPaymentID string) error
