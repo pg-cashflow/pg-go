@@ -79,10 +79,11 @@ func TestSyncPendingOrderSettlements_MultiPropertyAndIdempotency(t *testing.T) {
 	dueA := uuid.New()
 	dueB := uuid.New()
 
-	store := &memStore{}
-	finSvc := NewService(store, nil, func() time.Time {
+	store := NewMemoryStore()
+	finSvc := NewService(store, nil)
+	finSvc.Now = func() time.Time {
 		return time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC)
-	})
+	}
 
 	reconStore := &audit3SettlementStore{unsettled: []string{"ord-A", "ord-B", "ord-pending"}}
 	reconciler := &SettlementReconciler{
@@ -137,7 +138,7 @@ func TestSyncPendingOrderSettlements_MultiPropertyAndIdempotency(t *testing.T) {
 	// Verify each property received its own balanced journal entry with distinct source_ids.
 	propAJournals := 0
 	propBJournals := 0
-	for _, l := range store.lines {
+	for _, l := range store.journal {
 		if l.SourceType == "gateway_settlement" {
 			if l.PropertyID == propA {
 				propAJournals++
@@ -151,7 +152,7 @@ func TestSyncPendingOrderSettlements_MultiPropertyAndIdempotency(t *testing.T) {
 	}
 
 	// Re-running is idempotent (ErrDuplicateSettlement is absorbed cleanly).
-	synced2, err := reconciler.SyncPendingOrderSettlements(ctx, domain.IngestionPoller, 25)
+	synced2, err := reconciler.SyncPendingOrderSettlements(ctx, domain.IngestionOrderFetch, 25)
 	if err != nil || synced2 != 2 {
 		t.Fatalf("re-sync err=%v synced=%d", err, synced2)
 	}
@@ -160,10 +161,11 @@ func TestSyncPendingOrderSettlements_MultiPropertyAndIdempotency(t *testing.T) {
 func TestCloseTieOut_RejectsMissingAndStaleSnapshot(t *testing.T) {
 	ctx := context.Background()
 	propID := uuid.New()
-	store := &memStore{}
-	svc := NewService(store, nil, func() time.Time {
+	store := NewMemoryStore()
+	svc := NewService(store, nil)
+	svc.Now = func() time.Time {
 		return time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
-	})
+	}
 
 	// 1. Missing tie-out snapshot must fail closed.
 	if _, err := svc.CloseTieOut(ctx, propID, "2026-10"); !errors.Is(err, ErrPeriodNotCloseable) {
