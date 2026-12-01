@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -258,4 +259,109 @@ func TestRevokeDeviceSession_AccessJWTInvalidatedImmediately(t *testing.T) {
 	if wB2.Code != http.StatusOK {
 		t.Fatalf("expected 200 for unaffected token B, got %d", wB2.Code)
 	}
+}
+
+type errRevokeRefreshRepo struct {
+	*memoryRefreshTokenRepo
+	revokeErr error
+}
+
+func (r *errRevokeRefreshRepo) RevokeFamilyByUser(_ context.Context, _, _ uuid.UUID) error {
+	return r.revokeErr
+}
+
+func TestRevokeDeviceSession_CrossUserAndErrorDoNotPoisonCache(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secret := "test-secret-key-that-is-at-least-32-bytes-long"
+
+	t.Run("cross-user family revocation returns ErrSessionNotFound without poisoning cache or DB", func(t *testing.T) {
+		ResetRevokedFamilyCache()
+		defer ResetRevokedFamilyCache()
+
+		repo := newMemoryRefreshTokenRepo()
+		svc := &Service{jwtSecret: secret, refreshRepo: repo}
+		ctx := context.Background()
+
+		userA := &domain.User{ID: uuid.New(), Role: domain.RoleTenant, TokenVersion: 1}
+		userB := &domain.User{ID: uuid.New(), Role: domain.RoleTenant, TokenVersion: 1}
+
+		_, _, err := svc.IssueSessionWithClient(ctx, userA, "UserA", "203.0.113.1")
+		if err != nil {
+			t.Fatalf("issue userA: %v", err)
+		}
+		accB, refB, err := svc.IssueSessionWithClient(ctx, userB, "UserB", "203.0.113.2")
+		if err != nil {
+			t.Fatalf("issue userB: %v", err)
+		}
+		claimsB, err := VerifyToken(secret, accB)
+		if err != nil || claimsB.FamilyID == nil {
+			t.Fatalf("verify token B: %v", err)
+		}
+
+		// User A tries to revoke User B's session family
+		err = svc.RevokeDeviceSession(ctx, userA.ID, *claimsB.FamilyID)
+		if !errors.Is(err, ErrSessionNotFound) {
+			t.Fatalf("expected ErrSessionNotFound, got %v", err)
+		}
+		if IsFamilyRevoked(*claimsB.FamilyID) {
+			t.Fatalf("expected User B's family NOT to be poisoned in revokedFamilyCache")
+		}
+
+		// User B's access token must still succeed
+		router := gin.New()
+		router.GET("/protected", RequireOwnerOrManagerOrTenant(secret, nil), func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"status": "ok"})
+		})
+		req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+		req.Header.Set("Authorization", "Bearer "+accB)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 for User B token, got %d body=%s", w.Code, w.Body.String())
+		}
+
+		// User B's session must still be active in DB
+		sessionsB, err := svc.ListSessions(ctx, userB.ID, claimsB.FamilyID, refB)
+		if err != nil || len(sessionsB) != 1 {
+			t.Fatalf("expected User B to still have 1 active session, got len=%d err=%v", len(sessionsB), err)
+		}
+	})
+
+	t.Run("unknown family ID returns ErrSessionNotFound without poisoning cache", func(t *testing.T) {
+		ResetRevokedFamilyCache()
+		defer ResetRevokedFamilyCache()
+
+		repo := newMemoryRefreshTokenRepo()
+		svc := &Service{jwtSecret: secret, refreshRepo: repo}
+		unknownID := uuid.New()
+
+		err := svc.RevokeDeviceSession(context.Background(), uuid.New(), unknownID)
+		if !errors.Is(err, ErrSessionNotFound) {
+			t.Fatalf("expected ErrSessionNotFound, got %v", err)
+		}
+		if IsFamilyRevoked(unknownID) {
+			t.Fatalf("expected unknown family ID NOT to be added to revokedFamilyCache")
+		}
+	})
+
+	t.Run("database failure returns error without poisoning cache", func(t *testing.T) {
+		ResetRevokedFamilyCache()
+		defer ResetRevokedFamilyCache()
+
+		dbErr := errors.New("db connection failed")
+		repo := &errRevokeRefreshRepo{
+			memoryRefreshTokenRepo: newMemoryRefreshTokenRepo(),
+			revokeErr:              dbErr,
+		}
+		svc := &Service{jwtSecret: secret, refreshRepo: repo}
+		familyID := uuid.New()
+
+		err := svc.RevokeDeviceSession(context.Background(), uuid.New(), familyID)
+		if !errors.Is(err, dbErr) {
+			t.Fatalf("expected dbErr, got %v", err)
+		}
+		if IsFamilyRevoked(familyID) {
+			t.Fatalf("expected family ID NOT to be added to revokedFamilyCache on DB error")
+		}
+	})
 }

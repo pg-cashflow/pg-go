@@ -40,6 +40,7 @@ var (
 	ErrStaleAuthToken        = errors.New("auth token is stale: fresh re-authentication required")
 	ErrRefreshTokenExpired   = errors.New("refresh token expired")
 	ErrNoCurrentSession      = errors.New("cannot identify current session")
+	ErrSessionNotFound       = errors.New("session not found")
 	ErrAccountReLinkDenied   = errors.New("auth: account re-link denied")
 	ErrAccessRevoked         = errors.New("auth: account disabled or access revoked")
 	ErrIdentityMergeRequired = errors.New("auth: identity merge required")
@@ -1106,12 +1107,18 @@ func (s *Service) ListSessions(ctx context.Context, userID uuid.UUID, currentFam
 }
 
 // RevokeDeviceSession revokes an individual session family belonging to the user.
+// Ownership is verified in the durable store before invalidating the local family cache.
 func (s *Service) RevokeDeviceSession(ctx context.Context, userID, familyID uuid.UUID) error {
-	InvalidateFamily(familyID)
-	if s.refreshRepo == nil {
-		return nil
+	if s.refreshRepo != nil {
+		if err := s.refreshRepo.RevokeFamilyByUser(ctx, userID, familyID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrSessionNotFound
+			}
+			return err
+		}
 	}
-	return s.refreshRepo.RevokeFamilyByUser(ctx, userID, familyID)
+	InvalidateFamily(familyID)
+	return nil
 }
 
 // RevokeOtherSessions revokes all active session families belonging to the user except the caller's current session family.

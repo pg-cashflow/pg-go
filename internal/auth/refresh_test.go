@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
@@ -89,13 +90,18 @@ func (m *memoryRefreshTokenRepo) RevokeFamilyByUser(ctx context.Context, userID,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
+	affected := 0
 	for _, rt := range m.tokens {
-		if rt.UserID == userID && rt.FamilyID == familyID {
+		if rt.UserID == userID && rt.FamilyID == familyID && !rt.Revoked {
 			rt.Revoked = true
 			if rt.RevokedAt == nil {
 				rt.RevokedAt = &now
 			}
+			affected++
 		}
+	}
+	if affected == 0 {
+		return pgx.ErrNoRows
 	}
 	return nil
 }

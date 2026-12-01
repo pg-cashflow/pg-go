@@ -27,6 +27,7 @@ type fakeAuthRefreshService struct {
 	otpCalls          []string
 	sessionsToReturn  []domain.ActiveSession
 	revokedSessionIDs []uuid.UUID
+	revokeDeviceErr   error
 	revokeOtherCalls  int
 }
 
@@ -62,6 +63,9 @@ func (s *fakeAuthRefreshService) ListSessions(_ context.Context, _ uuid.UUID, cu
 }
 
 func (s *fakeAuthRefreshService) RevokeDeviceSession(_ context.Context, _, familyID uuid.UUID) error {
+	if s.revokeDeviceErr != nil {
+		return s.revokeDeviceErr
+	}
 	s.revokedSessionIDs = append(s.revokedSessionIDs, familyID)
 	return nil
 }
@@ -548,6 +552,25 @@ func TestAuthHandlers_T4d(t *testing.T) {
 		}
 		if authSvc.revokeOtherCalls == 0 {
 			t.Fatalf("expected RevokeOtherSessions to be called")
+		}
+	})
+
+	t.Run("Sessions: DeleteSession returns 404 when session is not found or belongs to another user", func(t *testing.T) {
+		ownerUser := &domain.User{
+			ID:           uuid.New(),
+			Role:         domain.RoleOwner,
+			TokenVersion: 1,
+		}
+		tok, _ := auth.IssueAccessToken(jwtSecret, ownerUser)
+		authSvc.revokeDeviceErr = auth.ErrSessionNotFound
+		defer func() { authSvc.revokeDeviceErr = nil }()
+
+		req := httptest.NewRequest(http.MethodDelete, "/auth/sessions/"+uuid.New().String(), nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for unknown/cross-user session id, got %d body=%s", w.Code, w.Body.String())
 		}
 	})
 }

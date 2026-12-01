@@ -577,6 +577,10 @@ func (h *Handlers) DeleteSession(c *gin.Context) {
 		return
 	}
 	if err := h.Auth.RevokeDeviceSession(c.Request.Context(), claims.UserID, sessionID); err != nil {
+		if errors.Is(err, auth.ErrSessionNotFound) {
+			apierr.RespondClientErr(c, http.StatusNotFound, "session not found", apierr.CodeRequestNotFound)
+			return
+		}
 		respondErr(c, err)
 		return
 	}
