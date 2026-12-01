@@ -14,7 +14,7 @@ test-db:
 	set REQUIRE_DB=1&& go test -count=1 ./...
 
 pg17-gate:
-	go run ./scripts/pg17_release_gate.go -out pg17-release-gate-report.json
+	go run ./scripts/pg17gate -out pg17-release-gate-report.json
 
 coverage:
 	go test -coverprofile=coverage.out ./...
