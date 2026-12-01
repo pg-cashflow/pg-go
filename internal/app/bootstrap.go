@@ -431,8 +431,8 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	settlementRepo := postgres.NewSettlementRepo(maintPool)
 	maintIntentRepo := postgres.NewPaymentIntentRepo(maintPool)
 	settlementReconciler := finance.NewSettlementReconciler(settlementRepo, maintIntentRepo, maintDueRepo, maintPaymentRepo, financeSvc)
-	if cfCashfreeClient != nil {
-		settlementReconciler.OrderFetcher = cfCashfreeClient
+	if cfClient != nil {
+		settlementReconciler.OrderFetcher = cfClient
 	}
 	settlementBalancerRepo := postgres.NewSettlementBalancerRepo(maintPool)
 	settlementBalancer := finance.NewSettlementBalancer(settlementBalancerRepo)

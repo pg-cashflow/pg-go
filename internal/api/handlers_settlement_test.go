@@ -427,10 +427,12 @@ func TestOwnerEODSettlementBalance_Endpoints(t *testing.T) {
 type mockSettlementReconcilerService struct {
 	fail   bool
 	called bool
+	calls  int
 }
 
 func (m *mockSettlementReconcilerService) ReconcileWebhookSettlement(_ context.Context, _ *cashfree.SettlementWebhookRecord) (*domain.GatewaySettlement, error) {
 	m.called = true
+	m.calls++
 	if m.fail {
 		return nil, errors.New("reconciler db error")
 	}
@@ -618,8 +620,8 @@ func TestCashfreeSettlementWebhook_FailClosed(t *testing.T) {
 		if len(gwRepo.webhookEvents) != 1 {
 			t.Errorf("expected 1 audit event logged across duplicate deliveries, got %d", len(gwRepo.webhookEvents))
 		}
-		if len(mockRecon.recorded) != 1 {
-			t.Errorf("expected ReconcileWebhookSettlement called once, got %d", len(mockRecon.recorded))
+		if mockRecon.calls != 1 {
+			t.Errorf("expected ReconcileWebhookSettlement called once, got %d", mockRecon.calls)
 		}
 	})
 }
