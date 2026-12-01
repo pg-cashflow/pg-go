@@ -3,6 +3,8 @@ package testutil
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -47,9 +49,81 @@ func ValidateLiveTestDB(dbName string, serverVersionNum int, allowlistEnv string
 	return nil
 }
 
+// ValidateLoopbackTestHost verifies that host is strictly a local loopback address
+// (localhost, 127.0.0.0/8, or ::1) so live tests can never target a remote or Neon DB.
+func ValidateLoopbackTestHost(host string) error {
+	h := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"))
+	if h == "" {
+		return fmt.Errorf("refusing live test: database host is empty; only local loopback hosts (localhost, 127.0.0.1, ::1) are allowed")
+	}
+	if strings.EqualFold(h, "localhost") {
+		return nil
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("refusing live test against non-loopback host %q; only localhost, 127.0.0.1, or ::1 is allowed", host)
+}
+
+// ValidateLoopbackTestURL parses rawURL using both net/url and pgxpool.ParseConfig
+// so query-parameter host overrides (?host=...), multi-host fallbacks, and service
+// directives (?service=...) cannot bypass the local loopback restriction.
+func ValidateLoopbackTestURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("refusing live test: invalid TEST_DATABASE_URL: %w", err)
+	}
+	if err := ValidateLoopbackTestHost(u.Hostname()); err != nil {
+		return err
+	}
+
+	q := u.Query()
+	for k, vals := range q {
+		switch strings.ToLower(k) {
+		case "service", "servicefile":
+			return fmt.Errorf("refusing live test: connection %q parameter is not allowed in TEST_DATABASE_URL", k)
+		case "host":
+			for _, v := range vals {
+				for _, part := range strings.Split(v, ",") {
+					if err := ValidateLoopbackTestHost(part); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+
+	cfg, err := pgxpool.ParseConfig(trimmed)
+	if err != nil {
+		return fmt.Errorf("refusing live test: pgxpool.ParseConfig failed: %w", err)
+	}
+	if err := ValidateLoopbackTestHost(cfg.ConnConfig.Host); err != nil {
+		return err
+	}
+	for _, fb := range cfg.ConnConfig.Fallbacks {
+		if err := ValidateLoopbackTestHost(fb.Host); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ValidateLiveTestPool queries the connected database identity and server version
-// and enforces ValidateLiveTestDB.
+// and enforces ValidateLoopbackTestHost (primary + fallbacks) + ValidateLiveTestDB.
 func ValidateLiveTestPool(ctx context.Context, pool *pgxpool.Pool, extraAllowlist ...string) error {
+	if pool == nil {
+		return fmt.Errorf("live test safety check failed: pool is nil")
+	}
+	connCfg := pool.Config().ConnConfig
+	if err := ValidateLoopbackTestHost(connCfg.Host); err != nil {
+		return err
+	}
+	for _, fb := range connCfg.Fallbacks {
+		if err := ValidateLoopbackTestHost(fb.Host); err != nil {
+			return err
+		}
+	}
 	var dbName string
 	var serverVersionNum int
 	if err := pool.QueryRow(ctx, `SELECT current_database(), current_setting('server_version_num')::int`).Scan(&dbName, &serverVersionNum); err != nil {
@@ -59,8 +133,11 @@ func ValidateLiveTestPool(ctx context.Context, pool *pgxpool.Pool, extraAllowlis
 }
 
 // ValidateLiveTestURL connects to dbURL briefly and verifies it against
-// ValidateLiveTestPool.
+// ValidateLoopbackTestURL and ValidateLiveTestPool.
 func ValidateLiveTestURL(ctx context.Context, dbURL string, extraAllowlist ...string) error {
+	if err := ValidateLoopbackTestURL(dbURL); err != nil {
+		return err
+	}
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
 		return err
@@ -69,10 +146,13 @@ func ValidateLiveTestURL(ctx context.Context, dbURL string, extraAllowlist ...st
 	return ValidateLiveTestPool(ctx, pool, extraAllowlist...)
 }
 
-// ValidateLiveTestServerVersion verifies that the target server is PostgreSQL >= 17
-// without requiring the database name to be in the test DB allowlist (used for
-// administrative /postgres connections that create/drop disposable test DBs).
+// ValidateLiveTestServerVersion verifies that the target server is a local loopback
+// PostgreSQL >= 17 instance without requiring the database name to be in the test DB allowlist
+// (used for administrative /postgres connections that create/drop disposable test DBs).
 func ValidateLiveTestServerVersion(ctx context.Context, dbURL string) error {
+	if err := ValidateLoopbackTestURL(dbURL); err != nil {
+		return err
+	}
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
 		return err
@@ -102,6 +182,10 @@ func RequireDB(t testing.TB) string {
 			return ""
 		}
 		t.Skip("TEST_DATABASE_URL not set, skipping live database test")
+		return ""
+	}
+	if err := ValidateLoopbackTestURL(dbURL); err != nil {
+		t.Fatalf("TEST_DATABASE_URL rejected by live test safety guard: %v", err)
 		return ""
 	}
 	return dbURL
