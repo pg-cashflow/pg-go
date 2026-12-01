@@ -305,7 +305,7 @@ func (c *Config) ValidateWarnings() []string {
 		warns = append(warns, "DATABASE_WORKER_URL not set; falling back to DATABASE_MAINT_URL in non-production")
 	}
 
-	if strings.TrimSpace(os.Getenv("DATABASE_PLATFORM_OPS_URL")) == "" {
+	if c.AppEnv != "production" && strings.TrimSpace(os.Getenv("DATABASE_PLATFORM_OPS_URL")) == "" && c.DatabasePlatformOpsURL != "" && c.DatabasePlatformOpsURL == c.DatabaseURL {
 		warns = append(warns, "DATABASE_PLATFORM_OPS_URL not set; platform ops queries will share DATABASE_URL pool via SET LOCAL ROLE pgapp_platform_ops")
 	}
 

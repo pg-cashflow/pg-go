@@ -2,11 +2,17 @@ package postgres
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"net/url"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // TestLivePostgres_PlatformOpsRoleIsolation_Gate21 verifies the Gate 2.1
@@ -153,5 +159,96 @@ func TestLivePostgres_PlatformOpsRoleIsolation_Gate21(t *testing.T) {
 		if err != nil {
 			t.Fatalf("WithinPlatformOpsTx failed: %v", err)
 		}
+	})
+
+	t.Run("DedicatedPlatformOpsLoginPool_PositivePathAndReset", func(t *testing.T) {
+		rawDSN := os.Getenv("TEST_DATABASE_URL")
+		if rawDSN == "" {
+			t.Skip("TEST_DATABASE_URL not set")
+		}
+		parsed, err := url.Parse(rawDSN)
+		if err != nil {
+			t.Fatalf("parse TEST_DATABASE_URL: %v", err)
+		}
+
+		// Provision an ephemeral password on pg_test for pgapp_platform_ops_login and clear it on cleanup.
+		pwBytes := make([]byte, 24)
+		if _, err := rand.Read(pwBytes); err != nil {
+			t.Fatalf("rand password: %v", err)
+		}
+		ephemeralPw := hex.EncodeToString(pwBytes)
+		if _, err := pool.Exec(ctx, "ALTER ROLE pgapp_platform_ops_login WITH PASSWORD '"+ephemeralPw+"'"); err != nil {
+			t.Fatalf("set ephemeral password on pgapp_platform_ops_login: %v", err)
+		}
+		t.Cleanup(func() {
+			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cleanCancel()
+			_, _ = pool.Exec(cleanCtx, "ALTER ROLE pgapp_platform_ops_login WITH PASSWORD NULL")
+		})
+
+		parsed.User = url.UserPassword("pgapp_platform_ops_login", ephemeralPw)
+		cfg, err := pgxpool.ParseConfig(parsed.String())
+		if err != nil {
+			t.Fatalf("parse platform_ops login pool config: %v", err)
+		}
+		// Pin MaxConns=1 so post-commit and post-rollback checks hit the exact same pooled connection.
+		cfg.MaxConns = 1
+		loginPool, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatalf("open platform_ops login pool: %v", err)
+		}
+		defer loginPool.Close()
+
+		assertIdentity := func(stage, wantSession, wantCurrent, wantRoleSetting string) {
+			t.Helper()
+			var sess, cur, roleSetting string
+			if err := loginPool.QueryRow(ctx, "SELECT session_user, current_user, current_setting('role')").Scan(&sess, &cur, &roleSetting); err != nil {
+				t.Fatalf("%s: query identity: %v", stage, err)
+			}
+			if sess != wantSession || cur != wantCurrent || roleSetting != wantRoleSetting {
+				t.Fatalf("%s: got (session_user=%q, current_user=%q, role=%q), want (%q, %q, %q)",
+					stage, sess, cur, roleSetting, wantSession, wantCurrent, wantRoleSetting)
+			}
+		}
+
+		assertIdentity("before_tx", "pgapp_platform_ops_login", "pgapp_platform_ops_login", "none")
+
+		// Passive inheritance must be disabled: direct query without WithinPlatformOpsTx must fail.
+		var cnt int
+		if err := loginPool.QueryRow(ctx, "SELECT COUNT(*) FROM payout_reconciliation_case_events").Scan(&cnt); err == nil {
+			t.Fatal("SECURITY VIOLATION: pgapp_platform_ops_login passively inherited pgapp_platform_ops privileges")
+		}
+
+		// Positive path: WithinPlatformOpsTx assumes pgapp_platform_ops and succeeds.
+		if err := WithinPlatformOpsTx(ctx, loginPool, func(tx pgx.Tx) error {
+			var sess, cur, roleSetting string
+			if err := tx.QueryRow(ctx, "SELECT session_user, current_user, current_setting('role')").Scan(&sess, &cur, &roleSetting); err != nil {
+				return err
+			}
+			if sess != "pgapp_platform_ops_login" || cur != "pgapp_platform_ops" || roleSetting != "pgapp_platform_ops" {
+				t.Fatalf("inside_tx: got (%q, %q, %q), want (pgapp_platform_ops_login, pgapp_platform_ops, pgapp_platform_ops)",
+					sess, cur, roleSetting)
+			}
+			if err := tx.QueryRow(ctx, "SELECT COUNT(*) FROM payout_reconciliation_case_events").Scan(&cnt); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(ctx, "SELECT COUNT(*) FROM platform_payout_reconciliation_cases").Scan(&cnt); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("WithinPlatformOpsTx commit path failed: %v", err)
+		}
+		assertIdentity("after_commit", "pgapp_platform_ops_login", "pgapp_platform_ops_login", "none")
+
+		// Rollback path: role must also reset cleanly on the same pooled connection.
+		sentinel := errors.New("intentional rollback")
+		err = WithinPlatformOpsTx(ctx, loginPool, func(tx pgx.Tx) error {
+			return sentinel
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("expected sentinel rollback error, got %v", err)
+		}
+		assertIdentity("after_rollback", "pgapp_platform_ops_login", "pgapp_platform_ops_login", "none")
 	})
 }

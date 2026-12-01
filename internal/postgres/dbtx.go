@@ -119,7 +119,8 @@ func WithinPropertyTx(ctx context.Context, pool *pgxpool.Pool, propID uuid.UUID,
 }
 
 // WithinPlatformOpsTx runs fn inside a transaction scoped to the isolated pgapp_platform_ops role.
-// Clears app.current_property_id and fails closed if pool is nil or role assignment fails.
+// Clears app.current_property_id, verifies current_user = 'pgapp_platform_ops', and fails closed
+// if pool is nil, role assignment fails, or current_user verification fails.
 func WithinPlatformOpsTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error) error {
 	if pool == nil {
 		return errors.New("postgres: pool is nil for platform-ops transaction")
@@ -132,6 +133,13 @@ func WithinPlatformOpsTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx
 
 	if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_platform_ops', true), set_config('app.current_property_id', '', true)"); err != nil {
 		return fmt.Errorf("set platform_ops role: %w", err)
+	}
+	var currentRole string
+	if err := tx.QueryRow(ctx, "SELECT current_user").Scan(&currentRole); err != nil {
+		return fmt.Errorf("verify platform_ops current_user: %w", err)
+	}
+	if currentRole != "pgapp_platform_ops" {
+		return fmt.Errorf("platform_ops role verification failed: current_user=%q, want pgapp_platform_ops", currentRole)
 	}
 	if err := fn(tx); err != nil {
 		return err
