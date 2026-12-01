@@ -569,7 +569,12 @@ func (h *Handlers) CloseFinanceTieOut(c *gin.Context) {
 		return
 	}
 	period := c.DefaultQuery("period", currentISTMonth())
-	t, err := h.Finance.CloseTieOut(c.Request.Context(), pid, period)
+	recon, err := h.Payments.BuildSummary(c.Request.Context(), pid, period)
+	if err != nil {
+		respondErr(c, err)
+		return
+	}
+	t, err := h.Finance.CloseTieOutWithRecon(c.Request.Context(), pid, period, recon)
 	if err != nil {
 		respondErr(c, financeClientErr(err))
 		return

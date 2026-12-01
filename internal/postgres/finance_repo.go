@@ -512,6 +512,23 @@ func (r *FinanceRepo) SaveTieOut(ctx context.Context, t *domain.PeriodTieOut) er
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext(format('ledger-period:%s:%s', $1::text, $2::text)))`, t.PropertyID, t.PeriodMonth); err != nil {
 			return err
 		}
+		if t.Status == "closed" {
+			var liveLedger int64
+			if err := tx.QueryRow(ctx, `
+				SELECT COALESCE(SUM(credit_paise) - SUM(debit_paise), 0)
+				FROM financial_journal_entries
+				WHERE property_id = $1
+				  AND account_code = $2
+				  AND to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM') = $3`,
+				t.PropertyID, string(domain.AcctRentRevenue), t.PeriodMonth,
+			).Scan(&liveLedger); err != nil {
+				return err
+			}
+			if liveLedger != t.LedgerTotalPaise || liveLedger != t.ReconTotalPaise {
+				return fmt.Errorf("period %s ledger total changed concurrently (%d != %d): %w",
+					t.PeriodMonth, liveLedger, t.ReconTotalPaise, domain.ErrPeriodClosed)
+			}
+		}
 		_, err := tx.Exec(ctx, `
 			INSERT INTO period_tie_outs (id, property_id, period_month, recon_total_paise, ledger_total_paise, difference_paise, bridge_json, status, closed_at, updated_at)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())

@@ -216,6 +216,10 @@ func (r *LedgerOutboxRepo) FinalizeSuccess(ctx context.Context, id int64, leaseT
 	return nil
 }
 
+// ErrOutboxLeaseLost is returned when a leased outbox update matches zero rows because the
+// lease expired or another worker already finalized the event.
+var ErrOutboxLeaseLost = errors.New("ledger outbox lease lost or already finalized")
+
 // FinalizeFailure records dispatch failure, schedules backoff or dead-letter, and releases the lease token.
 func (r *LedgerOutboxRepo) FinalizeFailure(
 	ctx context.Context,
@@ -241,8 +245,14 @@ func (r *LedgerOutboxRepo) FinalizeFailure(
 			query += ` AND lease_token = $4`
 			args = append(args, leaseToken)
 		}
-		_, err := r.db.Exec(ctx, query, args...)
-		return err
+		tag, err := r.db.Exec(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		if leaseToken != uuid.Nil && tag.RowsAffected() == 0 {
+			return ErrOutboxLeaseLost
+		}
+		return nil
 	}
 
 	query := `
@@ -258,8 +268,14 @@ func (r *LedgerOutboxRepo) FinalizeFailure(
 		query += ` AND lease_token = $5`
 		args = append(args, leaseToken)
 	}
-	_, err := r.db.Exec(ctx, query, args...)
-	return err
+	tag, err := r.db.Exec(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	if leaseToken != uuid.Nil && tag.RowsAffected() == 0 {
+		return ErrOutboxLeaseLost
+	}
+	return nil
 }
 
 // ReleaseLease safely releases a lease without modifying attempt count or failure status.

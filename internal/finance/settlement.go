@@ -22,6 +22,7 @@ var (
 // SettlementRecord represents an individual settlement line item from Cashfree.
 type SettlementRecord struct {
 	SettlementID     string    `json:"settlement_id"`
+	OrderID          string    `json:"order_id,omitempty"`
 	TransferUTR      string    `json:"transfer_utr"`
 	TransferTime     time.Time `json:"transfer_time"`
 	GrossAmountPaise int64     `json:"gross_amount_paise"`
@@ -88,8 +89,8 @@ func (s *Service) ProcessSettlement(ctx context.Context, propertyID uuid.UUID, r
 		})
 	}
 
-	// Deterministic UUID based on settlement ID for idempotent journal entries
-	sourceID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("cashfree_settlement:"+rec.SettlementID))
+	// Deterministic UUID based on settlement ID (and order ID when order-scoped) for idempotent journal entries
+	sourceID := SettlementJournalSourceID(rec.SettlementID, rec.OrderID)
 	lines, err := MakeLines(propertyID, sourceID, "gateway_settlement", at, specs)
 	if err != nil {
 		return err
@@ -113,6 +114,15 @@ func (s *Service) ProcessSettlement(ctx context.Context, propertyID uuid.UUID, r
 	})
 
 	return nil
+}
+
+// SettlementJournalSourceID computes the deterministic journal source_id for a settlement posting.
+func SettlementJournalSourceID(settlementID, orderID string) uuid.UUID {
+	seed := "cashfree_settlement:" + settlementID
+	if orderID != "" {
+		seed += ":" + orderID
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(seed))
 }
 
 // ParseAndImportSettlementCSV is a held stub awaiting real Cashfree merchant dashboard report grounding.

@@ -317,12 +317,15 @@ func (r *SettlementBalancerRepo) ComputeDayAggregates(ctx context.Context, prope
 		return nil, fmt.Errorf("compute bank transactions aggregate: %w", err)
 	}
 
-	// 5. Cumulative Unapplied Quarantine up to startOfDayIST
+	// 5. Cumulative Unapplied Quarantine up to startOfDayIST (credits only, excluding internal transfers and reversals)
 	queryUnapplied := `
 		SELECT COALESCE(SUM(amount_paise), 0)
 		FROM bank_transactions
 		WHERE property_id = $1
+		  AND row_type = 'credit'
 		  AND status IN ('unmatched', 'suggested_match')
+		  AND NOT is_internal_transfer
+		  AND NOT is_reversal
 		  AND txn_date <= $2
 	`
 	if err := tx.QueryRow(ctx, queryUnapplied, propertyID, dateStr).Scan(&bal.UnappliedQuarantinePaise); err != nil {

@@ -115,6 +115,45 @@ func maxInvestigateMonths(items []domain.TieOutItem) int {
 	return m
 }
 
+// CloseTieOutWithRecon recomputes the tie-out against a fresh payment reconciliation summary
+// and closes the period if and only if collections match the ledger with no open investigation items.
+func (s *Service) CloseTieOutWithRecon(ctx context.Context, propertyID uuid.UUID, period string, recon *payment.ReconciliationSummary) (*domain.PeriodTieOut, error) {
+	if recon == nil {
+		return nil, fmt.Errorf("%w: fresh reconciliation summary required before closing period", ErrPeriodNotCloseable)
+	}
+	_, periodEnd, err := PeriodBounds(period)
+	if err != nil {
+		return nil, err
+	}
+	now := s.Now()
+	if now.Before(periodEnd) {
+		return nil, fmt.Errorf("%w: period %s has not ended", ErrPeriodNotCloseable, period)
+	}
+	t, err := s.ComputeTieOut(ctx, propertyID, period, recon)
+	if err != nil {
+		return nil, err
+	}
+	if t.Status == "closed" {
+		return t, nil
+	}
+	if t.DifferencePaise != 0 {
+		s.publish(ctx, propertyID, domain.EvtPeriodTieOutBlocked, t)
+		return t, ErrPeriodNotCloseable
+	}
+	for _, item := range t.Items {
+		if item.Category == "investigate" && item.AmountPaise != 0 {
+			s.publish(ctx, propertyID, domain.EvtPeriodTieOutBlocked, t)
+			return t, fmt.Errorf("%w: unresolved investigation items exist", ErrPeriodNotCloseable)
+		}
+	}
+	t.Status = "closed"
+	t.ClosedAt = &now
+	if err := s.Store.SaveTieOut(ctx, t); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
 func (s *Service) CloseTieOut(ctx context.Context, propertyID uuid.UUID, period string) (*domain.PeriodTieOut, error) {
 	from, periodEnd, err := PeriodBounds(period)
 	if err != nil {
@@ -129,7 +168,10 @@ func (s *Service) CloseTieOut(ctx context.Context, propertyID uuid.UUID, period 
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
-	if existing != nil && existing.Status == "closed" {
+	if existing == nil {
+		return nil, fmt.Errorf("%w: reconciliation snapshot required before closing period", ErrPeriodNotCloseable)
+	}
+	if existing.Status == "closed" {
 		return existing, nil
 	}
 
@@ -137,10 +179,7 @@ func (s *Service) CloseTieOut(ctx context.Context, propertyID uuid.UUID, period 
 	if err != nil {
 		return nil, err
 	}
-	reconCollected := int64(0)
-	if existing != nil {
-		reconCollected = existing.ReconTotalPaise
-	}
+	reconCollected := existing.ReconTotalPaise
 	diff := reconCollected - ledgerRent
 	if diff != 0 {
 		t := &domain.PeriodTieOut{

@@ -32,13 +32,22 @@ type PaymentLookupStore interface {
 	GetByCFPaymentID(ctx context.Context, cfID string) (*domain.Payment, error)
 }
 
+type OrderSettlementFetcher interface {
+	GetOrderSettlements(ctx context.Context, orderID string) ([]cashfree.OrderSettlementRecord, error)
+}
+
+type PendingOrderSettlementLister interface {
+	ListUnsettledPaidOrderIDs(ctx context.Context, limit int) ([]string, error)
+}
+
 type SettlementReconciler struct {
-	Store    SettlementStore
-	Intents  IntentLookupStore
-	Dues     DueLookupStore
-	Payments PaymentLookupStore
-	Finance  *Service
-	Now      func() time.Time
+	Store        SettlementStore
+	Intents      IntentLookupStore
+	Dues         DueLookupStore
+	Payments     PaymentLookupStore
+	Finance      *Service
+	OrderFetcher OrderSettlementFetcher
+	Now          func() time.Time
 }
 
 func NewSettlementReconciler(
@@ -164,6 +173,7 @@ func (r *SettlementReconciler) ReconcileOrderSettlement(
 	if r.Finance != nil && propertyID != uuid.Nil {
 		financeRec := SettlementRecord{
 			SettlementID:     rec.CFSettlementID,
+			OrderID:          rec.OrderID,
 			TransferUTR:      rec.UTR,
 			TransferTime:     rec.TransferTime,
 			GrossAmountPaise: rec.GrossAmountPaise,
@@ -182,7 +192,7 @@ func (r *SettlementReconciler) ReconcileOrderSettlement(
 		}
 
 		// Deterministic journal entry UUID
-		sourceID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("cashfree_settlement:"+rec.CFSettlementID))
+		sourceID := SettlementJournalSourceID(rec.CFSettlementID, rec.OrderID)
 		stlm.JournalEntryID = &sourceID
 	}
 
@@ -239,4 +249,51 @@ func (r *SettlementReconciler) ReconcileWebhookSettlement(
 	}
 
 	return stlm, nil
+}
+
+// SyncPendingOrderSettlements fetches order-level settlement records from Cashfree for paid
+// payment_intents that have not yet been posted to the general ledger and reconciles each one.
+func (r *SettlementReconciler) SyncPendingOrderSettlements(
+	ctx context.Context,
+	source domain.IngestionSource,
+	limit int,
+) (int, error) {
+	if r == nil || r.Store == nil || r.OrderFetcher == nil {
+		return 0, nil
+	}
+	lister, ok := r.Store.(PendingOrderSettlementLister)
+	if !ok || lister == nil {
+		return 0, nil
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	orderIDs, err := lister.ListUnsettledPaidOrderIDs(ctx, limit)
+	if err != nil {
+		return 0, fmt.Errorf("list unsettled paid order ids: %w", err)
+	}
+	var synced int
+	var firstErr error
+	for _, orderID := range orderIDs {
+		recs, fetchErr := r.OrderFetcher.GetOrderSettlements(ctx, orderID)
+		if fetchErr != nil {
+			if errors.Is(fetchErr, cashfree.ErrSettlementNotFound) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = fmt.Errorf("fetch order settlements for %s: %w", orderID, fetchErr)
+			}
+			continue
+		}
+		for _, rec := range recs {
+			if _, recErr := r.ReconcileOrderSettlement(ctx, rec, source); recErr != nil {
+				if firstErr == nil {
+					firstErr = recErr
+				}
+				continue
+			}
+			synced++
+		}
+	}
+	return synced, firstErr
 }

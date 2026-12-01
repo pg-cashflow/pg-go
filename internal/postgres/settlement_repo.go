@@ -382,3 +382,39 @@ func scanSettlement(s rowScanner) (*domain.GatewaySettlement, error) {
 	item.RawPayload = json.RawMessage(rawPayload)
 	return &item, nil
 }
+
+// ListUnsettledPaidOrderIDs returns Cashfree provider_order_ids for paid intents that do not yet
+// have an order-level gateway_settlements row with a posted journal_entry_id.
+func (r *SettlementRepo) ListUnsettledPaidOrderIDs(ctx context.Context, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT pi.provider_order_id
+		FROM payment_intents pi
+		WHERE pi.provider = 'cashfree'
+		  AND pi.status = 'paid'
+		  AND NOT EXISTS (
+			  SELECT 1 FROM gateway_settlements gs
+			  WHERE gs.order_id = pi.provider_order_id
+			    AND gs.journal_entry_id IS NOT NULL
+		  )
+		ORDER BY pi.updated_at ASC
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []string
+	for rows.Next() {
+		var orderID string
+		if err := rows.Scan(&orderID); err != nil {
+			return nil, err
+		}
+		if orderID != "" {
+			out = append(out, orderID)
+		}
+	}
+	return out, rows.Err()
+}

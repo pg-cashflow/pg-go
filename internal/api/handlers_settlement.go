@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -243,6 +244,31 @@ func (h *Handlers) CashfreeSettlementWebhook(c *gin.Context) {
 			slog.Error("failed to reconcile settlement webhook", "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "settlement reconciliation failure"})
 			return
+		}
+	}
+
+	// 7. Record processed settlement event idempotently so duplicate deliveries (including delayed retries)
+	// are suppressed by HasProcessedEvent without re-running reconciliation or creating duplicate audit rows.
+	if cfID := strings.TrimSpace(parsed.CFSettlementID); cfID != "" {
+		if _, rerr := h.GatewayPaymentRepo.RecordProcessedEvent(c.Request.Context(), "cashfree", "SETTLEMENT", cfID, parsed.Status); rerr != nil {
+			slog.Error("failed to record processed settlement webhook event", "cf_settlement_id", cfID, "error", rerr)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "settlement idempotency persistence failure"})
+			return
+		}
+	}
+
+	// 8. Trigger order-level settlement-to-ledger reconciliation on successful settlement notifications.
+	// Bounded best-effort: Cashfree returns 200 OK once the batch settlement and idempotency key are persisted,
+	// while any transient order-fetch failure is recovered by the durable poller.
+	if st := strings.ToUpper(strings.TrimSpace(parsed.Status)); st == "SUCCESS" || st == "SETTLEMENT_SUCCESS" {
+		if syncer, ok := h.SettlementReconciler.(interface {
+			SyncPendingOrderSettlements(ctx context.Context, source domain.IngestionSource, limit int) (int, error)
+		}); ok && syncer != nil {
+			syncCtx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+			if _, serr := syncer.SyncPendingOrderSettlements(syncCtx, domain.IngestionWebhook, 25); serr != nil {
+				slog.Warn("order-level settlement ledger sync partial/deferred", "cf_settlement_id", parsed.CFSettlementID, "err", serr)
+			}
+			cancel()
 		}
 	}
 

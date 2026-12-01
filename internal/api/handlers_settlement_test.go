@@ -578,7 +578,7 @@ func TestCashfreeSettlementWebhook_FailClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("Duplicate delivery retry succeeds idempotently with 200", func(t *testing.T) {
+	t.Run("Duplicate delivery retry succeeds idempotently with 200 and suppresses re-reconciliation", func(t *testing.T) {
 		mockRecon := &mockSettlementReconcilerService{fail: false}
 		gwRepo := &stubGatewayRepo{}
 		h := &Handlers{
@@ -604,17 +604,22 @@ func TestCashfreeSettlementWebhook_FailClosed(t *testing.T) {
 			t.Fatalf("first delivery expected 200 OK, got %d", w1.Code)
 		}
 
-		// Duplicate delivery retry from gateway
+		// Duplicate delivery retry from gateway (even if delayed past 5m timestamp window)
+		staleTS := strconv.FormatInt(time.Now().Add(-10*time.Minute).UnixMilli(), 10)
+		staleSig := signWebhook(validSecret, staleTS, validPayload)
 		w2 := httptest.NewRecorder()
 		req2, _ := http.NewRequest(http.MethodPost, "/webhooks/cashfree/settlements", bytes.NewBufferString(validPayload))
-		req2.Header.Set("x-webhook-timestamp", ts)
-		req2.Header.Set("x-webhook-signature", sig)
+		req2.Header.Set("x-webhook-timestamp", staleTS)
+		req2.Header.Set("x-webhook-signature", staleSig)
 		r.ServeHTTP(w2, req2)
 		if w2.Code != http.StatusOK {
-			t.Fatalf("duplicate retry expected 200 OK, got %d: %s", w2.Code, w2.Body.String())
+			t.Fatalf("delayed duplicate retry expected 200 OK, got %d: %s", w2.Code, w2.Body.String())
 		}
-		if len(gwRepo.webhookEvents) != 2 {
-			t.Errorf("expected 2 audit events logged across duplicate deliveries, got %d", len(gwRepo.webhookEvents))
+		if len(gwRepo.webhookEvents) != 1 {
+			t.Errorf("expected 1 audit event logged across duplicate deliveries, got %d", len(gwRepo.webhookEvents))
+		}
+		if len(mockRecon.recorded) != 1 {
+			t.Errorf("expected ReconcileWebhookSettlement called once, got %d", len(mockRecon.recorded))
 		}
 	})
 }

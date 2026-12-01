@@ -429,7 +429,11 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	bankTxnRepo := postgres.NewBankTransactionRepo(scopedDB)
 	bankAccountRepo := postgres.NewBankAccountRepo(scopedDB)
 	settlementRepo := postgres.NewSettlementRepo(maintPool)
-	settlementReconciler := finance.NewSettlementReconciler(settlementRepo, intentRepo, maintDueRepo, maintPaymentRepo, financeSvc)
+	maintIntentRepo := postgres.NewPaymentIntentRepo(maintPool)
+	settlementReconciler := finance.NewSettlementReconciler(settlementRepo, maintIntentRepo, maintDueRepo, maintPaymentRepo, financeSvc)
+	if cfCashfreeClient != nil {
+		settlementReconciler.OrderFetcher = cfCashfreeClient
+	}
 	settlementBalancerRepo := postgres.NewSettlementBalancerRepo(maintPool)
 	settlementBalancer := finance.NewSettlementBalancer(settlementBalancerRepo)
 	ledgerOutboxRepo := postgres.NewLedgerOutboxRepo(maintPool)
