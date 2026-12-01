@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
@@ -488,5 +489,121 @@ func TestLiveRefreshTokenRepo_GraceChainOver16HopsPreservesFamily(t *testing.T) 
 	}
 	if allRevoked {
 		t.Fatal("family was falsely revoked when grace chain exceeded 16 hops")
+	}
+}
+
+func TestLivePostgresRevokeFamilyByUser(t *testing.T) {
+	pool, _ := setupLiveTestPool(t, 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for _, m := range []string{
+		"030_refresh_tokens.sql",
+		"033_refresh_tokens_revoked_at.sql",
+		"034_refresh_tokens_family_started_at.sql",
+	} {
+		mPath := filepath.Join("..", "..", "migrations", m)
+		mSQL, err := os.ReadFile(mPath)
+		if err != nil {
+			t.Fatalf("failed reading migration %s: %v", m, err)
+		}
+		if _, err := pool.Exec(ctx, string(mSQL)); err != nil {
+			t.Fatalf("failed applying migration %s: %v", m, err)
+		}
+	}
+
+	repo := NewRefreshTokenRepo(pool)
+	userA := uuid.New()
+	userB := uuid.New()
+	familyB := uuid.New()
+	familyA := uuid.New()
+
+	for i, uid := range []uuid.UUID{userA, userB} {
+		_, err := pool.Exec(ctx, `
+			INSERT INTO users (id, phone, role)
+			VALUES ($1, $2, 'tenant')
+			ON CONFLICT (id) DO NOTHING`,
+			uid, "+9198000"+strconv.Itoa(10000+i)+uid.String()[:4],
+		)
+		if err != nil {
+			t.Fatalf("insert user %d: %v", i, err)
+		}
+	}
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM refresh_tokens WHERE user_id IN ($1, $2)`, userA, userB)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id IN ($1, $2)`, userA, userB)
+	})
+
+	for _, rt := range []*domain.RefreshToken{
+		{
+			ID:              uuid.New(),
+			UserID:          userA,
+			FamilyID:        familyA,
+			TokenHash:       "revoke_live_a_" + uuid.New().String()[:8],
+			ExpiresAt:       time.Now().UTC().Add(30 * 24 * time.Hour),
+			FamilyStartedAt: time.Now().UTC(),
+			CreatedAt:       time.Now().UTC(),
+		},
+		{
+			ID:              uuid.New(),
+			UserID:          userB,
+			FamilyID:        familyB,
+			TokenHash:       "revoke_live_b_" + uuid.New().String()[:8],
+			ExpiresAt:       time.Now().UTC().Add(30 * 24 * time.Hour),
+			FamilyStartedAt: time.Now().UTC(),
+			CreatedAt:       time.Now().UTC(),
+		},
+	} {
+		if err := repo.StoreRefreshToken(ctx, rt); err != nil {
+			t.Fatalf("store refresh token: %v", err)
+		}
+	}
+
+	// 1. Cross-user revocation must return pgx.ErrNoRows and leave User B's family active.
+	if err := repo.RevokeFamilyByUser(ctx, userA, familyB); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("cross-user RevokeFamilyByUser: want pgx.ErrNoRows, got %v", err)
+	}
+	var bActive int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM refresh_tokens WHERE family_id = $1 AND revoked = FALSE`, familyB).Scan(&bActive); err != nil || bActive != 1 {
+		t.Fatalf("expected User B family to remain active (count=1), got %d err=%v", bActive, err)
+	}
+
+	// 2. Unknown family ID must return pgx.ErrNoRows.
+	if err := repo.RevokeFamilyByUser(ctx, userA, uuid.New()); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("unknown family RevokeFamilyByUser: want pgx.ErrNoRows, got %v", err)
+	}
+
+	// 3. Concurrent own-family revocation: exactly 1 succeeds, 1 gets pgx.ErrNoRows.
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- repo.RevokeFamilyByUser(ctx, userA, familyA)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	nilCount, notFoundCount := 0, 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			nilCount++
+		case errors.Is(err, pgx.ErrNoRows):
+			notFoundCount++
+		default:
+			t.Fatalf("unexpected concurrent RevokeFamilyByUser error: %v", err)
+		}
+	}
+	if nilCount != 1 || notFoundCount != 1 {
+		t.Fatalf("expected 1 nil and 1 pgx.ErrNoRows, got nil=%d notFound=%d", nilCount, notFoundCount)
+	}
+
+	var aActive int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM refresh_tokens WHERE family_id = $1 AND revoked = FALSE`, familyA).Scan(&aActive); err != nil || aActive != 0 {
+		t.Fatalf("expected User A family revoked (active=0), got %d err=%v", aActive, err)
 	}
 }

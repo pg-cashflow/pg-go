@@ -555,6 +555,28 @@ func TestAuthHandlers_T4d(t *testing.T) {
 		}
 	})
 
+	t.Run("Sessions: DeleteSession with own session returns 200 and revokes session", func(t *testing.T) {
+		ownerUser := &domain.User{
+			ID:           uuid.New(),
+			Role:         domain.RoleOwner,
+			TokenVersion: 1,
+		}
+		tok, _ := auth.IssueAccessToken(jwtSecret, ownerUser)
+		targetSessionID := uuid.New()
+		authSvc.revokedSessionIDs = nil
+
+		req := httptest.NewRequest(http.MethodDelete, "/auth/sessions/"+targetSessionID.String(), nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 for own session delete, got %d body=%s", w.Code, w.Body.String())
+		}
+		if len(authSvc.revokedSessionIDs) != 1 || authSvc.revokedSessionIDs[0] != targetSessionID {
+			t.Fatalf("expected revokedSessionIDs=[%s], got %v", targetSessionID, authSvc.revokedSessionIDs)
+		}
+	})
+
 	t.Run("Sessions: DeleteSession returns 404 when session is not found or belongs to another user", func(t *testing.T) {
 		ownerUser := &domain.User{
 			ID:           uuid.New(),
