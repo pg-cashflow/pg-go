@@ -25,12 +25,17 @@ func registerAPIRoutes(r *gin.Engine, d Deps, h *Handlers, health gin.HandlerFun
 	api.POST("/auth/firebase", sameOrigin, ipRateLimit(120.0/60, 300), h.FirebaseAuth)
 	api.POST("/auth/refresh", sameOrigin, cookieOrIPRateLimit(RefreshCookieName, 30.0/60, 60), h.AuthRefresh)
 	api.POST("/auth/logout", sameOrigin, h.AuthLogout)
-	api.POST("/auth/revoke-sessions", auth.RequireAuthoritativeAuth(), auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo), h.RevokeSessions)
-	api.GET("/auth/sessions", auth.RequireAuthoritativeAuth(), auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo), h.GetActiveSessions)
-	api.DELETE("/auth/sessions/:id", auth.RequireAuthoritativeAuth(), auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo), h.DeleteSession)
-	api.GET("/auth/identities", auth.RequireAuthoritativeAuth(), auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo), h.ListAuthIdentities)
-	api.POST("/auth/identities/link", auth.RequireAuthoritativeAuth(), auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo), h.LinkAuthIdentity)
-	api.POST("/auth/identities/merge", auth.RequireAuthoritativeAuth(), auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo), h.MergeAuthIdentity)
+	sharedAuth := []gin.HandlerFunc{
+		auth.RequireAuthoritativeAuth(),
+		auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo),
+		auth.RequireActiveTenantIfTenant(d.AuthTenantRepo),
+	}
+	api.POST("/auth/revoke-sessions", append(sharedAuth, h.RevokeSessions)...)
+	api.GET("/auth/sessions", append(sharedAuth, h.GetActiveSessions)...)
+	api.DELETE("/auth/sessions/:id", append(sharedAuth, h.DeleteSession)...)
+	api.GET("/auth/identities", append(sharedAuth, h.ListAuthIdentities)...)
+	api.POST("/auth/identities/link", append(sharedAuth, h.LinkAuthIdentity)...)
+	api.POST("/auth/identities/merge", append(sharedAuth, h.MergeAuthIdentity)...)
 
 	pending := api.Group("/join", auth.RequirePendingJoin(d.JWTSecret, d.AuthUserRepo))
 	{
@@ -55,17 +60,17 @@ func registerAPIRoutes(r *gin.Engine, d Deps, h *Handlers, health gin.HandlerFun
 	platform := api.Group("/platform", auth.RequireAuthoritativeAuth(), auth.RequirePlatformOps(d.JWTSecret, d.AuthUserRepo))
 	registerPlatformRoutes(platform, h)
 
-	api.GET("/search", auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo), userOrIPRateLimit(120.0/60, 20), h.Search)
+	api.GET("/search", auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo), auth.RequireActiveTenantIfTenant(d.AuthTenantRepo), userOrIPRateLimit(120.0/60, 20), h.Search)
 	api.GET("/locales", h.ListLocales)
 
-	prefs := api.Group("/me/preferences", auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo))
+	prefs := api.Group("/me/preferences", auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo), auth.RequireActiveTenantIfTenant(d.AuthTenantRepo))
 	{
 		prefs.GET("", h.GetPreferences)
 		prefs.PATCH("", h.PatchPreferences)
 	}
 	api.GET("/me/onboarding", auth.RequireTenant(d.JWTSecret, d.AuthTenantRepo, d.AuthUserRepo), h.MeOnboarding)
 
-	notifs := api.Group("/notifications", auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo))
+	notifs := api.Group("/notifications", auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo), auth.RequireActiveTenantIfTenant(d.AuthTenantRepo))
 	{
 		notifs.GET("", h.ListNotifications)
 		notifs.PATCH("/:id/read", h.MarkNotificationRead)

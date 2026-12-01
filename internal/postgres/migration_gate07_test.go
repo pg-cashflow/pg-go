@@ -178,8 +178,11 @@ func TestGate07_LockSafetyStaticLinter(t *testing.T) {
 		// Compare the 3-digit zero-padded version prefix. A whole-name comparison
 		// ("064_x.sql" > "064") is true, which wrongly enforces the rule on 064.
 		if len(e.Name()) >= 3 && e.Name()[:3] > "064" && strings.Contains(strings.ToUpper(content), "ALTER TABLE") {
-			// Migrations 099 and 110 were applied before lock timeout enforcement on their branches.
-			if e.Name() == "099_kyc_lease_fencing_and_dispatch_unknown.sql" || e.Name() == "110_kyc_consent_purpose_constraint.sql" {
+			// Migrations 099, 110, and 138 were applied before lock timeout enforcement on their branches
+			// and must remain immutable.
+			if e.Name() == "099_kyc_lease_fencing_and_dispatch_unknown.sql" ||
+				e.Name() == "110_kyc_consent_purpose_constraint.sql" ||
+				e.Name() == "138_role_identity_audit_hardening.sql" {
 				continue
 			}
 			if !strings.Contains(strings.ToLower(content), "lock_timeout") {

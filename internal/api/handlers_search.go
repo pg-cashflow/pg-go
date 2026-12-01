@@ -54,6 +54,49 @@ func (h *Handlers) Search(c *gin.Context) {
 		}
 	}
 
+	if claims.Role == domain.RoleManager {
+		if h.CapabilityStore == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "capability store unavailable"})
+			return
+		}
+		ctx := c.Request.Context()
+		capCache := make(map[string]bool, 3)
+		for _, capName := range []string{"tenants.view", "inspections.write", "complaints.respond"} {
+			ok, capErr := h.CapabilityStore.HasActive(ctx, *claims.PropertyID, claims.UserID, capName)
+			if capErr != nil {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "capability lookup failed"})
+				return
+			}
+			capCache[capName] = ok
+		}
+		allowed := search.AllowedTypesForCapabilities(domain.RoleManager, func(capName string) bool {
+			return capCache[capName]
+		})
+		if len(typeFilter) > 0 {
+			allowedSet := make(map[search.EntityType]bool, len(allowed))
+			for _, t := range allowed {
+				allowedSet[t] = true
+			}
+			filtered := make([]search.EntityType, 0, len(typeFilter))
+			for _, t := range typeFilter {
+				if allowedSet[t] {
+					filtered = append(filtered, t)
+				}
+			}
+			typeFilter = filtered
+		} else {
+			typeFilter = allowed
+		}
+		if len(typeFilter) == 0 {
+			c.JSON(http.StatusOK, gin.H{
+				"q":       search.NormalizeQuery(q),
+				"mode":    search.ModeLexical,
+				"results": []gin.H{},
+			})
+			return
+		}
+	}
+
 	if h.SearchSvc == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "search not configured"})
 		return

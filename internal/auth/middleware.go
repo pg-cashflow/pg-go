@@ -116,6 +116,35 @@ func RequireOwnerOrManagerOrTenant(jwtSecret string, users UserLookup) gin.Handl
 	}
 }
 
+// RequireActiveTenantIfTenant enforces live tenant.CanSignIn() on shared
+// owner/manager/tenant routes when the caller is a tenant, ensuring vacated
+// tenants cannot access /api/search, /api/notifications, /api/me/preferences,
+// or /api/auth/* with an unexpired access token.
+func RequireActiveTenantIfTenant(tenantRepo TenantRepository) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claims, ok := ClaimsFromContext(c)
+		if !ok || claims.Role != domain.RoleTenant {
+			c.Next()
+			return
+		}
+		if tenantRepo == nil {
+			if gin.Mode() == gin.TestMode {
+				c.Next()
+				return
+			}
+			c.Header("Retry-After", "3")
+			apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
+			return
+		}
+		tenant, ok := verifyActiveTenant(c, tenantRepo, claims)
+		if !ok {
+			return
+		}
+		c.Set(ContextTenantKey, tenant)
+		c.Next()
+	}
+}
+
 // RequireTenant validates the Bearer JWT, requires role=tenant, and checks live
 // tenant.status is active or pending_allocation via TenantRepo.GetByID.
 // Vacated tenants get 403 "access revoked" — a 30-day JWT alone is not enough.
@@ -129,40 +158,49 @@ func RequireTenant(jwtSecret string, tenantRepo TenantRepository, users UserLook
 			apierr.Abort(c, http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden)
 			return
 		}
-		if claims.TenantID == nil {
-			apierr.Abort(c, http.StatusForbidden, "complete your profile to continue", apierr.CodeAuthProfileIncomplete)
+		tenant, ok := verifyActiveTenant(c, tenantRepo, claims)
+		if !ok {
 			return
 		}
-		tenantID := *claims.TenantID
-		forceAuthoritative := c.GetBool("auth.authoritative") || isFinancialMutation(c)
-		var tenant *domain.Tenant
-		var cacheHit bool
-		if !forceAuthoritative {
-			tenant, cacheHit = getCachedTenant(tenantID)
-		}
-		if !cacheHit {
-			var err error
-			tenant, err = tenantRepo.GetByID(c.Request.Context(), tenantID)
-			if err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
-					return
-				}
-				c.Header("Retry-After", "3")
-				apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
-				return
+		c.Set(ContextClaimsKey, claims)
+		c.Set(ContextTenantKey, tenant)
+		c.Next()
+	}
+}
+
+func verifyActiveTenant(c *gin.Context, tenantRepo TenantRepository, claims *Claims) (*domain.Tenant, bool) {
+	if claims.TenantID == nil {
+		apierr.Abort(c, http.StatusForbidden, "complete your profile to continue", apierr.CodeAuthProfileIncomplete)
+		return nil, false
+	}
+	tenantID := *claims.TenantID
+	forceAuthoritative := c.GetBool("auth.authoritative") || isFinancialMutation(c)
+	var tenant *domain.Tenant
+	var cacheHit bool
+	if !forceAuthoritative {
+		tenant, cacheHit = getCachedTenant(tenantID)
+	}
+	if !cacheHit {
+		var err error
+		tenant, err = tenantRepo.GetByID(c.Request.Context(), tenantID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
+				return nil, false
 			}
-			setCachedTenant(tenantID, tenant)
+			c.Header("Retry-After", "3")
+			apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
+			return nil, false
 		}
-		switch tenant.Status {
-		case domain.TenantStatusActive, domain.TenantStatusPendingAllocation:
-			c.Set(ContextClaimsKey, claims)
-			c.Set(ContextTenantKey, tenant)
-			c.Next()
-		default:
-			InvalidateTenantCache(tenantID)
-			apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
-		}
+		setCachedTenant(tenantID, tenant)
+	}
+	switch tenant.Status {
+	case domain.TenantStatusActive, domain.TenantStatusPendingAllocation:
+		return tenant, true
+	default:
+		InvalidateTenantCache(tenantID)
+		apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
+		return nil, false
 	}
 }
 

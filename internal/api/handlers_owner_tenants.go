@@ -201,7 +201,42 @@ func (h *Handlers) TenantVacate(c *gin.Context) {
 		return
 	}
 	auth.InvalidateTenantCache(id)
+	h.revokeVacatedTenantUserSessions(c.Request.Context(), id)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
+}
+
+type tenantUserFinder interface {
+	GetByTenantID(ctx context.Context, tenantID uuid.UUID) (*domain.User, error)
+}
+
+type userSessionRevoker interface {
+	RevokeUserSessions(ctx context.Context, userID uuid.UUID) error
+}
+
+func (h *Handlers) revokeVacatedTenantUserSessions(ctx context.Context, tenantID uuid.UUID) {
+	var user *domain.User
+	if finder, ok := h.AuthUserRepo.(tenantUserFinder); ok && finder != nil {
+		if u, err := finder.GetByTenantID(ctx, tenantID); err == nil {
+			user = u
+		}
+	}
+	if user == nil {
+		if finder, ok := h.UserStore.(tenantUserFinder); ok && finder != nil {
+			if u, err := finder.GetByTenantID(ctx, tenantID); err == nil {
+				user = u
+			}
+		}
+	}
+	if user == nil {
+		return
+	}
+	if h.AuthUserRepo != nil {
+		_ = h.AuthUserRepo.IncrementTokenVersion(ctx, user.ID)
+	}
+	auth.InvalidateTokenVersionCache(user.ID)
+	if revoker, ok := h.Auth.(userSessionRevoker); ok && revoker != nil {
+		_ = revoker.RevokeUserSessions(ctx, user.ID)
+	}
 }
 
 // TenantAttachPhone handles POST /owner/tenants/:id/attach-phone.
