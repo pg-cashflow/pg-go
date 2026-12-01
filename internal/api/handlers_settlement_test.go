@@ -439,6 +439,30 @@ func (m *mockSettlementReconcilerService) ReconcileWebhookSettlement(_ context.C
 	return &domain.GatewaySettlement{}, nil
 }
 
+type idempotentSettlementGatewayRepo struct {
+	stubGatewayRepo
+	processed map[string]bool
+}
+
+func (r *idempotentSettlementGatewayRepo) RecordProcessedEvent(_ context.Context, provider, eventType, entityID, _ string) (bool, error) {
+	if r.processed == nil {
+		r.processed = make(map[string]bool)
+	}
+	key := provider + "|" + eventType + "|" + entityID
+	if r.processed[key] {
+		return false, nil
+	}
+	r.processed[key] = true
+	return true, nil
+}
+
+func (r *idempotentSettlementGatewayRepo) HasProcessedEvent(_ context.Context, provider, eventType, entityID, _ string) (bool, error) {
+	if r.processed == nil {
+		return false, nil
+	}
+	return r.processed[provider+"|"+eventType+"|"+entityID], nil
+}
+
 func signWebhook(secret, ts, body string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	_, _ = mac.Write([]byte(ts + body))
@@ -582,7 +606,7 @@ func TestCashfreeSettlementWebhook_FailClosed(t *testing.T) {
 
 	t.Run("Duplicate delivery retry succeeds idempotently with 200 and suppresses re-reconciliation", func(t *testing.T) {
 		mockRecon := &mockSettlementReconcilerService{fail: false}
-		gwRepo := &stubGatewayRepo{}
+		gwRepo := &idempotentSettlementGatewayRepo{}
 		h := &Handlers{
 			Deps: Deps{
 				CashfreeSecret:       validSecret,
