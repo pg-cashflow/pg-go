@@ -523,7 +523,7 @@ func TestLivePostgresRevokeFamilyByUser(t *testing.T) {
 			INSERT INTO users (id, phone, role)
 			VALUES ($1, $2, 'tenant')
 			ON CONFLICT (id) DO NOTHING`,
-			uid, "+9198000"+strconv.Itoa(10000+i)+uid.String()[:4],
+			uid, "+919800"+strconv.Itoa(10+i)+uid.String()[:4],
 		)
 		if err != nil {
 			t.Fatalf("insert user %d: %v", i, err)

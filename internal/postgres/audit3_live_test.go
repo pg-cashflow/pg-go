@@ -35,7 +35,10 @@ func TestAudit3_Live_OutboxLeaseAndEODQuarantine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed owner: %v", err)
 	}
-	_, err = pool.Exec(ctx, `INSERT INTO properties (id, owner_id, name) VALUES ($1, $2, 'EOD Test PG')`, propID, ownerID)
+	_, err = pool.Exec(ctx, `
+		INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+		VALUES ($1, 'EOD Test PG', '123 Test St', '+919900000001', 'test@upi', 'EOD Owner', 'eod@test.com', $2)`,
+		propID, uuid.NewString()[:8])
 	if err != nil {
 		t.Fatalf("seed property: %v", err)
 	}
@@ -112,7 +115,10 @@ func TestAudit3_Live_PeriodCloseConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed owner: %v", err)
 	}
-	_, err = pool.Exec(ctx, `INSERT INTO properties (id, owner_id, name) VALUES ($1, $2, 'Close Concurrency PG')`, propID, ownerID)
+	_, err = pool.Exec(ctx, `
+		INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+		VALUES ($1, 'Close Concurrency PG', '123 Test St', '+919900000002', 'test@upi', 'Close Owner', 'close@test.com', $2)`,
+		propID, uuid.NewString()[:8])
 	if err != nil {
 		t.Fatalf("seed property: %v", err)
 	}

@@ -131,7 +131,7 @@ func TestLiveKYC_LeaseFencingTwoWorkers(t *testing.T) {
 
 	repo := NewKYCRepo(pool)
 
-	verif, err := repo.InitiateVerificationTx(ctx, tenantID, consentID, domain.KYCMethodAadhaarOTP, "cashfree_otp", "cf_ref_fencing_1", "tester")
+	verif, err := repo.InitiateVerificationTx(ctx, tenantID, consentID, domain.KYCMethodAadhaarOTP, "cashfree_otp", "cf_ref_fencing_"+uuid.NewString()[:8], "tester")
 	if err != nil {
 		t.Fatalf("failed initiating verification: %v", err)
 	}

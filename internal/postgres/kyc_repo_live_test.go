@@ -789,14 +789,13 @@ func TestLiveKYCRepo_InFlightLock_Concurrency(t *testing.T) {
 	if err := repo.ReleaseInFlightLock(ctx, tenantID); err != nil {
 		t.Fatalf("ReleaseInFlightLock failed: %v", err)
 	}
-	acquired, err = repo.TryAcquireInFlightLock(ctx, tenantID, 30*time.Second)
-	if err != nil || !acquired {
-		t.Fatalf("expected acquire to succeed after release, got acquired=%v, err=%v", acquired, err)
-	}
-
 	// 5. TTL expiration: lease with 100ms TTL expires
-	time.Sleep(150 * time.Millisecond)
 	acquired, err = repo.TryAcquireInFlightLock(ctx, tenantID, 100*time.Millisecond)
+	if err != nil || !acquired {
+		t.Fatalf("expected acquire with 100ms TTL to succeed, got acquired=%v, err=%v", acquired, err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	acquired, err = repo.TryAcquireInFlightLock(ctx, tenantID, 30*time.Second)
 	if err != nil || !acquired {
 		t.Fatalf("expected expired lease to be overwritten and acquired, got acquired=%v, err=%v", acquired, err)
 	}
@@ -837,8 +836,8 @@ func TestLiveKYCRepo_CrossKeyVersionDuplicateDetection_ManualReview(t *testing.T
 
 	ownerID := uuid.New()
 	_, err = pool.Exec(ctx, `
-		INSERT INTO users (id, phone, role, property_id, full_name)
-		VALUES ($1, $2, 'owner', $3, 'Owner Person')
+		INSERT INTO users (id, phone, role, property_id)
+		VALUES ($1, $2, 'owner', $3)
 	`, ownerID, phoneOwner, propID)
 	if err != nil {
 		t.Fatalf("insert owner user: %v", err)

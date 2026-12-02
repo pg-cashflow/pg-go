@@ -135,9 +135,10 @@ func TestLivePostgres_VoidExpenseAtomic_ConcurrentRace(t *testing.T) {
 	}
 
 	v := domain.ExpenseVoid{
-		Reason:   "concurrent duplicate bill void",
-		VoidedBy: ownerID,
-		VoidedAt: now,
+		Reason:    "concurrent duplicate bill void",
+		VoidedBy:  ownerID,
+		ActorRole: string(domain.RoleOwner),
+		VoidedAt:  now,
 	}
 
 	wg.Add(workers)
@@ -247,6 +248,12 @@ func TestLivePostgres_VoidVsDecideApproval_ConcurrentRace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to insert users: %v", err)
 	}
+	_, err = pool.Exec(ctx, `
+		INSERT INTO manager_capabilities (property_id, user_id, capability, granted_by, granted_at, revoked_at)
+		VALUES ($1, $2, 'expenses.post', $3, NOW(), NULL)`, propID, mgrID, ownerID)
+	if err != nil {
+		t.Fatalf("failed to grant manager capability: %v", err)
+	}
 
 	defer func() {
 		if _, err := pool.Exec(ctx, `DELETE FROM approval_requests WHERE property_id = $1`, propID); err != nil {
@@ -318,9 +325,10 @@ func TestLivePostgres_VoidVsDecideApproval_ConcurrentRace(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		v := domain.ExpenseVoid{
-			Reason:   "void before approval decision",
-			VoidedBy: ownerID,
-			VoidedAt: time.Now().UTC(),
+			Reason:    "void before approval decision",
+			VoidedBy:  ownerID,
+			ActorRole: string(domain.RoleOwner),
+			VoidedAt:  time.Now().UTC(),
 		}
 		voidErr = repo.VoidExpenseAtomic(ctx, expID, domain.ExpensePendingApproval, nil, v)
 	}()

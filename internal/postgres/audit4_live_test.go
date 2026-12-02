@@ -32,7 +32,10 @@ func TestAudit4_Live_RevokeConsentClearsGuardianPIIAndPreservesAuditLog(t *testi
 	if err != nil {
 		t.Fatalf("seed owner: %v", err)
 	}
-	_, err = pool.Exec(ctx, `INSERT INTO properties (id, owner_id, name) VALUES ($1, $2, 'KYC Test PG')`, propID, ownerID)
+	_, err = pool.Exec(ctx, `
+		INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+		VALUES ($1, 'KYC Test PG', '123 Test St', '+919900000003', 'test@upi', 'KYC Owner', 'kyc@test.com', $2)`,
+		propID, uuid.NewString()[:8])
 	if err != nil {
 		t.Fatalf("seed property: %v", err)
 	}

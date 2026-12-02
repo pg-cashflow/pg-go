@@ -58,12 +58,11 @@ func TestLivePostgresRefundReconcile_FailClosedOnShortfall(t *testing.T) {
 
 	// 4. Create Payment: 10,000 paise applied to due
 	paymentID := uuid.New()
-	upiTxnID := "UPI" + uuid.New().String()[:12]
 	cfPayID := "cf_pay_" + uuid.New().String()[:10]
 	_, err = pool.Exec(ctx, `
 		INSERT INTO payments (id, property_id, tenant_id, due_id, amount, upi_txn_id, provider, cf_payment_id, provider_payment_id, matched_by, is_unapplied, created_at)
-		VALUES ($1, $2, $3, $4, 10000, $5, 'cashfree', $6, $6, 'manual', false, NOW())`,
-		paymentID, propID, tenantID, dueID, upiTxnID, cfPayID)
+		VALUES ($1, $2, $3, $4, 10000, NULL, 'cashfree', $5, $5, 'manual', false, NOW())`,
+		paymentID, propID, tenantID, dueID, cfPayID)
 	if err != nil {
 		t.Fatalf("insert payment: %v", err)
 	}
@@ -179,12 +178,11 @@ func TestLivePostgresRefundReconcile_ExactMatchCommitsSuccess(t *testing.T) {
 	defer func() { _, _ = pool.Exec(context.Background(), `DELETE FROM dues WHERE id = $1`, dueID) }()
 
 	paymentID := uuid.New()
-	upiTxnID := "UPI" + uuid.New().String()[:12]
 	cfPayID := "cf_pay_" + uuid.New().String()[:10]
 	_, err = pool.Exec(ctx, `
 		INSERT INTO payments (id, property_id, tenant_id, due_id, amount, upi_txn_id, provider, cf_payment_id, provider_payment_id, matched_by, is_unapplied, created_at)
-		VALUES ($1, $2, $3, $4, 10000, $5, 'cashfree', $6, $6, 'manual', false, NOW())`,
-		paymentID, propID, tenantID, dueID, upiTxnID, cfPayID)
+		VALUES ($1, $2, $3, $4, 10000, NULL, 'cashfree', $5, $5, 'manual', false, NOW())`,
+		paymentID, propID, tenantID, dueID, cfPayID)
 	if err != nil {
 		t.Fatalf("insert payment: %v", err)
 	}
@@ -272,12 +270,11 @@ func TestLivePostgresRefundReconcile_UnappliedPaymentSucceedsWithZeroDues(t *tes
 	defer func() { _, _ = pool.Exec(context.Background(), `DELETE FROM tenants WHERE id = $1`, tenantID) }()
 
 	paymentID := uuid.New()
-	upiTxnID := "UPI" + uuid.New().String()[:12]
 	cfPayID := "cf_pay_" + uuid.New().String()[:10]
 	_, err = pool.Exec(ctx, `
 		INSERT INTO payments (id, property_id, tenant_id, amount, upi_txn_id, provider, cf_payment_id, provider_payment_id, matched_by, is_unapplied, created_at)
-		VALUES ($1, $2, $3, 5000, $4, 'cashfree', $5, $5, 'manual', true, NOW())`,
-		paymentID, propID, tenantID, upiTxnID, cfPayID)
+		VALUES ($1, $2, $3, 5000, NULL, 'cashfree', $4, $4, 'manual', true, NOW())`,
+		paymentID, propID, tenantID, cfPayID)
 	if err != nil {
 		t.Fatalf("insert unapplied payment: %v", err)
 	}
@@ -360,12 +357,11 @@ func TestLivePostgresRefundReconcile_QueryErrorFailsClosed(t *testing.T) {
 	defer func() { _, _ = pool.Exec(context.Background(), `DELETE FROM dues WHERE id = $1`, dueID) }()
 
 	paymentID := uuid.New()
-	upiTxnID := "UPI" + uuid.New().String()[:12]
 	cfPayID := "cf_pay_" + uuid.New().String()[:10]
 	_, err = pool.Exec(ctx, `
 		INSERT INTO payments (id, property_id, tenant_id, due_id, amount, upi_txn_id, provider, cf_payment_id, provider_payment_id, matched_by, is_unapplied, created_at)
-		VALUES ($1, $2, $3, $4, 10000, $5, 'cashfree', $6, $6, 'manual', false, NOW())`,
-		paymentID, propID, tenantID, dueID, upiTxnID, cfPayID)
+		VALUES ($1, $2, $3, $4, 10000, NULL, 'cashfree', $5, $5, 'manual', false, NOW())`,
+		paymentID, propID, tenantID, dueID, cfPayID)
 	if err != nil {
 		t.Fatalf("insert payment: %v", err)
 	}
@@ -456,12 +452,11 @@ func TestLivePostgresRefundReconcile_TargetDueLockTimeoutFailsClosed(t *testing.
 	defer func() { _, _ = pool.Exec(context.Background(), `DELETE FROM dues WHERE id = $1`, dueID) }()
 
 	paymentID := uuid.New()
-	upiTxnID := "UPI" + uuid.New().String()[:12]
 	cfPayID := "cf_pay_" + uuid.New().String()[:10]
 	_, err = pool.Exec(ctx, `
 		INSERT INTO payments (id, property_id, tenant_id, due_id, amount, upi_txn_id, provider, cf_payment_id, provider_payment_id, matched_by, is_unapplied, created_at)
-		VALUES ($1, $2, $3, $4, 10000, $5, 'cashfree', $6, $6, 'manual', false, NOW())`,
-		paymentID, propID, tenantID, dueID, upiTxnID, cfPayID)
+		VALUES ($1, $2, $3, $4, 10000, NULL, 'cashfree', $5, $5, 'manual', false, NOW())`,
+		paymentID, propID, tenantID, dueID, cfPayID)
 	if err != nil {
 		t.Fatalf("insert payment: %v", err)
 	}

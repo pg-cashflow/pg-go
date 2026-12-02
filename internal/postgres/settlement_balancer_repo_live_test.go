@@ -74,7 +74,7 @@ func TestLivePostgresBalanceRunsImmutabilityAndCascadeBlock(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error updating immutable balance run, got nil")
 		}
-		if !strings.Contains(err.Error(), "immutable append-only audit table") {
+		if !strings.Contains(err.Error(), "records are immutable and cannot be updated or deleted") {
 			t.Fatalf("expected immutability error message, got: %v", err)
 		}
 	})
@@ -84,7 +84,7 @@ func TestLivePostgresBalanceRunsImmutabilityAndCascadeBlock(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error deleting immutable balance run, got nil")
 		}
-		if !strings.Contains(err.Error(), "immutable append-only audit table") {
+		if !strings.Contains(err.Error(), "records are immutable and cannot be updated or deleted") {
 			t.Fatalf("expected immutability error message, got: %v", err)
 		}
 	})
@@ -96,7 +96,7 @@ func TestLivePostgresBalanceRunsImmutabilityAndCascadeBlock(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error when cascade-deleting property with immutable balance runs, got nil")
 		}
-		if !strings.Contains(err.Error(), "immutable append-only audit table") {
+		if !strings.Contains(err.Error(), "records are immutable and cannot be updated or deleted") {
 			t.Fatalf("expected immutability error message on cascaded delete, got: %v", err)
 		}
 	})

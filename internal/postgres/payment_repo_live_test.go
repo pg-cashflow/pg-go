@@ -302,8 +302,8 @@ func TestLivePostgresMigration020AndRepository(t *testing.T) {
 	// 8. Verify Defense-in-Depth: uq_refunds_reference partial unique index on gateway_refunds
 	basePaymentID := uuid.New()
 	_, err = pool.Exec(ctx, `
-		INSERT INTO payments (id, tenant_id, property_id, amount, matched_by, provider, provider_payment_id, cf_payment_id, created_at)
-		VALUES ($1, $2, $3, 550000, 'cashfree', 'cashfree', $4, $4, NOW())`,
+		INSERT INTO payments (id, tenant_id, property_id, amount, matched_by, provider, provider_payment_id, cf_payment_id, is_unapplied, created_at)
+		VALUES ($1, $2, $3, 550000, 'cashfree', 'cashfree', $4, $4, TRUE, NOW())`,
 		basePaymentID, tenantID, propID, "cf_pay_"+uuid.New().String()[:8],
 	)
 	if err != nil {
