@@ -333,6 +333,40 @@ func (h *Handlers) OTPVerify(c *gin.Context) {
 	apierr.RespondClientErr(c, http.StatusGone, otpEndpointDisabledMsg, apierr.CodeAuthEndpointDisabled)
 }
 
+// authAuditReason maps authentication errors to stable, non-sensitive audit labels.
+// Never include raw Firebase tokens, refresh tokens, OTPs, phone numbers, or emails
+// in security audit logs.
+func authAuditReason(err error) string {
+	switch {
+	case errors.Is(err, auth.ErrRateLimited):
+		return "rate_limited"
+	case errors.Is(err, auth.ErrFirebaseNotConfigured):
+		return "firebase_not_configured"
+	case errors.Is(err, auth.ErrEmailNotVerified):
+		return "email_not_verified"
+	case errors.Is(err, auth.ErrNoAccount):
+		return "account_not_found"
+	case errors.Is(err, auth.ErrInvalidInvite):
+		return "invalid_invite"
+	case errors.Is(err, auth.ErrTenantVacated):
+		return "tenant_vacated"
+	case errors.Is(err, auth.ErrAccessRevoked):
+		return "account_disabled"
+	case errors.Is(err, auth.ErrAccountReLinkDenied):
+		return "identity_relink_denied"
+	case errors.Is(err, auth.ErrIdentityMergeRequired):
+		return "identity_merge_required"
+	case errors.Is(err, auth.ErrReplayDetected):
+		return "refresh_replay_detected"
+	case errors.Is(err, auth.ErrInvalidToken):
+		return "invalid_token"
+	case errors.Is(err, auth.ErrRefreshTokenExpired):
+		return "refresh_token_expired"
+	default:
+		return "authentication_failed"
+	}
+}
+
 // RevokeSessions handles POST /auth/revoke-sessions.
 // Revokes all active sessions for the user EXCEPT the caller's current session.
 // Note: We deliberately do not bump users.token_version here, as that would invalidate
@@ -349,6 +383,16 @@ func (h *Handlers) RevokeSessions(c *gin.Context) {
 	}
 	cookie, _ := c.Cookie(RefreshCookieName)
 	if err := h.Auth.RevokeOtherSessions(c.Request.Context(), claims.UserID, claims.FamilyID, cookie); err != nil {
+		reason := "service_error"
+		if errors.Is(err, auth.ErrNoCurrentSession) {
+			reason = "current_session_unavailable"
+		}
+		slog.Warn("security.auth.sessions_revoke_others",
+			"event", "auth.sessions.revoke_others",
+			"outcome", "failure",
+			"reason", reason,
+			"actor_user_id", claims.UserID,
+		)
 		if errors.Is(err, auth.ErrNoCurrentSession) {
 			apierr.RespondClientErr(c, http.StatusBadRequest, "cannot identify current session", apierr.CodeRequestInvalidBody)
 			return
@@ -356,6 +400,11 @@ func (h *Handlers) RevokeSessions(c *gin.Context) {
 		respondErr(c, err)
 		return
 	}
+	slog.Info("security.auth.sessions_revoke_others",
+		"event", "auth.sessions.revoke_others",
+		"outcome", "success",
+		"actor_user_id", claims.UserID,
+	)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -373,6 +422,12 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 	}
 	_, user, err := h.Auth.VerifyFirebaseAndIssueToken(c.Request.Context(), body.IDToken, body.InviteCode)
 	if err != nil {
+		slog.Warn("security.auth.login",
+			"event", "auth.login",
+			"outcome", "failure",
+			"method", "firebase",
+			"reason", authAuditReason(err),
+		)
 		status := http.StatusUnauthorized
 		msg := "authentication failed"
 		code := apierr.CodeAuthInvalidFirebaseToken
@@ -423,6 +478,13 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 			if res, err := h.InviteResolver.Resolve(c.Request.Context(), body.InviteCode); err == nil {
 				if res.SlotInvite != nil && res.SlotInvite.BoundPhone != "" &&
 					auth.NormalizePhone(user.Phone) != auth.NormalizePhone(res.SlotInvite.BoundPhone) {
+					slog.Warn("security.auth.login",
+						"event", "auth.login",
+						"outcome", "failure",
+						"method", "firebase",
+						"reason", "invite_phone_mismatch",
+						"user_id", user.ID,
+					)
 					respondErr(c, clientErrWithCode(http.StatusNotFound, "get the PG invite code from your owner", apierr.CodeAuthInvalidInvite))
 					return
 				}
@@ -430,7 +492,13 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 			}
 		}
 		if _, err := h.Joins.EnsurePending(c.Request.Context(), user, *user.PropertyID, slotInviteID); err != nil {
-			slog.Error("FirebaseAuth: EnsurePending failed", "err", err, "user_id", user.ID)
+			slog.Error("security.auth.login",
+				"event", "auth.login",
+				"outcome", "failure",
+				"method", "firebase",
+				"reason", "join_initialization_failed",
+				"user_id", user.ID,
+			)
 			c.JSON(http.StatusInternalServerError, apierr.ErrorEnvelope{Error: "join queue failed"})
 			return
 		}
@@ -438,12 +506,26 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 	h.attachUserLocale(c.Request.Context(), c.Request, user)
 	accToken, refToken, err := h.Auth.IssueSessionWithClient(c.Request.Context(), user, c.Request.UserAgent(), c.ClientIP())
 	if err != nil || refToken == "" {
+		slog.Error("security.auth.login",
+			"event", "auth.login",
+			"outcome", "failure",
+			"method", "firebase",
+			"reason", "session_creation_failed",
+			"user_id", user.ID,
+		)
 		c.JSON(http.StatusInternalServerError, apierr.ErrorEnvelope{
 			Error: "session creation failed",
 		})
 		return
 	}
 	h.setRefreshCookie(c, refToken, time.Now().Add(auth.RefreshTokenTTL))
+	slog.Info("security.auth.login",
+		"event", "auth.login",
+		"outcome", "success",
+		"method", "firebase",
+		"user_id", user.ID,
+		"role", user.Role,
+	)
 	c.JSON(http.StatusOK, gin.H{"token": accToken, "user": user})
 }
 
@@ -461,6 +543,12 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 
 	newAccessToken, newRefreshToken, user, err := h.Auth.RotateRefreshTokenWithClient(c.Request.Context(), cookie, c.Request.UserAgent(), c.ClientIP())
 	if err != nil {
+		if errors.Is(err, auth.ErrReplayDetected) {
+			slog.Warn("security.auth.refresh_replay_detected",
+				"event", "auth.refresh_replay_detected",
+				"outcome", "blocked",
+			)
+		}
 		// Only clear the session cookie for definitive, permanent auth failures.
 		// Transient errors (DB timeouts, network blips) must not destroy the session.
 		isDefinitiveFailure := errors.Is(err, auth.ErrInvalidToken) ||
@@ -509,6 +597,14 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 	// Issue only a new access token; do not rotate the cookie.
 	if newRefreshToken != "" {
 		h.setRefreshCookie(c, newRefreshToken, time.Now().Add(auth.RefreshTokenTTL))
+		if user != nil {
+			slog.Info("security.auth.refresh_rotated",
+				"event", "auth.refresh_rotated",
+				"outcome", "success",
+				"user_id", user.ID,
+				"role", user.Role,
+			)
+		}
 	}
 	h.attachUserLocale(c.Request.Context(), c.Request, user)
 	c.JSON(http.StatusOK, gin.H{"token": newAccessToken, "user": user})
@@ -518,13 +614,15 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 // Revokes the presented refresh token family and clears the cookie.
 func (h *Handlers) AuthLogout(c *gin.Context) {
 	var revokeErr error
+	cookiePresent := false
 	if cookie, err := c.Cookie(RefreshCookieName); err == nil && strings.TrimSpace(cookie) != "" {
+		cookiePresent = true
 		if err := h.Auth.RevokeSession(c.Request.Context(), cookie); err != nil {
 			revokeErr = err
-			// Log the failure so it appears in audit trails and on-call alerts.
-			slog.Error("AuthLogout: failed to revoke session in DB",
-				"error", revokeErr,
-				"path", c.Request.URL.Path,
+			slog.Error("security.auth.logout",
+				"event", "auth.logout",
+				"outcome", "failure",
+				"reason", "session_revocation_failed",
 			)
 		}
 	}
@@ -537,6 +635,11 @@ func (h *Handlers) AuthLogout(c *gin.Context) {
 		return
 	}
 	h.clearRefreshCookie(c)
+	slog.Info("security.auth.logout",
+		"event", "auth.logout",
+		"outcome", "success",
+		"refresh_cookie_present", cookiePresent,
+	)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -578,12 +681,31 @@ func (h *Handlers) DeleteSession(c *gin.Context) {
 	}
 	if err := h.Auth.RevokeDeviceSession(c.Request.Context(), claims.UserID, sessionID); err != nil {
 		if errors.Is(err, auth.ErrSessionNotFound) {
+			slog.Warn("security.auth.session_revoke",
+				"event", "auth.session.revoke",
+				"outcome", "not_found",
+				"actor_user_id", claims.UserID,
+				"target_family_id", sessionID,
+			)
 			apierr.RespondClientErr(c, http.StatusNotFound, "session not found", apierr.CodeRequestNotFound)
 			return
 		}
+		slog.Error("security.auth.session_revoke",
+			"event", "auth.session.revoke",
+			"outcome", "failure",
+			"reason", "service_error",
+			"actor_user_id", claims.UserID,
+			"target_family_id", sessionID,
+		)
 		respondErr(c, err)
 		return
 	}
+	slog.Info("security.auth.session_revoke",
+		"event", "auth.session.revoke",
+		"outcome", "success",
+		"actor_user_id", claims.UserID,
+		"target_family_id", sessionID,
+	)
 	// If the user revoked their currently active session, clear the refresh cookie
 	if claims.FamilyID != nil && *claims.FamilyID == sessionID {
 		h.clearRefreshCookie(c)

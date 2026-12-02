@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pg-cashflow/pg-go/internal/auth"
@@ -82,6 +83,69 @@ func (h *Handlers) TenantIDRateLimit(rps float64, burst int) gin.HandlerFunc {
 		}
 	}
 	return tenantIDRateLimit(rps, burst)
+}
+
+// UserOrIPRateLimit applies a durable cross-instance token bucket keyed by the
+// authenticated user (or client IP when no user claim is present) and route.
+// Unit tests and local setups without a configured pool fall back to the
+// bounded process-local limiter.
+func (h *Handlers) UserOrIPRateLimit(rps float64, burst int) gin.HandlerFunc {
+	if h == nil || h.Pool == nil {
+		return userOrIPRateLimit(rps, burst)
+	}
+	pgLimiter := NewPGRateLimiter(h.Pool)
+	return func(c *gin.Context) {
+		identity := "ip:" + c.ClientIP()
+		if claims, ok := auth.ClaimsFromContext(c); ok && claims.UserID != uuid.Nil {
+			identity = "user:" + claims.UserID.String()
+		}
+		route := c.FullPath()
+		if route == "" {
+			route = c.Request.URL.Path
+		}
+		key := "auth-edge:" + identity + ":" + c.Request.Method + ":" + route
+		allowed, err := pgLimiter.Allow(c.Request.Context(), key, rps, float64(burst))
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "service unavailable"})
+			return
+		}
+		if !allowed {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too many requests"})
+			return
+		}
+		c.Next()
+	}
+}
+
+// CookieOrIPRateLimit applies a durable token bucket keyed by a hash of the
+// named cookie, falling back to client IP when the cookie is absent. Raw cookie
+// values are never persisted in rate_limit_bucket.
+func (h *Handlers) CookieOrIPRateLimit(cookieName string, rps float64, burst int) gin.HandlerFunc {
+	if h == nil || h.Pool == nil {
+		return cookieOrIPRateLimit(cookieName, rps, burst)
+	}
+	pgLimiter := NewPGRateLimiter(h.Pool)
+	return func(c *gin.Context) {
+		identity := "ip:" + c.ClientIP()
+		if cookie, err := c.Cookie(cookieName); err == nil && cookie != "" {
+			identity = "cookie:" + auth.HashRefreshToken(cookie)
+		}
+		route := c.FullPath()
+		if route == "" {
+			route = c.Request.URL.Path
+		}
+		key := "auth-edge:" + identity + ":" + c.Request.Method + ":" + route
+		allowed, err := pgLimiter.Allow(c.Request.Context(), key, rps, float64(burst))
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "service unavailable"})
+			return
+		}
+		if !allowed {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too many requests"})
+			return
+		}
+		c.Next()
+	}
 }
 
 // IPRateLimit returns a middleware that applies durable PostgreSQL rate limiting keyed on client IP.

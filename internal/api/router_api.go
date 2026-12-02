@@ -22,20 +22,24 @@ func registerAPIRoutes(r *gin.Engine, d Deps, h *Handlers, health gin.HandlerFun
 	// It rejects browser-initiated cross-origin POSTs without preventing
 	// legitimate non-browser clients (native app, curl) that send no Origin.
 	sameOrigin := RequireSameOrigin(d.CORSAllowedOrigins)
-	api.POST("/auth/firebase", sameOrigin, ipRateLimit(120.0/60, 300), h.FirebaseAuth)
-	api.POST("/auth/refresh", sameOrigin, cookieOrIPRateLimit(RefreshCookieName, 30.0/60, 60), h.AuthRefresh)
-	api.POST("/auth/logout", sameOrigin, h.AuthLogout)
+	api.POST("/auth/firebase", sameOrigin, h.IPRateLimit(120.0/60, 300), h.FirebaseAuth)
+	api.POST("/auth/refresh", sameOrigin, h.CookieOrIPRateLimit(RefreshCookieName, 30.0/60, 60), h.AuthRefresh)
+	api.POST("/auth/logout", sameOrigin, h.CookieOrIPRateLimit(RefreshCookieName, 10.0/60, 5), h.AuthLogout)
 	sharedAuth := []gin.HandlerFunc{
 		auth.RequireAuthoritativeAuth(),
 		auth.RequireOwnerOrManagerOrTenant(d.JWTSecret, d.AuthUserRepo),
 		auth.RequireActiveTenantIfTenant(d.AuthTenantRepo),
 	}
-	api.POST("/auth/revoke-sessions", append(sharedAuth, h.RevokeSessions)...)
-	api.GET("/auth/sessions", append(sharedAuth, h.GetActiveSessions)...)
-	api.DELETE("/auth/sessions/:id", append(sharedAuth, h.DeleteSession)...)
-	api.GET("/auth/identities", append(sharedAuth, h.ListAuthIdentities)...)
-	api.POST("/auth/identities/link", append(sharedAuth, h.LinkAuthIdentity)...)
-	api.POST("/auth/identities/merge", append(sharedAuth, h.MergeAuthIdentity)...)
+	// Session and identity endpoints use the PostgreSQL-backed user/IP limiter
+	// when a database pool is configured, so edge limits remain consistent across
+	// server instances. Auth middleware runs first to key authenticated requests
+	// by user rather than by shared carrier/NAT IP.
+	api.POST("/auth/revoke-sessions", append(sharedAuth, h.UserOrIPRateLimit(3.0/60, 3), h.RevokeSessions)...)
+	api.GET("/auth/sessions", append(sharedAuth, h.UserOrIPRateLimit(30.0/60, 10), h.GetActiveSessions)...)
+	api.DELETE("/auth/sessions/:id", append(sharedAuth, h.UserOrIPRateLimit(6.0/60, 3), h.DeleteSession)...)
+	api.GET("/auth/identities", append(sharedAuth, h.UserOrIPRateLimit(30.0/60, 10), h.ListAuthIdentities)...)
+	api.POST("/auth/identities/link", append(sharedAuth, h.UserOrIPRateLimit(3.0/60, 3), h.LinkAuthIdentity)...)
+	api.POST("/auth/identities/merge", append(sharedAuth, h.UserOrIPRateLimit(3.0/60, 3), h.MergeAuthIdentity)...)
 
 	pending := api.Group("/join", auth.RequirePendingJoin(d.JWTSecret, d.AuthUserRepo))
 	{
