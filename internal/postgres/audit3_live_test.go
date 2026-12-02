@@ -28,14 +28,26 @@ func TestAudit3_Live_OutboxLeaseAndEODQuarantine(t *testing.T) {
 	defer pool.Close()
 
 	// 1. Outbox FinalizeFailure with stale leaseToken returns ErrOutboxLeaseLost.
+	ownerID := uuid.New()
+	propID := uuid.New()
+	_, err = pool.Exec(ctx, `INSERT INTO users (id, phone, role, token_version) VALUES ($1, $2, 'owner', 1)`,
+		ownerID, "+919933"+uuid.New().String()[:6])
+	if err != nil {
+		t.Fatalf("seed owner: %v", err)
+	}
+	_, err = pool.Exec(ctx, `INSERT INTO properties (id, owner_id, name) VALUES ($1, $2, 'EOD Test PG')`, propID, ownerID)
+	if err != nil {
+		t.Fatalf("seed property: %v", err)
+	}
+
 	outboxRepo := NewLedgerOutboxRepo(pool)
 	var outboxID int64
 	activeLease := uuid.New()
 	staleLease := uuid.New()
 	err = pool.QueryRow(ctx, `
-		INSERT INTO ledger_outbox_events (property_id, source_type, source_id, payload, lease_token, lease_expires_at)
-		VALUES ($1, 'rent_collection', $2, '{}'::jsonb, $3, NOW() + interval '5 minutes')
-		RETURNING id`, uuid.New(), uuid.New(), activeLease).Scan(&outboxID)
+		INSERT INTO ledger_outbox_events (property_id, event_type, source_id, payload, idempotency_key, lease_token, lease_expires_at)
+		VALUES ($1, 'payment_mirror', $2, '{}'::jsonb, $3, $4, NOW() + interval '5 minutes')
+		RETURNING id`, propID, uuid.New(), "audit3:"+uuid.NewString(), activeLease).Scan(&outboxID)
 	if err != nil {
 		t.Fatalf("seed ledger_outbox_events: %v", err)
 	}
@@ -48,17 +60,6 @@ func TestAudit3_Live_OutboxLeaseAndEODQuarantine(t *testing.T) {
 	}
 
 	// 2. EOD quarantine excludes debits, internal transfers, and reversals.
-	ownerID := uuid.New()
-	propID := uuid.New()
-	_, err = pool.Exec(ctx, `INSERT INTO users (id, name, phone, role, token_version) VALUES ($1, 'EOD Owner', $2, 'owner', 1)`,
-		ownerID, "+919933"+uuid.New().String()[:6])
-	if err != nil {
-		t.Fatalf("seed owner: %v", err)
-	}
-	_, err = pool.Exec(ctx, `INSERT INTO properties (id, owner_id, name) VALUES ($1, $2, 'EOD Test PG')`, propID, ownerID)
-	if err != nil {
-		t.Fatalf("seed property: %v", err)
-	}
 	reconDate := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
 	for _, row := range []struct {
 		txnID      string
@@ -106,7 +107,7 @@ func TestAudit3_Live_PeriodCloseConcurrency(t *testing.T) {
 
 	ownerID := uuid.New()
 	propID := uuid.New()
-	_, err = pool.Exec(ctx, `INSERT INTO users (id, name, phone, role, token_version) VALUES ($1, 'Close Owner', $2, 'owner', 1)`,
+	_, err = pool.Exec(ctx, `INSERT INTO users (id, phone, role, token_version) VALUES ($1, $2, 'owner', 1)`,
 		ownerID, "+919944"+uuid.New().String()[:6])
 	if err != nil {
 		t.Fatalf("seed owner: %v", err)

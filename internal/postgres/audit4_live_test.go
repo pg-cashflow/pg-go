@@ -27,7 +27,7 @@ func TestAudit4_Live_RevokeConsentClearsGuardianPIIAndPreservesAuditLog(t *testi
 	ownerID := uuid.New()
 	propID := uuid.New()
 	tenantID := uuid.New()
-	_, err = pool.Exec(ctx, `INSERT INTO users (id, name, phone, role, token_version) VALUES ($1, 'KYC Owner', $2, 'owner', 1)`,
+	_, err = pool.Exec(ctx, `INSERT INTO users (id, phone, role, token_version) VALUES ($1, $2, 'owner', 1)`,
 		ownerID, "+919911"+uuid.New().String()[:6])
 	if err != nil {
 		t.Fatalf("seed owner: %v", err)

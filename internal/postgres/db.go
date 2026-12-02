@@ -212,10 +212,45 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 	}
 	sort.Strings(files)
 
+	// Preload already-applied migration versions and checksums in a single round-trip
+	// so idempotent re-runs (including remote Neon test suites) skip already-verified files
+	// without per-file transaction/advisory-lock round-trips.
+	applied := make(map[string]*string, len(files))
+	rows, err := conn.Query(ctx, `SELECT version, checksum FROM schema_migrations`)
+	if err != nil {
+		return fmt.Errorf("list applied migrations: %w", err)
+	}
+	for rows.Next() {
+		var ver string
+		var sum *string
+		if err := rows.Scan(&ver, &sum); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan applied migration: %w", err)
+		}
+		applied[ver] = sum
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate applied migrations: %w", err)
+	}
+	rows.Close()
+
 	for _, name := range files {
 		body, err := os.ReadFile(filepath.Join(dir, filepath.Clean(name))) // #nosec G304
 		if err != nil {
 			return err
+		}
+
+		sum := sha256.Sum256(body)
+		checksum := hex.EncodeToString(sum[:])
+		lfSum := sha256.Sum256(bytes.ReplaceAll(body, []byte("\r\n"), []byte("\n")))
+		lfChecksum := hex.EncodeToString(lfSum[:])
+
+		if appliedChecksum, ok := applied[name]; ok && appliedChecksum != nil {
+			if *appliedChecksum != checksum && *appliedChecksum != lfChecksum {
+				return fmt.Errorf("migration %s was modified after it was applied (applied checksum %s, file checksum %s): never edit an applied migration, add a new one", name, *appliedChecksum, checksum)
+			}
+			continue
 		}
 
 		tx, err := conn.Begin(ctx)
@@ -229,11 +264,6 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 			_ = tx.Rollback(ctx)
 			return fmt.Errorf("acquire migration tx advisory lock for %s: %w", name, err)
 		}
-
-		sum := sha256.Sum256(body)
-		checksum := hex.EncodeToString(sum[:])
-		lfSum := sha256.Sum256(bytes.ReplaceAll(body, []byte("\r\n"), []byte("\n")))
-		lfChecksum := hex.EncodeToString(lfSum[:])
 
 		// Check existence inside the locked transaction to prevent TOCTOU races between concurrent runners
 		var appliedChecksum *string
