@@ -353,6 +353,15 @@ func TestLivePostgresMigration020AndRepository(t *testing.T) {
 	}
 
 	// 9. Verify GetByDueID finds multi-due payment where payments.due_id IS NULL via payment_allocations
+	dueMultiAlloc := uuid.New()
+	_, err = pool.Exec(ctx, `
+		INSERT INTO dues (id, due_code, property_id, tenant_id, amount, original_amount, status, due_date, kind, period_start, period_end)
+		VALUES ($1, $2, $3, $4, 550000, 550000, 'pending', CURRENT_DATE + INTERVAL '4 months', 'rent', CURRENT_DATE + INTERVAL '4 months', CURRENT_DATE + INTERVAL '5 months')`,
+		dueMultiAlloc, "AL"+uuid.New().String()[:6], propID, tenantID,
+	)
+	if err != nil {
+		t.Fatalf("insert dueMultiAlloc: %v", err)
+	}
 	cfPayID := "cf_multi_" + uuid.New().String()[:8]
 	multiPayment := &domain.Payment{
 		ID:                uuid.New(),
@@ -363,17 +372,17 @@ func TestLivePostgresMigration020AndRepository(t *testing.T) {
 		MatchedBy:         domain.MatchedByCashfree,
 		CFPaymentID:       &cfPayID,
 		ProviderPaymentID: &cfPayID,
-		CreatedAt:         time.Now().UTC().Add(time.Minute),
+		CreatedAt:         time.Now().UTC(),
 	}
 	err = payRepo.Create(ctx, multiPayment)
 	if err != nil {
 		t.Fatalf("create multi-due payment: %v", err)
 	}
-	err = payRepo.CreateAllocation(ctx, multiPayment.ID, dueMulti1, 550000)
+	err = payRepo.CreateAllocation(ctx, multiPayment.ID, dueMultiAlloc, 550000)
 	if err != nil {
 		t.Fatalf("create allocation 1 for multi-due payment: %v", err)
 	}
-	foundPayment, err := payRepo.GetByDueID(ctx, dueMulti1)
+	foundPayment, err := payRepo.GetByDueID(ctx, dueMultiAlloc)
 	if err != nil || foundPayment == nil || foundPayment.ID != multiPayment.ID {
 		t.Fatalf("expected GetByDueID to find payment via payment_allocations, got payment=%v, err=%v", foundPayment, err)
 	}
