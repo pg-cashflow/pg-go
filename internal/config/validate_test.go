@@ -30,6 +30,8 @@ func validConfig() *Config {
 		FrontendURL:           "https://pg.example.com",
 		AppEnv:                "development",
 		FinanceEnabled:        true,
+		AuthAPIReplicaCount:   1,
+		AuthCacheMode:         "local",
 	}
 }
 
@@ -798,4 +800,68 @@ func TestValidateForRealDeployment_PublicAppURLRejectsCredsAndFragment(t *testin
 			}
 		})
 	}
+}
+
+func TestValidateForRealDeployment_AuthReplicaAndCacheGuard(t *testing.T) {
+	baseProd := func() *Config {
+		cfg := validConfig()
+		cfg.AppEnv = "production"
+		cfg.MetricsSecret = "metrics-secret-min-16-chars"
+		return cfg
+	}
+
+	t.Run("single replica with local cache allowed", func(t *testing.T) {
+		cfg := baseProd()
+		cfg.AuthAPIReplicaCount = 1
+		cfg.AuthCacheMode = "local"
+		if err := cfg.ValidateForRealDeployment(); err != nil {
+			t.Fatalf("expected nil error, got: %v", err)
+		}
+	})
+
+	t.Run("multiple replicas with local cache rejected", func(t *testing.T) {
+		cfg := baseProd()
+		cfg.AuthAPIReplicaCount = 2
+		cfg.AuthCacheMode = "local"
+		err := cfg.ValidateForRealDeployment()
+		if err == nil || !strings.Contains(err.Error(), "AUTH_CACHE_MODE=local is disallowed") {
+			t.Fatalf("expected multi-replica local cache error, got: %v", err)
+		}
+	})
+
+	t.Run("multiple replicas with disabled cache allowed", func(t *testing.T) {
+		cfg := baseProd()
+		cfg.AuthAPIReplicaCount = 2
+		cfg.AuthCacheMode = "disabled"
+		if err := cfg.ValidateForRealDeployment(); err != nil {
+			t.Fatalf("expected nil error, got: %v", err)
+		}
+	})
+
+	t.Run("missing production replica count rejected", func(t *testing.T) {
+		cfg := baseProd()
+		cfg.AuthAPIReplicaCount = 0
+		err := cfg.ValidateForRealDeployment()
+		if err == nil || !strings.Contains(err.Error(), "AUTH_API_REPLICA_COUNT is required in production") {
+			t.Fatalf("expected missing replica count error, got: %v", err)
+		}
+	})
+
+	t.Run("missing production cache mode rejected", func(t *testing.T) {
+		cfg := baseProd()
+		cfg.AuthCacheMode = ""
+		err := cfg.ValidateForRealDeployment()
+		if err == nil || !strings.Contains(err.Error(), "AUTH_CACHE_MODE is required in production") {
+			t.Fatalf("expected missing cache mode error, got: %v", err)
+		}
+	})
+
+	t.Run("invalid cache mode rejected", func(t *testing.T) {
+		cfg := baseProd()
+		cfg.AuthCacheMode = "redis"
+		err := cfg.ValidateForRealDeployment()
+		if err == nil || !strings.Contains(err.Error(), "AUTH_CACHE_MODE must be 'local' or 'disabled'") {
+			t.Fatalf("expected invalid cache mode error, got: %v", err)
+		}
+	})
 }

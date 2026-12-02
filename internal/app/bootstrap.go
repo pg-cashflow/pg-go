@@ -145,6 +145,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	gateway := channels.Gateway
 
 	refreshRepo := postgres.NewRefreshTokenRepo(maintPool)
+	auth.SetPositiveAuthCachesDisabled(strings.EqualFold(cfg.AuthCacheMode, "disabled") || cfg.AuthAPIReplicaCount > 1)
 	authSvc := auth.NewService(otpRepo, userRepo, tenantRepo, propertyRepo, gateway, cfg.OTPHMACSecret, cfg.JWTSecret)
 	authSvc.SetMailer(mail)
 	authSvc.SetRefreshTokenRepo(refreshRepo)

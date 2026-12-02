@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -174,7 +175,7 @@ func verifyActiveTenant(c *gin.Context, tenantRepo TenantRepository, claims *Cla
 		return nil, false
 	}
 	tenantID := *claims.TenantID
-	forceAuthoritative := c.GetBool("auth.authoritative") || isFinancialMutation(c)
+	forceAuthoritative := c.GetBool("auth.authoritative") || isFinancialMutation(c) || ArePositiveAuthCachesDisabled()
 	var tenant *domain.Tenant
 	var cacheHit bool
 	if !forceAuthoritative {
@@ -192,7 +193,9 @@ func verifyActiveTenant(c *gin.Context, tenantRepo TenantRepository, claims *Cla
 			apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
 			return nil, false
 		}
-		setCachedTenant(tenantID, tenant)
+		if !ArePositiveAuthCachesDisabled() {
+			setCachedTenant(tenantID, tenant)
+		}
 	}
 	switch tenant.Status {
 	case domain.TenantStatusActive, domain.TenantStatusPendingAllocation:
@@ -245,6 +248,20 @@ func authenticate(c *gin.Context, jwtSecret string, users UserLookup) (*Claims, 
 	}
 	AttachRequestPropertyScope(c, claims)
 	return claims, true
+}
+
+var positiveAuthCachesDisabled atomic.Bool
+
+// SetPositiveAuthCachesDisabled controls whether process-local positive auth caches
+// (token version, active session family, tenant status, and manager capability caches)
+// are bypassed. Multi-replica deployments must disable these caches at startup.
+func SetPositiveAuthCachesDisabled(disabled bool) {
+	positiveAuthCachesDisabled.Store(disabled)
+}
+
+// ArePositiveAuthCachesDisabled reports whether process-local positive auth caches are bypassed.
+func ArePositiveAuthCachesDisabled() bool {
+	return positiveAuthCachesDisabled.Load()
 }
 
 type tokenVersionHit struct {
@@ -327,7 +344,7 @@ func InvalidateActiveFamilyCache(familyID uuid.UUID) {
 
 // IsFamilyCachedActive checks whether the family was verified active in the database within activeFamilyCacheTTL.
 func IsFamilyCachedActive(familyID uuid.UUID) bool {
-	if familyID == uuid.Nil {
+	if familyID == uuid.Nil || ArePositiveAuthCachesDisabled() {
 		return false
 	}
 	activeFamilyMu.RLock()
@@ -338,7 +355,7 @@ func IsFamilyCachedActive(familyID uuid.UUID) bool {
 
 // SetFamilyCachedActive marks a family active in memory for activeFamilyCacheTTL.
 func SetFamilyCachedActive(familyID uuid.UUID) {
-	if familyID == uuid.Nil {
+	if familyID == uuid.Nil || ArePositiveAuthCachesDisabled() {
 		return
 	}
 	activeFamilyMu.Lock()
@@ -563,9 +580,9 @@ func RequireAuthoritativeAuth() gin.HandlerFunc {
 }
 
 func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
-	forceAuthoritative := false
+	forceAuthoritative := ArePositiveAuthCachesDisabled()
 	if c != nil {
-		forceAuthoritative = c.GetBool("auth.authoritative") || isFinancialMutation(c)
+		forceAuthoritative = forceAuthoritative || c.GetBool("auth.authoritative") || isFinancialMutation(c)
 	}
 
 	if claims.FamilyID != nil && *claims.FamilyID != uuid.Nil {
@@ -642,7 +659,9 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 		return false
 	}
 	live := tokenVersionOf(u)
-	setCachedTokenVersion(claims.UserID, live)
+	if !ArePositiveAuthCachesDisabled() {
+		setCachedTokenVersion(claims.UserID, live)
+	}
 
 	if claimTV < live {
 		apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)

@@ -229,8 +229,8 @@ func (s *stubF3RefreshRepo) GetRefreshTokenByHash(_ context.Context, _ string) (
 func (s *stubF3RefreshRepo) RevokeRefreshToken(_ context.Context, _ uuid.UUID) error    { return nil }
 func (s *stubF3RefreshRepo) RevokeFamily(_ context.Context, _ uuid.UUID) error          { return nil }
 func (s *stubF3RefreshRepo) RevokeFamilyByUser(_ context.Context, _, _ uuid.UUID) error { return nil }
-func (s *stubF3RefreshRepo) RevokeAllExceptFamily(_ context.Context, _, _ uuid.UUID) error {
-	return nil
+func (s *stubF3RefreshRepo) RevokeAllExceptFamily(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
+	return nil, nil
 }
 func (s *stubF3RefreshRepo) RevokeUserTokens(_ context.Context, _ uuid.UUID) error { return nil }
 func (s *stubF3RefreshRepo) ListActiveSessions(_ context.Context, _ uuid.UUID) ([]domain.ActiveSession, error) {

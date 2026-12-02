@@ -106,19 +106,25 @@ func (m *memoryRefreshTokenRepo) RevokeFamilyByUser(ctx context.Context, userID,
 	return nil
 }
 
-func (m *memoryRefreshTokenRepo) RevokeAllExceptFamily(ctx context.Context, userID, exceptFamilyID uuid.UUID) error {
+func (m *memoryRefreshTokenRepo) RevokeAllExceptFamily(ctx context.Context, userID, exceptFamilyID uuid.UUID) ([]uuid.UUID, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
+	seen := make(map[uuid.UUID]struct{})
+	var revokedFamilies []uuid.UUID
 	for _, rt := range m.tokens {
-		if rt.UserID == userID && rt.FamilyID != exceptFamilyID {
+		if rt.UserID == userID && rt.FamilyID != exceptFamilyID && !rt.Revoked {
 			rt.Revoked = true
 			if rt.RevokedAt == nil {
 				rt.RevokedAt = &now
 			}
+			if _, ok := seen[rt.FamilyID]; !ok {
+				seen[rt.FamilyID] = struct{}{}
+				revokedFamilies = append(revokedFamilies, rt.FamilyID)
+			}
 		}
 	}
-	return nil
+	return revokedFamilies, nil
 }
 
 func (m *memoryRefreshTokenRepo) ListActiveSessions(ctx context.Context, userID uuid.UUID) ([]domain.ActiveSession, error) {

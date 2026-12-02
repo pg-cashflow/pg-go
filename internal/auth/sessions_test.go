@@ -365,3 +365,106 @@ func TestRevokeDeviceSession_CrossUserAndErrorDoNotPoisonCache(t *testing.T) {
 		}
 	})
 }
+
+type failListActiveRefreshRepo struct {
+	*memoryRefreshTokenRepo
+	listErr   error
+	revokeErr error
+}
+
+func (r *failListActiveRefreshRepo) ListActiveSessions(_ context.Context, _ uuid.UUID) ([]domain.ActiveSession, error) {
+	if r.listErr != nil {
+		return nil, r.listErr
+	}
+	return r.memoryRefreshTokenRepo.ListActiveSessions(context.Background(), uuid.Nil)
+}
+
+func (r *failListActiveRefreshRepo) RevokeAllExceptFamily(ctx context.Context, userID, exceptFamilyID uuid.UUID) ([]uuid.UUID, error) {
+	if r.revokeErr != nil {
+		return nil, r.revokeErr
+	}
+	return r.memoryRefreshTokenRepo.RevokeAllExceptFamily(ctx, userID, exceptFamilyID)
+}
+
+func TestRevokeOtherSessions_DeterministicInvalidationAndErrorPropagation(t *testing.T) {
+	secret := "test-jwt-secret-at-least-32-chars-long"
+	ctx := context.Background()
+
+	t.Run("revokes multiple families even if ListActiveSessions would fail, preserves current family, and invalidates tokens", func(t *testing.T) {
+		ResetRevokedFamilyCache()
+		defer ResetRevokedFamilyCache()
+
+		mem := newMemoryRefreshTokenRepo()
+		repo := &failListActiveRefreshRepo{
+			memoryRefreshTokenRepo: mem,
+			listErr:                errors.New("list failed"),
+		}
+		userID := uuid.New()
+		users := newStubUserRepo(&domain.User{ID: userID, Role: domain.RoleOwner, TokenVersion: 1})
+		svc := NewService(nil, users, nil, nil, nil, "hmac-secret-32-chars-minimum-len", secret)
+		svc.SetRefreshTokenRepo(repo)
+
+		keepFamily := uuid.New()
+		fam2 := uuid.New()
+		fam3 := uuid.New()
+		now := time.Now()
+		for i, fid := range []uuid.UUID{keepFamily, fam2, fam2, fam3} {
+			_ = mem.StoreRefreshToken(ctx, &domain.RefreshToken{
+				ID:        uuid.New(),
+				UserID:    userID,
+				FamilyID:  fid,
+				TokenHash: uuid.NewString(),
+				ExpiresAt: now.Add(time.Hour),
+				CreatedAt: now.Add(time.Duration(i) * time.Second),
+			})
+		}
+		SetFamilyCachedActive(fam2)
+		SetFamilyCachedActive(fam3)
+
+		if err := svc.RevokeOtherSessions(ctx, userID, &keepFamily, ""); err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+		if IsFamilyRevoked(keepFamily) {
+			t.Fatalf("expected kept family NOT to be revoked")
+		}
+		if !IsFamilyRevoked(fam2) || !IsFamilyRevoked(fam3) {
+			t.Fatalf("expected both other families to be marked revoked immediately")
+		}
+		if IsFamilyCachedActive(fam2) || IsFamilyCachedActive(fam3) {
+			t.Fatalf("expected active family cache to be cleared for revoked families")
+		}
+
+		// Outstanding access token for fam2 must fail immediately.
+		tok2, err := SignAccessToken(secret, userID, domain.RoleOwner, nil, nil, 1, &fam2)
+		if err != nil {
+			t.Fatalf("sign tok2: %v", err)
+		}
+		gin.SetMode(gin.TestMode)
+		r := gin.New()
+		r.GET("/me", RequireAuth(secret, users), func(c *gin.Context) { c.Status(http.StatusOK) })
+		req := httptest.NewRequest(http.MethodGet, "/me", nil)
+		req.Header.Set("Authorization", "Bearer "+tok2)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for revoked fam2 access token, got %d", w.Code)
+		}
+	})
+
+	t.Run("propagates repository error without invalidating families", func(t *testing.T) {
+		ResetRevokedFamilyCache()
+		defer ResetRevokedFamilyCache()
+
+		dbErr := errors.New("revoke failed")
+		repo := &failListActiveRefreshRepo{
+			memoryRefreshTokenRepo: newMemoryRefreshTokenRepo(),
+			revokeErr:              dbErr,
+		}
+		svc := &Service{jwtSecret: secret, refreshRepo: repo}
+		keepFamily := uuid.New()
+		err := svc.RevokeOtherSessions(ctx, uuid.New(), &keepFamily, "")
+		if !errors.Is(err, dbErr) {
+			t.Fatalf("expected dbErr, got %v", err)
+		}
+	})
+}

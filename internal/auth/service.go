@@ -1138,12 +1138,12 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, userID uuid.UUID, cur
 	if activeFamily == uuid.Nil {
 		return ErrNoCurrentSession
 	}
-	if sessions, err := s.refreshRepo.ListActiveSessions(ctx, userID); err == nil {
-		for _, sess := range sessions {
-			if sess.ID != activeFamily {
-				InvalidateFamily(sess.ID)
-			}
-		}
+	familyIDs, err := s.refreshRepo.RevokeAllExceptFamily(ctx, userID, activeFamily)
+	if err != nil {
+		return err
 	}
-	return s.refreshRepo.RevokeAllExceptFamily(ctx, userID, activeFamily)
+	for _, familyID := range familyIDs {
+		InvalidateFamily(familyID)
+	}
+	return nil
 }

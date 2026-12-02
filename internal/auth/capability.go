@@ -88,7 +88,7 @@ func requireCapabilityInternal(checker CapabilityChecker, forceFresh bool, caps 
 		now := time.Now()
 		var allowed bool
 		for _, cap := range caps {
-			isFresh := forceFresh || IsSensitiveCapability(cap)
+			isFresh := forceFresh || IsSensitiveCapability(cap) || ArePositiveAuthCachesDisabled()
 			key := claims.PropertyID.String() + "|" + claims.UserID.String() + "|" + cap
 
 			if !isFresh {

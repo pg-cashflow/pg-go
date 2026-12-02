@@ -260,12 +260,45 @@ func (c *Config) ValidateForRealDeployment() error {
 				errs = append(errs, "DATABASE_PLATFORM_OPS_URL must differ from DATABASE_MAINT_URL in production")
 			}
 		}
+		if c.AuthAPIReplicaCount < 1 {
+			errs = append(errs, "AUTH_API_REPLICA_COUNT must be >= 1 in production")
+		}
+		if strings.TrimSpace(c.AuthCacheMode) == "" {
+			errs = append(errs, "AUTH_CACHE_MODE is required in production ('local' for single-replica or 'disabled' for multi-replica)")
+		}
+	}
+
+	// --- Auth replica & cache mode invariant (AUTH-02) ---
+	if c.AuthAPIReplicaCount < 0 {
+		errs = append(errs, "AUTH_API_REPLICA_COUNT must be a positive integer")
+	}
+	if mode := strings.TrimSpace(c.AuthCacheMode); mode != "" && mode != "local" && mode != "disabled" {
+		errs = append(errs, fmt.Sprintf("AUTH_CACHE_MODE must be 'local' or 'disabled' (got %q)", c.AuthCacheMode))
+	}
+	if c.AuthAPIReplicaCount > 1 && strings.TrimSpace(c.AuthCacheMode) == "local" {
+		errs = append(errs, fmt.Sprintf("AUTH_CACHE_MODE=local is disallowed when AUTH_API_REPLICA_COUNT=%d; set AUTH_CACHE_MODE=disabled or run a single API replica", c.AuthAPIReplicaCount))
 	}
 
 	cashfreePGConfigured := strings.TrimSpace(c.CashfreePGAppID) != "" || strings.TrimSpace(c.CashfreeAppID) != "" ||
 		strings.TrimSpace(c.CashfreePGSecretKey) != "" || strings.TrimSpace(c.CashfreeSecretKey) != ""
 	if cashfreePGConfigured && !c.FinanceEnabled {
 		errs = append(errs, "FINANCE_ENABLED=false cannot be combined with Cashfree PG credentials (refund dispatch and ledger workers would not start)")
+	}
+
+	// --- Auth replica & cache mode guard (AUTH-02) ---
+	if c.AuthAPIReplicaCount < 0 {
+		errs = append(errs, "AUTH_API_REPLICA_COUNT must be a positive integer")
+	} else if c.AppEnv == "production" && c.AuthAPIReplicaCount == 0 {
+		errs = append(errs, "AUTH_API_REPLICA_COUNT is required in production (set to 1 for single-VPS deployment)")
+	}
+	cacheMode := strings.ToLower(strings.TrimSpace(c.AuthCacheMode))
+	if cacheMode != "" && cacheMode != "local" && cacheMode != "disabled" {
+		errs = append(errs, fmt.Sprintf("AUTH_CACHE_MODE must be 'local' or 'disabled' (got %q)", c.AuthCacheMode))
+	} else if c.AppEnv == "production" && cacheMode == "" {
+		errs = append(errs, "AUTH_CACHE_MODE is required in production ('local' for single replica, 'disabled' for multiple replicas)")
+	}
+	if c.AuthAPIReplicaCount > 1 && cacheMode == "local" {
+		errs = append(errs, fmt.Sprintf("AUTH_CACHE_MODE=local is disallowed when AUTH_API_REPLICA_COUNT=%d (>1); set AUTH_CACHE_MODE=disabled or run 1 API replica", c.AuthAPIReplicaCount))
 	}
 
 	if len(errs) > 0 {

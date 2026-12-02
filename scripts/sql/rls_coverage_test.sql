@@ -77,64 +77,28 @@ BEGIN
 END $$;
 
 -- 3. RLS Ratchet: Verify No Unregistered Property-Scoped Tables Lack RLS
+-- Note: 42 tables previously in this register have RLS + FORCE RLS declared in
+-- migrations 094, 127, and 128 and were removed from the exemption list during
+-- static audit (AUTH-01). Live Neon catalog verification is still required.
+-- The 12 tables below remain in the debt register without declared RLS:
 DO $$
 DECLARE
     r RECORD;
     debt_register text[] := ARRAY[
-        'approval_policies',
-        'approval_requests',
-        'attendance_records',
-        'budgets',
-        'capital_transactions',
-        'daily_financial_rollups',
-        'daily_settlement_balance_runs',
-        'daily_settlement_balances',
-        'expense_import_suggestions',
-        'expense_payments',
-        'financial_categories',
-        'financial_corrections',
-        'floors',
-        'forecast_snapshots',
+        -- Direct property-scoped operational/gamification/search tables (no RLS migration yet):
         'hazards',
         'import_logs',
-        'inspections',
         'join_requests',
-        'kpi_snapshots',
-        'leakage_events',
-        'leave_policies',
-        'ledger_control_overrides',
-        'ledger_outbox_events',
-        'manager_advances',
-        'manager_reimbursements',
-        'meal_prep_actuals',
         'meal_rsvps',
         'menu_polls',
-        'meter_readings',
-        'notifications',
-        'outbox_events',
-        'payment_commands',
-        'period_tie_outs',
         'point_rules',
-        'points_ledger',
-        'property_finance_settings',
         'property_gamification_settings',
-        'property_settings',
-        'recommendations',
-        'redemptions',
-        'referrals',
-        'reward_liability_transactions',
         'rewards_catalog',
-        'roi_snapshots',
-        'rooms',
         'search_documents',
-        'staff_profiles',
-        'tenant_departures',
-        'tenant_streaks',
-        'unmatched_gateway_receipts',
-        'users',
         'vendor_inspections',
         'violations',
-        'wage_calculations'
+        -- Identity table (mixed/global user scope with property_id):
+        'users'
     ];
     violation_count integer := 0;
     unregistered text := '';

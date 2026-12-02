@@ -119,6 +119,8 @@ type Config struct {
 	WhatsAppBaseURL       string
 	WhatsAppPhoneNumberID string
 	WhatsAppAccessToken   string
+	AuthAPIReplicaCount   int
+	AuthCacheMode         string // "local" | "disabled"
 }
 
 func Load() (*Config, error) {
@@ -191,6 +193,8 @@ func Load() (*Config, error) {
 		WhatsAppBaseURL:            strings.TrimSpace(os.Getenv("WHATSAPP_BASE_URL")),
 		WhatsAppPhoneNumberID:      strings.TrimSpace(os.Getenv("WHATSAPP_PHONE_NUMBER_ID")),
 		WhatsAppAccessToken:        strings.TrimSpace(os.Getenv("WHATSAPP_ACCESS_TOKEN")),
+		AuthAPIReplicaCount:        loadAuthAPIReplicaCount(),
+		AuthCacheMode:              loadAuthCacheMode(),
 	}
 	if keysStr := os.Getenv("PAYOUT_ENCRYPTION_KEYS"); keysStr != "" {
 		cfg.PayoutEncryptionKeys = parseVersionedKeys(keysStr)
@@ -616,4 +620,30 @@ func loadKYCPublicKeyPEM() string {
 		}
 	}
 	return ""
+}
+
+func loadAuthAPIReplicaCount() int {
+	raw := strings.TrimSpace(os.Getenv("AUTH_API_REPLICA_COUNT"))
+	if raw == "" {
+		if strings.ToLower(strings.TrimSpace(envOr("APP_ENV", "development"))) == "production" {
+			return 0
+		}
+		return 1
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return -1
+	}
+	return n
+}
+
+func loadAuthCacheMode() string {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("AUTH_CACHE_MODE")))
+	if raw == "" {
+		if strings.ToLower(strings.TrimSpace(envOr("APP_ENV", "development"))) == "production" {
+			return ""
+		}
+		return "local"
+	}
+	return raw
 }

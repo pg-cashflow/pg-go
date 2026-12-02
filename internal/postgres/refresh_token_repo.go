@@ -103,13 +103,34 @@ func (r *RefreshTokenRepo) RevokeFamilyByUser(ctx context.Context, userID, famil
 	return nil
 }
 
-func (r *RefreshTokenRepo) RevokeAllExceptFamily(ctx context.Context, userID, exceptFamilyID uuid.UUID) error {
-	_, err := r.db.Exec(ctx, `
-		UPDATE refresh_tokens
-		SET revoked = TRUE, revoked_at = NOW()
-		WHERE user_id = $1 AND family_id != $2 AND revoked = FALSE`, userID, exceptFamilyID,
+func (r *RefreshTokenRepo) RevokeAllExceptFamily(ctx context.Context, userID, exceptFamilyID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := r.db.Query(ctx, `
+		WITH revoked AS (
+			UPDATE refresh_tokens
+			SET revoked = TRUE, revoked_at = NOW()
+			WHERE user_id = $1 AND family_id != $2 AND revoked = FALSE
+			RETURNING family_id
+		)
+		SELECT DISTINCT family_id
+		FROM revoked`, userID, exceptFamilyID,
 	)
-	return err
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var familyIDs []uuid.UUID
+	for rows.Next() {
+		var fid uuid.UUID
+		if err := rows.Scan(&fid); err != nil {
+			return nil, err
+		}
+		familyIDs = append(familyIDs, fid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return familyIDs, nil
 }
 
 func (r *RefreshTokenRepo) RevokeUserTokens(ctx context.Context, userID uuid.UUID) error {
