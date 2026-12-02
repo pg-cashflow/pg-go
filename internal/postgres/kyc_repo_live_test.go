@@ -877,7 +877,7 @@ func TestLiveKYCRepo_CrossKeyVersionDuplicateDetection_ManualReview(t *testing.T
 	now := time.Now().UTC()
 	_, err = pool.Exec(ctx, `
 		INSERT INTO kyc_verification (id, tenant_id, consent_id, vendor_name, vendor_reference_id, method, status, masked_uid, identity_hash, hash_key_version, is_dedupable, duplicate_detected, verified_at, expires_at)
-		VALUES ($1, $2, $3, 'cashfree', $4, 'smart_ocr', 'verified', '4321', $5, 1, TRUE, FALSE, $6, $6 + INTERVAL '365 days')
+		VALUES ($1, $2, $3, 'cashfree', $4, 'ocr', 'verified', '4321', $5, 1, TRUE, FALSE, $6, $6::timestamptz + INTERVAL '365 days')
 	`, v1ID, tenant1ID, consent1ID, "cf_v1_"+uuid.NewString()[:8], hashV1, now)
 	if err != nil {
 		t.Fatalf("insert verification 1: %v", err)
@@ -919,8 +919,8 @@ func TestLiveKYCRepo_CrossKeyVersionDuplicateDetection_ManualReview(t *testing.T
 	v2ID := uuid.New()
 	_, err = pool.Exec(ctx, `
 		INSERT INTO kyc_verification (id, tenant_id, consent_id, vendor_name, vendor_reference_id, method, status, masked_uid, identity_hash, hash_key_version, is_dedupable, duplicate_detected, ocr_data, document_url)
-		VALUES ($1, $2, $3, 'cashfree', 'cf_v2_test', 'smart_ocr', 'pending_manual_review', '4321', $4, 2, TRUE, FALSE, $5, '/api/owner/kyc/test/document')
-	`, v2ID, tenant2ID, consent2ID, hashV2, ocrPayload)
+		VALUES ($1, $2, $3, 'cashfree', $4, 'ocr', 'pending_manual_review', '4321', $5, 2, TRUE, FALSE, $6, '/api/owner/kyc/test/document')
+	`, v2ID, tenant2ID, consent2ID, "cf_v2_"+uuid.NewString()[:8], hashV2, ocrPayload)
 	if err != nil {
 		t.Fatalf("insert verification 2: %v", err)
 	}
