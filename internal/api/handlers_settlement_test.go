@@ -649,3 +649,48 @@ func TestCashfreeSettlementWebhook_FailClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestCashfreeSettlementWebhook_CandidateSecretsRotation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const primarySecret = "whsec-primary-new"
+	const secondarySecret = "whsec-secondary-old"
+	const invalidSecret = "whsec-wrong-secret"
+	validPayload := `{"event_time":"2026-12-02T10:00:00+05:30","event_type":"SETTLEMENT_SUCCESS","data":{"settlement":{"cf_settlement_id":776655,"settlement_amount":1000.00,"status":"SUCCESS","utr":"UTRROTATE1"}}}`
+
+	for _, tc := range []struct {
+		name     string
+		signWith string
+		wantCode int
+	}{
+		{name: "primary secret accepted", signWith: primarySecret, wantCode: http.StatusOK},
+		{name: "secondary rotated secret accepted", signWith: secondarySecret, wantCode: http.StatusOK},
+		{name: "invalid secret rejected with 401", signWith: invalidSecret, wantCode: http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gwRepo := &idempotentSettlementGatewayRepo{}
+			h := &Handlers{
+				Deps: Deps{
+					CashfreeSecret:       primarySecret,
+					CashfreeSecrets:      []string{secondarySecret},
+					SettlementReconciler: &mockSettlementReconcilerService{},
+					GatewayPaymentRepo:   gwRepo,
+				},
+			}
+			r := gin.New()
+			r.POST("/webhooks/cashfree/settlements", h.CashfreeSettlementWebhook)
+
+			ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
+			sig := signWebhook(tc.signWith, ts, validPayload)
+
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree/settlements", bytes.NewBufferString(validPayload))
+			req.Header.Set("x-webhook-timestamp", ts)
+			req.Header.Set("x-webhook-signature", sig)
+			r.ServeHTTP(w, req)
+
+			if w.Code != tc.wantCode {
+				t.Fatalf("expected %d, got %d: %s", tc.wantCode, w.Code, w.Body.String())
+			}
+		})
+	}
+}

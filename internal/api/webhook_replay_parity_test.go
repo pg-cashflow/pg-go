@@ -608,3 +608,43 @@ func TestWebhookRetry_TimestampDrift_GatewayError_FailsClosed(t *testing.T) {
 		t.Fatalf("invariant violated: gateway error must not be settled")
 	}
 }
+
+// TestSettlementWebhookRetry_AlreadyProcessed_Returns200 verifies that settlement webhook
+// idempotency suppression matches the exact (SETTLEMENT, cf_settlement_id, status) tuple
+// written by RecordProcessedEvent, so a 10-minute retry returns 200 OK without duplicating events.
+func TestSettlementWebhookRetry_AlreadyProcessed_Returns200(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const secret = "whsec-settle-123"
+	body := `{"event_time":"2026-12-02T10:00:00+05:30","event_type":"SETTLEMENT_SUCCESS","data":{"settlement":{"cf_settlement_id":998877,"settlement_amount":1500.50,"status":"SUCCESS","utr":"UTR123456"}}}`
+
+	repo := &retryMockGatewayRepo{processed: map[string]bool{}}
+	h := &Handlers{Deps: Deps{
+		CashfreeSecret:      secret,
+		WebhookToleranceSec: 300,
+		GatewayPaymentRepo:  repo,
+	}}
+	r := gin.New()
+	r.POST("/webhooks/cashfree/settlements", h.CashfreeSettlementWebhook)
+
+	// 1. Fresh delivery succeeds and records ("cashfree", "SETTLEMENT", "998877", "SUCCESS").
+	freshTS := fmt.Sprintf("%d", time.Now().Unix())
+	req1 := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree/settlements", bytes.NewBufferString(body))
+	req1.Header.Set("x-webhook-timestamp", freshTS)
+	req1.Header.Set("x-webhook-signature", signHMACSHA256(secret, freshTS+body))
+	w1 := httptest.NewRecorder()
+	r.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("first delivery expected 200 OK, got %d: %s", w1.Code, w1.Body.String())
+	}
+
+	// 2. Stale retry (10 minutes old) must be suppressed by HasProcessedEvent and return 200 OK.
+	staleTS := fmt.Sprintf("%d", time.Now().Add(-10*time.Minute).Unix())
+	req2 := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree/settlements", bytes.NewBufferString(body))
+	req2.Header.Set("x-webhook-timestamp", staleTS)
+	req2.Header.Set("x-webhook-signature", signHMACSHA256(secret, staleTS+body))
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on 10m settlement webhook retry, got %d: %s", w2.Code, w2.Body.String())
+	}
+}

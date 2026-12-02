@@ -258,3 +258,102 @@ func TestAuthoritativeAuthWiredOnSensitiveRoutes_F2(t *testing.T) {
 		}
 	}
 }
+
+type multiTenantAuthRepo struct {
+	tenants map[uuid.UUID]*domain.Tenant
+}
+
+func (m multiTenantAuthRepo) GetByID(_ context.Context, id uuid.UUID) (*domain.Tenant, error) {
+	if t, ok := m.tenants[id]; ok {
+		return t, nil
+	}
+	return nil, context.DeadlineExceeded
+}
+
+func (m multiTenantAuthRepo) GetByPhone(_ context.Context, _ string) (*domain.Tenant, error) {
+	return nil, context.DeadlineExceeded
+}
+
+type multiUserAuthRepo struct {
+	users map[uuid.UUID]*domain.User
+}
+
+func (m multiUserAuthRepo) GetByID(_ context.Context, id uuid.UUID) (*domain.User, error) {
+	if u, ok := m.users[id]; ok {
+		return u, nil
+	}
+	return nil, context.DeadlineExceeded
+}
+
+func (m multiUserAuthRepo) IsFamilyActive(_ context.Context, _ uuid.UUID) (bool, error) {
+	return true, nil
+}
+
+func (m multiUserAuthRepo) IncrementTokenVersion(_ context.Context, _ uuid.UUID) error {
+	return nil
+}
+
+func TestTenantDigiLockerStatus_RateLimitAndIsolation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secret := "test-secret-key-with-sufficient-length-32"
+	propID := uuid.New()
+	tAID := uuid.New()
+	tBID := uuid.New()
+	uAID := uuid.New()
+	uBID := uuid.New()
+
+	userA := &domain.User{ID: uAID, Role: domain.RoleTenant, TenantID: &tAID, PropertyID: &propID, TokenVersion: 1}
+	userB := &domain.User{ID: uBID, Role: domain.RoleTenant, TenantID: &tBID, PropertyID: &propID, TokenVersion: 1}
+
+	r := NewRouter(Deps{
+		JWTSecret:            secret,
+		FeatureKYCDigiLocker: true,
+		AuthUserRepo: multiUserAuthRepo{users: map[uuid.UUID]*domain.User{
+			uAID: userA,
+			uBID: userB,
+		}},
+		AuthTenantRepo: multiTenantAuthRepo{tenants: map[uuid.UUID]*domain.Tenant{
+			tAID: {ID: tAID, PropertyID: propID, Status: domain.TenantStatusActive},
+			tBID: {ID: tBID, PropertyID: propID, Status: domain.TenantStatusActive},
+		}},
+		MagicLink: &stubRouterMagicLink{},
+	})
+
+	tokA, err := auth.IssueAccessToken(secret, userA)
+	if err != nil {
+		t.Fatalf("IssueAccessToken A: %v", err)
+	}
+	tokB, err := auth.IssueAccessToken(secret, userB)
+	if err != nil {
+		t.Fatalf("IssueAccessToken B: %v", err)
+	}
+
+	// Tenant A: first 5 requests within burst=5 must pass rate limiter (non-429).
+	for i := 1; i <= 5; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/tenant/kyc/digilocker/status", nil)
+		req.Header.Set("Authorization", "Bearer "+tokA)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code == http.StatusTooManyRequests {
+			t.Fatalf("tenant A request %d unexpectedly rate-limited (429)", i)
+		}
+	}
+
+	// Tenant A: 6th request must be rate-limited with 429.
+	reqA6 := httptest.NewRequest(http.MethodGet, "/api/tenant/kyc/digilocker/status", nil)
+	reqA6.Header.Set("Authorization", "Bearer "+tokA)
+	wA6 := httptest.NewRecorder()
+	r.ServeHTTP(wA6, reqA6)
+	if wA6.Code != http.StatusTooManyRequests {
+		t.Fatalf("tenant A request 6 expected 429 Too Many Requests, got %d", wA6.Code)
+	}
+
+	// Tenant B: isolated bucket, 1st request must NOT be rate-limited.
+	reqB1 := httptest.NewRequest(http.MethodGet, "/api/tenant/kyc/digilocker/status", nil)
+	reqB1.Header.Set("Authorization", "Bearer "+tokB)
+	wB1 := httptest.NewRecorder()
+	r.ServeHTTP(wB1, reqB1)
+	if wB1.Code == http.StatusTooManyRequests {
+		t.Fatalf("tenant B request 1 was rate-limited by tenant A's bucket (isolation failure)")
+	}
+}
