@@ -289,27 +289,32 @@ func TestCashfreeWebhook_LiveRLS_SuccessRefundAndBlankOptionalIDs(t *testing.T) 
 	orderID := "pg-rls-" + uuid.New().String()[:8]
 	whSecret := "whsec_live_rls_32_bytes_secret!!"
 
-	_, err = maintPool.Exec(ctx, `INSERT INTO users (id, name, phone, role, token_version) VALUES ($1, 'RLS Owner', $2, 'owner', 1)`,
+	_, err = maintPool.Exec(ctx, `INSERT INTO users (id, phone, role, token_version) VALUES ($1, $2, 'owner', 1)`,
 		ownerID, "+919900"+uuid.New().String()[:6])
 	if err != nil {
 		t.Fatalf("seed owner: %v", err)
 	}
-	_, err = maintPool.Exec(ctx, `INSERT INTO properties (id, owner_id, name) VALUES ($1, $2, 'RLS Test PG')`, propID, ownerID)
+	_, err = maintPool.Exec(ctx, `
+		INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+		VALUES ($1, 'RLS Test PG', '123 Test St', '+919900000011', 'test@upi', 'RLS Owner', 'rls@test.com', $2)`,
+		propID, uuid.NewString()[:8])
 	if err != nil {
 		t.Fatalf("seed property: %v", err)
 	}
-	_, err = maintPool.Exec(ctx, `INSERT INTO tenants (id, property_id, name, phone, status) VALUES ($1, $2, 'RLS Tenant', $3, 'active')`,
+	_, err = maintPool.Exec(ctx, `INSERT INTO tenants (id, property_id, name, phone, rent_amount, due_day, status) VALUES ($1, $2, 'RLS Tenant', $3, 10000, 5, 'active')`,
 		tenantID, propID, "+919800"+uuid.New().String()[:6])
 	if err != nil {
 		t.Fatalf("seed tenant: %v", err)
 	}
-	_, err = maintPool.Exec(ctx, `INSERT INTO dues (id, property_id, tenant_id, period, due_date, amount_paise, status, type) VALUES ($1, $2, $3, '2026-12', '2026-12-05', 10000, 'open', 'rent')`,
-		dueID, propID, tenantID)
+	_, err = maintPool.Exec(ctx, `
+		INSERT INTO dues (id, due_code, property_id, tenant_id, amount, original_amount, status, due_date, kind, period_start, period_end)
+		VALUES ($1, $2, $3, $4, 10000, 10000, 'pending', '2026-12-05', 'rent', '2026-12-01', '2026-12-31')`,
+		dueID, "RL"+uuid.NewString()[:6], propID, tenantID)
 	if err != nil {
 		t.Fatalf("seed due: %v", err)
 	}
-	_, err = maintPool.Exec(ctx, `INSERT INTO payment_intents (id, property_id, due_id, tenant_id, provider, provider_order_id, amount_paise, status, expires_at) VALUES ($1, $2, $3, $4, 'cashfree', $5, 10000, 'created', NOW() + interval '1 hour')`,
-		intentID, propID, dueID, tenantID, orderID)
+	_, err = maintPool.Exec(ctx, `INSERT INTO payment_intents (id, due_id, provider, provider_order_id, amount_paise, status, expires_at) VALUES ($1, $2, 'cashfree', $3, 10000, 'created', NOW() + interval '1 hour')`,
+		intentID, dueID, orderID)
 	if err != nil {
 		t.Fatalf("seed payment_intent: %v", err)
 	}
@@ -336,7 +341,8 @@ func TestCashfreeWebhook_LiveRLS_SuccessRefundAndBlankOptionalIDs(t *testing.T) 
 	})
 
 	// 1. Signed PAYMENT_SUCCESS_WEBHOOK without any property context in HTTP request.
-	payBody := fmt.Sprintf(`{"type":"PAYMENT_SUCCESS_WEBHOOK","data":{"order":{"order_id":%q},"payment":{"cf_payment_id":"1001","payment_amount":100.0,"payment_status":"SUCCESS","payment_currency":"INR","bank_reference":"UTR-LIVE-1"}}}`, orderID)
+	cfPayID := "cfpay-rls-" + uuid.New().String()[:8]
+	payBody := fmt.Sprintf(`{"type":"PAYMENT_SUCCESS_WEBHOOK","data":{"order":{"order_id":%q},"payment":{"cf_payment_id":%q,"payment_amount":100.0,"payment_status":"SUCCESS","payment_currency":"INR","bank_reference":"UTR-LIVE-1"}}}`, orderID, cfPayID)
 	ts := fmt.Sprintf("%d", time.Now().Unix())
 	req := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree", bytes.NewBufferString(payBody))
 	req.Header.Set("x-webhook-timestamp", ts)
@@ -355,7 +361,7 @@ func TestCashfreeWebhook_LiveRLS_SuccessRefundAndBlankOptionalIDs(t *testing.T) 
 	// 2. Two distinct REFUND_STATUS_WEBHOOK events with missing optional refund_id.
 	for i := 1; i <= 2; i++ {
 		cfRefID := fmt.Sprintf("cf-live-ref-%d-%s", i, uuid.New().String()[:6])
-		refBody := fmt.Sprintf(`{"type":"REFUND_STATUS_WEBHOOK","data":{"refund":{"cf_refund_id":%q,"refund_id":"","order_id":%q,"cf_payment_id":"1001","refund_status":"SUCCESS","refund_amount":10.00,"refund_currency":"INR"}}}`, cfRefID, orderID)
+		refBody := fmt.Sprintf(`{"type":"REFUND_STATUS_WEBHOOK","data":{"refund":{"cf_refund_id":%q,"refund_id":"","order_id":%q,"cf_payment_id":%q,"refund_status":"SUCCESS","refund_amount":10.00,"refund_currency":"INR"}}}`, cfRefID, orderID, cfPayID)
 		tsRef := fmt.Sprintf("%d", time.Now().Unix())
 		reqRef := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree", bytes.NewBufferString(refBody))
 		reqRef.Header.Set("x-webhook-timestamp", tsRef)

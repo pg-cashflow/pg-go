@@ -58,27 +58,32 @@ func TestAudit3_Live_IndependentSettlementRecoveryAfterProcessedWebhook(t *testi
 	whSecret := "whsec_live_stlm_recovery_32bytes!"
 	cfStlmID := "CF_STLM_" + uuid.New().String()[:8]
 
-	_, err = pool.Exec(ctx, `INSERT INTO users (id, name, phone, role, token_version) VALUES ($1, 'Stlm Owner', $2, 'owner', 1)`,
+	_, err = pool.Exec(ctx, `INSERT INTO users (id, phone, role, token_version) VALUES ($1, $2, 'owner', 1)`,
 		ownerID, "+919955"+uuid.New().String()[:6])
 	if err != nil {
 		t.Fatalf("seed owner: %v", err)
 	}
-	_, err = pool.Exec(ctx, `INSERT INTO properties (id, owner_id, name) VALUES ($1, $2, 'Stlm Recovery PG')`, propID, ownerID)
+	_, err = pool.Exec(ctx, `
+		INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+		VALUES ($1, 'Stlm Recovery PG', '123 Test St', '+919900000010', 'test@upi', 'Stlm Owner', 'stlm@test.com', $2)`,
+		propID, uuid.NewString()[:8])
 	if err != nil {
 		t.Fatalf("seed property: %v", err)
 	}
-	_, err = pool.Exec(ctx, `INSERT INTO tenants (id, property_id, name, phone, status) VALUES ($1, $2, 'Stlm Tenant', $3, 'active')`,
+	_, err = pool.Exec(ctx, `INSERT INTO tenants (id, property_id, name, phone, rent_amount, due_day, status) VALUES ($1, $2, 'Stlm Tenant', $3, 100000, 5, 'active')`,
 		tenantID, propID, "+919855"+uuid.New().String()[:6])
 	if err != nil {
 		t.Fatalf("seed tenant: %v", err)
 	}
-	_, err = pool.Exec(ctx, `INSERT INTO dues (id, property_id, tenant_id, period, due_date, amount_paise, status, type) VALUES ($1, $2, $3, '2026-11', '2026-11-05', 100000, 'paid', 'rent')`,
-		dueID, propID, tenantID)
+	_, err = pool.Exec(ctx, `
+		INSERT INTO dues (id, due_code, property_id, tenant_id, amount, original_amount, status, due_date, kind, period_start, period_end)
+		VALUES ($1, $2, $3, $4, 100000, 100000, 'paid', '2026-11-05', 'rent', '2026-11-01', '2026-11-30')`,
+		dueID, "SR"+uuid.NewString()[:6], propID, tenantID)
 	if err != nil {
 		t.Fatalf("seed due: %v", err)
 	}
-	_, err = pool.Exec(ctx, `INSERT INTO payment_intents (id, property_id, due_id, tenant_id, provider, provider_order_id, amount_paise, status, expires_at) VALUES ($1, $2, $3, $4, 'cashfree', $5, 100000, 'paid', NOW() + interval '1 hour')`,
-		intentID, propID, dueID, tenantID, orderID)
+	_, err = pool.Exec(ctx, `INSERT INTO payment_intents (id, due_id, provider, provider_order_id, amount_paise, status, expires_at) VALUES ($1, $2, 'cashfree', $3, 100000, 'paid', NOW() + interval '1 hour')`,
+		intentID, dueID, orderID)
 	if err != nil {
 		t.Fatalf("seed payment_intent: %v", err)
 	}
