@@ -149,7 +149,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	authSvc := auth.NewService(otpRepo, userRepo, tenantRepo, propertyRepo, gateway, cfg.OTPHMACSecret, cfg.JWTSecret)
 	authSvc.SetMailer(mail)
 	authSvc.SetRefreshTokenRepo(refreshRepo)
-	authSvc.SetPhoneLimiter(api.DefaultFirebasePhoneLimiter)
+	authSvc.SetPhoneLimiter(api.NewFirebasePhoneLimiter(maintPool, cfg.OTPHMACSecret))
 	if cfg.FirebaseProjectID != "" {
 		if cfg.FirebaseCredentials != "" {
 			if _, err := os.Stat(cfg.FirebaseCredentials); err != nil {

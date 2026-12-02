@@ -43,8 +43,9 @@ var (
 	ErrSessionNotFound       = errors.New("session not found")
 	ErrAccountReLinkDenied   = errors.New("auth: account re-link denied")
 	ErrAccessRevoked         = errors.New("auth: account disabled or access revoked")
-	ErrIdentityMergeRequired = errors.New("auth: identity merge required")
-	ErrIdentityAlreadyLinked = errors.New("auth: identity already linked to another user")
+	ErrIdentityMergeRequired  = errors.New("auth: identity merge required")
+	ErrIdentityAlreadyLinked  = errors.New("auth: identity already linked to another user")
+	ErrRateLimiterUnavailable = errors.New("auth: rate limiter unavailable")
 )
 
 // RateLimitError conveys the remaining duration until retry is permitted.
@@ -69,9 +70,10 @@ type FirebaseTokenVerifier interface {
 	IdentityFromIDToken(ctx context.Context, idToken string) (FirebaseIdentity, error)
 }
 
-// PhoneLimiter checks rate limits per phone number before expensive provisioning operations.
+// PhoneLimiter checks rate limits per normalized identity (phone or email) before
+// expensive provisioning operations. Infrastructure errors must be returned so callers fail closed.
 type PhoneLimiter interface {
-	Allow(phone string) bool
+	Allow(ctx context.Context, identity string) (bool, error)
 }
 
 // Service handles OTP request/verify and JWT issuance.
@@ -393,11 +395,23 @@ func (s *Service) VerifyFirebaseAndIssueToken(ctx context.Context, idToken, invi
 		return "", nil, ErrInvalidFirebaseToken
 	}
 
-	if ident.Phone != "" && s.phoneLimiter != nil && !s.phoneLimiter.Allow(ident.Phone) {
-		return "", nil, ErrRateLimited
+	if ident.Phone != "" && s.phoneLimiter != nil {
+		allowed, err := s.phoneLimiter.Allow(ctx, "phone:"+ident.Phone)
+		if err != nil {
+			return "", nil, fmt.Errorf("%w: %v", ErrRateLimiterUnavailable, err)
+		}
+		if !allowed {
+			return "", nil, ErrRateLimited
+		}
 	}
-	if ident.Email != "" && s.phoneLimiter != nil && !s.phoneLimiter.Allow(ident.Email) {
-		return "", nil, ErrRateLimited
+	if ident.Email != "" && s.phoneLimiter != nil {
+		allowed, err := s.phoneLimiter.Allow(ctx, "email:"+ident.Email)
+		if err != nil {
+			return "", nil, fmt.Errorf("%w: %v", ErrRateLimiterUnavailable, err)
+		}
+		if !allowed {
+			return "", nil, ErrRateLimited
+		}
 	}
 
 	// 1. Matched existing user by Firebase UID?

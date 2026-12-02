@@ -436,6 +436,10 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 			status = http.StatusTooManyRequests
 			msg = "too many requests"
 			code = apierr.CodeAuthRateLimited
+		case errors.Is(err, auth.ErrRateLimiterUnavailable):
+			status = http.StatusServiceUnavailable
+			msg = "service temporarily unavailable"
+			code = apierr.Code("service.unavailable")
 		case errors.Is(err, auth.ErrFirebaseNotConfigured):
 			status = http.StatusServiceUnavailable
 			msg = "firebase auth not configured"
