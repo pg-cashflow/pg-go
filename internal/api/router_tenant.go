@@ -21,7 +21,7 @@ func registerTenantRoutes(tenant, tenantAuth *gin.RouterGroup, h *Handlers) {
 
 	tenantAuth.POST("/kyc/consent", h.TenantIDRateLimit(10.0/60, 5), h.TenantKYCConsent)
 	tenantAuth.POST("/kyc/digilocker/init", h.TenantIDRateLimit(10.0/60, 2), h.TenantKYCDigiLockerInit)
-	tenantAuth.GET("/kyc/digilocker/status", tenantIDRateLimit(20.0/60, 5), h.TenantKYCDigiLockerStatus)
+	tenantAuth.GET("/kyc/digilocker/status", h.TenantIDRateLimit(20.0/60, 5), h.TenantKYCDigiLockerStatus)
 	tenantAuth.POST("/kyc/upload", h.TenantIDRateLimit(5.0/60, 2), h.TenantKYCUpload)
 	tenantAuth.POST("/kyc/qr/verify", h.TenantIDRateLimit(10.0/60, 5), h.TenantKYCSecureQRVerify)
 	// Disabled by PG Cashflow product policy. Both endpoints return 410 Gone; use /kyc/upload or /kyc/qr/verify.

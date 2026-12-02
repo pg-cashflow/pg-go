@@ -655,7 +655,7 @@ func TestCashfreeSettlementWebhook_CandidateSecretsRotation(t *testing.T) {
 	const primarySecret = "whsec-primary-new"
 	const secondarySecret = "whsec-secondary-old"
 	const invalidSecret = "whsec-wrong-secret"
-	validPayload := `{"event_time":"2026-12-02T10:00:00+05:30","event_type":"SETTLEMENT_SUCCESS","data":{"settlement":{"cf_settlement_id":776655,"settlement_amount":1000.00,"status":"SUCCESS","utr":"UTRROTATE1"}}}`
+	validPayload := `{"data":{"settlement":{"settlement_id":"CF_STLM_776655","status":"SUCCESS","payment_amount":1000.0,"amount_settled":980.0,"service_charge":16.95,"service_tax":3.05,"adjustment":0.0,"utr":"UTRROTATE1"}},"type":"SETTLEMENT_SUCCESS","event_time":"2026-12-02T10:00:00Z"}`
 
 	for _, tc := range []struct {
 		name     string
@@ -671,7 +671,7 @@ func TestCashfreeSettlementWebhook_CandidateSecretsRotation(t *testing.T) {
 			h := &Handlers{
 				Deps: Deps{
 					CashfreeSecret:       primarySecret,
-					CashfreeSecrets:      []string{secondarySecret},
+					CashfreeSecrets:      map[string]string{"v1": secondarySecret},
 					SettlementReconciler: &mockSettlementReconcilerService{},
 					GatewayPaymentRepo:   gwRepo,
 				},

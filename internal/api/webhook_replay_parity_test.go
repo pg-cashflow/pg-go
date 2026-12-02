@@ -615,7 +615,7 @@ func TestWebhookRetry_TimestampDrift_GatewayError_FailsClosed(t *testing.T) {
 func TestSettlementWebhookRetry_AlreadyProcessed_Returns200(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const secret = "whsec-settle-123"
-	body := `{"event_time":"2026-12-02T10:00:00+05:30","event_type":"SETTLEMENT_SUCCESS","data":{"settlement":{"cf_settlement_id":998877,"settlement_amount":1500.50,"status":"SUCCESS","utr":"UTR123456"}}}`
+	body := `{"data":{"settlement":{"settlement_id":"CF_STLM_998877","status":"SUCCESS","payment_amount":1500.50,"amount_settled":1470.50,"service_charge":25.42,"service_tax":4.58,"adjustment":0.0,"utr":"UTR123456"}},"type":"SETTLEMENT_SUCCESS","event_time":"2026-12-02T10:00:00Z"}`
 
 	repo := &retryMockGatewayRepo{processed: map[string]bool{}}
 	h := &Handlers{Deps: Deps{

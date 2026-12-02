@@ -176,8 +176,9 @@ func (h *Handlers) CashfreeSettlementWebhook(c *gin.Context) {
 		return
 	}
 
-	// 1. Fail closed if CashfreeSecret is unconfigured
-	if h.CashfreeSecret == "" {
+	// 1. Fail closed if CashfreeSecret/CashfreeSecrets are unconfigured
+	candidateSecrets := cashfree.OrderedCandidateSecrets(h.CashfreeSecret, h.CashfreeSecrets)
+	if len(candidateSecrets) == 0 {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "payment gateway not configured"})
 		return
 	}
@@ -185,8 +186,15 @@ func (h *Handlers) CashfreeSettlementWebhook(c *gin.Context) {
 	signature := c.GetHeader("x-webhook-signature")
 	timestamp := c.GetHeader("x-webhook-timestamp")
 
-	// 2. Cryptographic HMAC verification
-	if !cashfree.VerifyWebhookHMAC(h.CashfreeSecret, timestamp, string(raw), signature) {
+	// 2. Cryptographic HMAC verification across primary and rotated candidate secrets
+	validSig := false
+	for _, sec := range candidateSecrets {
+		if cashfree.VerifyWebhookHMAC(sec, timestamp, string(raw), signature) {
+			validSig = true
+			break
+		}
+	}
+	if !validSig {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid webhook signature"})
 		return
 	}
@@ -194,9 +202,15 @@ func (h *Handlers) CashfreeSettlementWebhook(c *gin.Context) {
 	// 3. Attempt to parse verified payload for idempotency suppression
 	parsed, parseErr := cashfree.ParseSettlementWebhook(raw)
 	if parseErr == nil && h.GatewayPaymentRepo != nil && strings.TrimSpace(parsed.CFSettlementID) != "" {
-		alreadyProcessed, pErr := h.GatewayPaymentRepo.HasProcessedEvent(c.Request.Context(), "cashfree", "SETTLEMENT", strings.TrimSpace(parsed.CFSettlementID), "")
+		alreadyProcessed, pErr := h.GatewayPaymentRepo.HasProcessedEvent(
+			c.Request.Context(),
+			"cashfree",
+			"SETTLEMENT",
+			strings.TrimSpace(parsed.CFSettlementID),
+			strings.TrimSpace(parsed.Status),
+		)
 		if pErr == nil && alreadyProcessed {
-			slog.Info("cashfree settlement webhook duplicate delivery suppressed by cf_settlement_id", "cf_settlement_id", parsed.CFSettlementID)
+			slog.Info("cashfree settlement webhook duplicate delivery suppressed by cf_settlement_id", "cf_settlement_id", parsed.CFSettlementID, "status", parsed.Status)
 			c.JSON(http.StatusOK, gin.H{"status": "received"})
 			return
 		}
