@@ -341,7 +341,7 @@ func TestCashfreeWebhook_LiveRLS_SuccessRefundAndBlankOptionalIDs(t *testing.T) 
 	})
 
 	// 1. Signed PAYMENT_SUCCESS_WEBHOOK without any property context in HTTP request.
-	cfPayID := "cfpay-rls-" + uuid.New().String()[:8]
+	cfPayID := fmt.Sprintf("%d", 10000000+time.Now().UnixNano()%90000000)
 	payBody := fmt.Sprintf(`{"type":"PAYMENT_SUCCESS_WEBHOOK","data":{"order":{"order_id":%q},"payment":{"cf_payment_id":%q,"payment_amount":100.0,"payment_status":"SUCCESS","payment_currency":"INR","bank_reference":"UTR-LIVE-1"}}}`, orderID, cfPayID)
 	ts := fmt.Sprintf("%d", time.Now().Unix())
 	req := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree", bytes.NewBufferString(payBody))

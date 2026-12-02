@@ -137,7 +137,7 @@ func TestAudit3_Live_IndependentSettlementRecoveryAfterProcessedWebhook(t *testi
 	}
 
 	// Confirm processed_webhook_events has the SETTLEMENT event recorded.
-	processed, err := payRepo.HasProcessedEvent(ctx, "cashfree", "SETTLEMENT", cfStlmID, "")
+	processed, err := payRepo.HasProcessedEvent(ctx, "cashfree", "SETTLEMENT", cfStlmID, "SUCCESS")
 	if err != nil || !processed {
 		t.Fatalf("expected SETTLEMENT webhook marked processed, got processed=%v err=%v", processed, err)
 	}
