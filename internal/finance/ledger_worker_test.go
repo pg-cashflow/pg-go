@@ -388,8 +388,8 @@ func TestLiveLedgerOutboxWorkerAndReconciliation(t *testing.T) {
 		t.Errorf("expected 0 dead-letter alerts before reaching max attempts, got %d", len(alerter.calledWith))
 	}
 
-	// Reset next_retry_at to past so it can be re-locked
-	_, _ = pool.Exec(ctx, `UPDATE ledger_outbox_events SET next_retry_at = now() - interval '1 second' WHERE id = $1`, failEvtID)
+	// Reset next_retry_at to past so it can be re-locked (avoid minor client/DB clock skew)
+	_, _ = pool.Exec(ctx, `UPDATE ledger_outbox_events SET next_retry_at = now() - interval '1 minute' WHERE id = $1`, failEvtID)
 
 	// Second attempt failure (reaches max_attempts 2): must mark failed_at (escalation)
 	_ = worker.ProcessSingleEvent(ctx, failEvtID)

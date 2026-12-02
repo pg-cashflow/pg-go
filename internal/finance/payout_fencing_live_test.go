@@ -155,6 +155,11 @@ func TestLivePayoutFencing_And_500ItemCap(t *testing.T) {
 		if leaseA.Generation != 1 {
 			t.Fatalf("expected generation 1, got %d", leaseA.Generation)
 		}
+		// Worker A opens the durable pre-dispatch marker before sending POST /transfers/batch,
+		// then stalls/loses connectivity before recording the response.
+		if err := repoA.OpenBatchDispatchAttemptFenced(ctx, leaseA); err != nil {
+			t.Fatalf("worker A open dispatch attempt failed: %v", err)
+		}
 
 		// Concurrent Worker B cannot acquire while Worker A's lease is active.
 		_, acqB, err := repoB.TryLockBatchDispatch(ctx, batch.ID)
