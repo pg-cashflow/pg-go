@@ -23,10 +23,10 @@ WHERE schemaname = 'public'
   AND indexname = 'idx_payout_items_pending_unbatched_cursor';
 
 -- Seed representative multi-property, multi-payee fixtures inside this rolled-back transaction.
-INSERT INTO properties (id, name, owner_phone, upi_vpa, owner_name, owner_email)
+INSERT INTO properties (id, name, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
 VALUES
-  ('11111111-1111-4111-8111-111111111111'::uuid, 'Gate2 Explain Property A', '+919900000001', 'gate2a@upi', 'Gate2 Owner A', 'gate2a@example.com'),
-  ('22222222-2222-4222-8222-222222222222'::uuid, 'Gate2 Explain Property B', '+919900000002', 'gate2b@upi', 'Gate2 Owner B', 'gate2b@example.com')
+  ('11111111-1111-4111-8111-111111111111'::uuid, 'Gate2 Explain Property A', '+919900000001', 'gate2a@upi', 'Gate2 Owner A', 'gate2a@example.com', 'GATE2A'),
+  ('22222222-2222-4222-8222-222222222222'::uuid, 'Gate2 Explain Property B', '+919900000002', 'gate2b@upi', 'Gate2 Owner B', 'gate2b@example.com', 'GATE2B')
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO payout_payees (id, property_id, payee_type, name, account_number_hash, upi_vpa)

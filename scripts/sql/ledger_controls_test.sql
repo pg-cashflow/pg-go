@@ -254,14 +254,18 @@ UPDATE ledger_outbox_events SET processed_at = now() WHERE idempotency_key = 'lc
 -- ═════════════════════════ Completeness fixtures (property B) ═════════════════════════
 INSERT INTO tenants (id, property_id, name, rent_amount, status)
 VALUES ('d0000000-0000-0000-0000-000000000001','b0000000-0000-0000-0000-00000000000b','LC Tenant',0,'pending_allocation');
-INSERT INTO dues (id, due_code, tenant_id, property_id, amount, original_amount, period_start, period_end, due_date)
-VALUES ('d1000000-0000-0000-0000-000000000001','LC-DUE-1','d0000000-0000-0000-0000-000000000001','b0000000-0000-0000-0000-00000000000b',1000,1000,'2026-09-01','2026-09-30','2026-09-05');
+INSERT INTO dues (id, due_code, tenant_id, property_id, amount, original_amount, period_start, period_end, due_date) VALUES
+ ('d1000000-0000-0000-0000-000000000001','LC-DUE-1','d0000000-0000-0000-0000-000000000001','b0000000-0000-0000-0000-00000000000b',10000,10000,'2026-09-01','2026-09-30','2026-09-05'),
+ ('d1000000-0000-0000-0000-000000000002','LC-DUE-2','d0000000-0000-0000-0000-000000000001','b0000000-0000-0000-0000-00000000000b',3000, 3000, '2026-08-01','2026-08-31','2026-08-05'),
+ ('d1000000-0000-0000-0000-000000000003','LC-DUE-3','d0000000-0000-0000-0000-000000000001','b0000000-0000-0000-0000-00000000000b',500,  500,  '2026-07-01','2026-07-31','2026-07-05');
 INSERT INTO payments (id, property_id, due_id, tenant_id, amount, matched_by, is_unapplied, provider, cf_payment_id, provider_payment_id, created_at) VALUES
  ('e0000000-0000-0000-0000-000000000001','b0000000-0000-0000-0000-00000000000b','d1000000-0000-0000-0000-000000000001','d0000000-0000-0000-0000-000000000001',1000,'cashfree',false,'cashfree','CF-1','CF-1', now() - interval '2 days'), -- posted
  ('e0000000-0000-0000-0000-000000000002','b0000000-0000-0000-0000-00000000000b','d1000000-0000-0000-0000-000000000001','d0000000-0000-0000-0000-000000000001',2000,'cashfree',false,'cashfree','CF-2','CF-2', now() - interval '2 days'), -- UNPOSTED gateway
  ('e0000000-0000-0000-0000-000000000003','b0000000-0000-0000-0000-00000000000b','d1000000-0000-0000-0000-000000000001','d0000000-0000-0000-0000-000000000001',3000,'cash',    false,'manual',  NULL,   NULL,   now() - interval '2 days'), -- unposted cash (reported, not escalated)
  ('e0000000-0000-0000-0000-000000000004','b0000000-0000-0000-0000-00000000000b','d1000000-0000-0000-0000-000000000001','d0000000-0000-0000-0000-000000000001',4000,'cashfree',false,'cashfree','CF-4','CF-4', now()),                     -- in flight (inside grace)
- ('e0000000-0000-0000-0000-000000000005','b0000000-0000-0000-0000-00000000000b',NULL,'d0000000-0000-0000-0000-000000000001',5000,'cashfree',true, 'cashfree','CF-5','CF-5', now() - interval '2 days'); -- unapplied, posted
+ ('e0000000-0000-0000-0000-000000000005','b0000000-0000-0000-0000-00000000000b',NULL,'d0000000-0000-0000-0000-000000000001',5000,'cashfree',true, 'cashfree','CF-5','CF-5', now() - interval '2 days'), -- unapplied, posted
+ ('e0000000-0000-0000-0000-000000000006','b0000000-0000-0000-0000-00000000000b','d1000000-0000-0000-0000-000000000002','d0000000-0000-0000-0000-000000000001',3000,'cashfree',false,'cashfree','CF-6','CF-6', now()),                     -- covers R2 due cap (inside grace)
+ ('e0000000-0000-0000-0000-000000000007','b0000000-0000-0000-0000-00000000000b','d1000000-0000-0000-0000-000000000003','d0000000-0000-0000-0000-000000000001',500, 'cashfree',false,'cashfree','CF-7','CF-7', now());                     -- covers R3 due cap (inside grace)
 SELECT pg_temp.post('b0000000-0000-0000-0000-00000000000b','payment',           'e0000000-0000-0000-0000-000000000001','2026-09-14+00','gateway_clearing','rent_revenue',1000);
 SELECT pg_temp.post('b0000000-0000-0000-0000-00000000000b','unapplied_payment', 'e0000000-0000-0000-0000-000000000005','2026-09-14+00','gateway_clearing','unapplied_receipts',5000);
 -- orphan posting: journal exists, payment row does not (payment tx rolled back after the ledger committed)
@@ -276,6 +280,10 @@ INSERT INTO gateway_refunds (id, payment_id, property_id, amount_paise, status, 
  ('f0000000-0000-0000-0000-000000000001','e0000000-0000-0000-0000-000000000001','b0000000-0000-0000-0000-00000000000b',10000,'succeeded','x','system','cashfree', now() - interval '2 days'),
  ('f0000000-0000-0000-0000-000000000002','e0000000-0000-0000-0000-000000000001','b0000000-0000-0000-0000-00000000000b',3000,'succeeded','x','system','cashfree', now() - interval '2 days'),
  ('f0000000-0000-0000-0000-000000000003','e0000000-0000-0000-0000-000000000001','b0000000-0000-0000-0000-00000000000b',500,'initiated','x','system','cashfree', now() - interval '2 days');
+INSERT INTO refund_allocations (refund_id, due_id, amount_paise) VALUES
+ ('f0000000-0000-0000-0000-000000000001','d1000000-0000-0000-0000-000000000001',10000),
+ ('f0000000-0000-0000-0000-000000000002','d1000000-0000-0000-0000-000000000002',3000),
+ ('f0000000-0000-0000-0000-000000000003','d1000000-0000-0000-0000-000000000003',500);
 SELECT pg_temp.post('b0000000-0000-0000-0000-00000000000b','refund','f0000000-0000-0000-0000-000000000001','2026-09-13+00','rent_revenue','gateway_clearing',6000);
 SELECT pg_temp.post('b0000000-0000-0000-0000-00000000000b','refund','f0000000-0000-0000-0000-000000000002','2026-09-13+00','rent_revenue','gateway_clearing',3000);
 
