@@ -191,9 +191,9 @@ func (r *SettlementReconciler) ReconcileOrderSettlement(
 			return stlm, nil
 		}
 
-		// Deterministic journal entry UUID
-		sourceID := SettlementJournalSourceID(rec.CFSettlementID, rec.OrderID)
-		stlm.JournalEntryID = &sourceID
+		// Deterministic primary journal entry UUID (line 0: settlement_bank_dr)
+		entryID := SettlementJournalEntryID(rec.CFSettlementID, rec.OrderID)
+		stlm.JournalEntryID = &entryID
 	}
 
 	stlm.ReconciliationStatus = domain.ReconMatched

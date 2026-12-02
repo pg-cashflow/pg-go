@@ -82,10 +82,18 @@ func TestAudit3_Live_IndependentSettlementRecoveryAfterProcessedWebhook(t *testi
 	if err != nil {
 		t.Fatalf("seed due: %v", err)
 	}
-	_, err = pool.Exec(ctx, `INSERT INTO payment_intents (id, due_id, provider, provider_order_id, amount_paise, status, expires_at) VALUES ($1, $2, 'cashfree', $3, 100000, 'paid', NOW() + interval '1 hour')`,
-		intentID, dueID, orderID)
+	cfPayID := "cfp-" + orderID
+	_, err = pool.Exec(ctx, `INSERT INTO payment_intents (id, due_id, provider, provider_order_id, cf_payment_id, amount_paise, status, expires_at) VALUES ($1, $2, 'cashfree', $3, $4, 100000, 'paid', NOW() + interval '1 hour')`,
+		intentID, dueID, orderID, cfPayID)
 	if err != nil {
 		t.Fatalf("seed payment_intent: %v", err)
+	}
+	_, err = pool.Exec(ctx, `
+		INSERT INTO payments (id, property_id, tenant_id, due_id, amount, provider, cf_payment_id, provider_payment_id, matched_by, is_unapplied, created_at)
+		VALUES ($1, $2, $3, $4, 100000, 'cashfree', $5, $5, 'cashfree', false, NOW())`,
+		uuid.New(), propID, tenantID, dueID, cfPayID)
+	if err != nil {
+		t.Fatalf("seed payment: %v", err)
 	}
 
 	payRepo := postgres.NewPaymentRepo(pool)

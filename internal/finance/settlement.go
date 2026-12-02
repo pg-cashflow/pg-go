@@ -125,6 +125,13 @@ func SettlementJournalSourceID(settlementID, orderID string) uuid.UUID {
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(seed))
 }
 
+// SettlementJournalEntryID computes the deterministic primary journal entry ID (line 0: settlement_bank_dr)
+// created by ProcessSettlement so gateway_settlements.journal_entry_id references financial_journal_entries(id).
+func SettlementJournalEntryID(settlementID, orderID string) uuid.UUID {
+	sourceID := SettlementJournalSourceID(settlementID, orderID)
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(fmt.Sprintf("journal:gateway_settlement:%s:0:settlement_bank_dr", sourceID.String())))
+}
+
 // ParseAndImportSettlementCSV is a held stub awaiting real Cashfree merchant dashboard report grounding.
 // Ingestion is primarily driven via verified webhooks and order-level API polling.
 func (s *Service) ParseAndImportSettlementCSV(ctx context.Context, propertyID uuid.UUID, r io.Reader) (*SettlementImportResult, error) {

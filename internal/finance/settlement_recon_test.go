@@ -180,6 +180,8 @@ func TestSettlementReconciler_Success(t *testing.T) {
 	}
 	if res.JournalEntryID == nil {
 		t.Errorf("expected non-nil journal entry id")
+	} else if want := SettlementJournalEntryID(rec.CFSettlementID, rec.OrderID); *res.JournalEntryID != want {
+		t.Errorf("expected journal entry id %s, got %s", want, *res.JournalEntryID)
 	}
 
 	// Verify ledger accounts
