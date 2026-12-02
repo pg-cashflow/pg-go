@@ -45,6 +45,10 @@ func (r *cacheGuardTenantRepo) GetByID(_ context.Context, _ uuid.UUID) (*domain.
 	return r.tenant, nil
 }
 
+func (r *cacheGuardTenantRepo) GetByPhone(_ context.Context, _ string) (*domain.Tenant, error) {
+	return nil, nil
+}
+
 type cacheGuardCapChecker struct {
 	ok    bool
 	err   error
@@ -85,15 +89,16 @@ func TestPositiveAuthCachesDisabled_BypassesAllPositiveCaches(t *testing.T) {
 	caps := &cacheGuardCapChecker{ok: true}
 
 	// 1. Token version & active family cache bypass: revoking user token version takes effect immediately.
-	tok, err := SignAccessToken(secret, userID, domain.RoleTenant, &propID, &tenantID, 1, &familyID)
+	tenantUser := &domain.User{ID: userID, Role: domain.RoleTenant, PropertyID: &propID, TenantID: &tenantID, TokenVersion: 1}
+	tok, err := IssueAccessTokenWithFamily(secret, tenantUser, &familyID)
 	if err != nil {
 		t.Fatalf("sign token: %v", err)
 	}
 	r := gin.New()
-	r.GET("/tenant", RequireTenant(secret, users, tenants), func(c *gin.Context) {
+	r.GET("/tenant", RequireTenant(secret, tenants, users), func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
-	r.GET("/mgr", RequireAuth(secret, users), RequireAnyCapability(caps, "tenants.read"), func(c *gin.Context) {
+	r.GET("/mgr", RequireManagerOrOwner(secret, users), RequireAnyCapability(caps, "tenants.read"), func(c *gin.Context) {
 		c.Status(http.StatusOK)
 	})
 
@@ -133,7 +138,8 @@ func TestPositiveAuthCachesDisabled_BypassesAllPositiveCaches(t *testing.T) {
 	}
 
 	// 3. Manager capability cache bypass + DB error fail-closed.
-	mgrTok, err := SignAccessToken(secret, userID, domain.RoleManager, &propID, nil, 1, &familyID)
+	mgrUser := &domain.User{ID: userID, Role: domain.RoleManager, PropertyID: &propID, TokenVersion: 1}
+	mgrTok, err := IssueAccessTokenWithFamily(secret, mgrUser, &familyID)
 	if err != nil {
 		t.Fatalf("sign mgr token: %v", err)
 	}

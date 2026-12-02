@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -386,6 +387,17 @@ func (r *failListActiveRefreshRepo) RevokeAllExceptFamily(ctx context.Context, u
 	return r.memoryRefreshTokenRepo.RevokeAllExceptFamily(ctx, userID, exceptFamilyID)
 }
 
+type stubRevokeOtherUserRepo struct {
+	user *domain.User
+}
+
+func (s *stubRevokeOtherUserRepo) GetByID(_ context.Context, _ uuid.UUID) (*domain.User, error) {
+	return s.user, nil
+}
+func (s *stubRevokeOtherUserRepo) IsFamilyActive(_ context.Context, _ uuid.UUID) (bool, error) {
+	return true, nil
+}
+
 func TestRevokeOtherSessions_DeterministicInvalidationAndErrorPropagation(t *testing.T) {
 	secret := "test-jwt-secret-at-least-32-chars-long"
 	ctx := context.Background()
@@ -400,9 +412,9 @@ func TestRevokeOtherSessions_DeterministicInvalidationAndErrorPropagation(t *tes
 			listErr:                errors.New("list failed"),
 		}
 		userID := uuid.New()
-		users := newStubUserRepo(&domain.User{ID: userID, Role: domain.RoleOwner, TokenVersion: 1})
-		svc := NewService(nil, users, nil, nil, nil, "hmac-secret-32-chars-minimum-len", secret)
-		svc.SetRefreshTokenRepo(repo)
+		ownerUser := &domain.User{ID: userID, Role: domain.RoleOwner, TokenVersion: 1}
+		users := &stubRevokeOtherUserRepo{user: ownerUser}
+		svc := &Service{jwtSecret: secret, refreshRepo: repo}
 
 		keepFamily := uuid.New()
 		fam2 := uuid.New()
@@ -435,13 +447,13 @@ func TestRevokeOtherSessions_DeterministicInvalidationAndErrorPropagation(t *tes
 		}
 
 		// Outstanding access token for fam2 must fail immediately.
-		tok2, err := SignAccessToken(secret, userID, domain.RoleOwner, nil, nil, 1, &fam2)
+		tok2, err := IssueAccessTokenWithFamily(secret, ownerUser, &fam2)
 		if err != nil {
 			t.Fatalf("sign tok2: %v", err)
 		}
 		gin.SetMode(gin.TestMode)
 		r := gin.New()
-		r.GET("/me", RequireAuth(secret, users), func(c *gin.Context) { c.Status(http.StatusOK) })
+		r.GET("/me", RequireOwner(secret, users), func(c *gin.Context) { c.Status(http.StatusOK) })
 		req := httptest.NewRequest(http.MethodGet, "/me", nil)
 		req.Header.Set("Authorization", "Bearer "+tok2)
 		w := httptest.NewRecorder()

@@ -199,7 +199,7 @@ func TestFirebaseAuth_LimiterDBFailureReturns503Not429(t *testing.T) {
 	})
 	svc.SetPhoneLimiter(limiter)
 
-	h := &Handlers{Auth: svc}
+	h := &Handlers{Deps: Deps{Auth: svc}}
 	r := gin.New()
 	r.POST("/auth/firebase", h.FirebaseAuth)
 
