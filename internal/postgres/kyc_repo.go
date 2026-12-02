@@ -329,7 +329,7 @@ func (r *KYCRepo) RevokeConsent(ctx context.Context, tenantID uuid.UUID, actor s
 			SET processing_status = 'processed',
 				processed_at = $2,
 				error_message = 'consent_revoked',
-				lease_token = NULL,
+				claim_token = NULL,
 				lease_expires_at = NULL
 			WHERE processing_status IN ('pending', 'processing', 'failed')
 			  AND (

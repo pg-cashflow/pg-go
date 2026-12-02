@@ -77,9 +77,9 @@ func TestAudit3_Live_OutboxLeaseAndEODQuarantine(t *testing.T) {
 		{"eod-reversal", "credit", 8000, false, true},
 	} {
 		_, err = pool.Exec(ctx, `
-			INSERT INTO bank_transactions (id, property_id, txn_id, txn_date, row_type, amount_paise, status, is_internal_transfer, is_reversal)
-			VALUES ($1, $2, $3, '2026-11-15', $4, $5, 'unmatched', $6, $7)`,
-			uuid.New(), propID, row.txnID, row.rowType, row.amount, row.internal, row.reversal)
+			INSERT INTO bank_transactions (id, property_id, txn_id, dedup_hash, txn_date, row_type, amount_paise, status, is_internal_transfer, is_reversal)
+			VALUES ($1, $2, $3, $4, '2026-11-15', $5, $6, 'unmatched', $7, $8)`,
+			uuid.New(), propID, row.txnID, uuid.NewString(), row.rowType, row.amount, row.internal, row.reversal)
 		if err != nil {
 			t.Fatalf("seed bank_transaction %s: %v", row.txnID, err)
 		}

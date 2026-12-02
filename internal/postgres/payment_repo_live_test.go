@@ -363,7 +363,7 @@ func TestLivePostgresMigration020AndRepository(t *testing.T) {
 		MatchedBy:         domain.MatchedByCashfree,
 		CFPaymentID:       &cfPayID,
 		ProviderPaymentID: &cfPayID,
-		CreatedAt:         time.Now(),
+		CreatedAt:         time.Now().UTC().Add(time.Minute),
 	}
 	err = payRepo.Create(ctx, multiPayment)
 	if err != nil {

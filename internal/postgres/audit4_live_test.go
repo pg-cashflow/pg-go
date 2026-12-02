@@ -40,8 +40,8 @@ func TestAudit4_Live_RevokeConsentClearsGuardianPIIAndPreservesAuditLog(t *testi
 		t.Fatalf("seed property: %v", err)
 	}
 	_, err = pool.Exec(ctx, `
-		INSERT INTO tenants (id, property_id, name, phone, status, aadhaar_last4, guardian_name, guardian_phone, guardian_relation, guardian_kyc_reference_id, guardian_consent_verified_at)
-		VALUES ($1, $2, 'Minor Tenant', $3, 'active', '1234', 'Guardian Name', '+919811112222', 'parent', 'guard_ref_1', NOW())`,
+		INSERT INTO tenants (id, property_id, name, phone, rent_amount, due_day, status, aadhaar_last4, guardian_name, guardian_phone, guardian_relation, guardian_kyc_reference_id, guardian_consent_verified_at)
+		VALUES ($1, $2, 'Minor Tenant', $3, 1000000, 5, 'active', '1234', 'Guardian Name', '+919811112222', 'parent', 'guard_ref_1', NOW())`,
 		tenantID, propID, "+919822"+uuid.New().String()[:6])
 	if err != nil {
 		t.Fatalf("seed minor tenant: %v", err)

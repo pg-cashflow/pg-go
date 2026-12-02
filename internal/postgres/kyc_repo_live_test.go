@@ -866,8 +866,8 @@ func TestLiveKYCRepo_CrossKeyVersionDuplicateDetection_ManualReview(t *testing.T
 	hashV1 := domain.ComputeIdentityHash(secretV1, "Alice Doe", "1996-05-12", "F", "4321")
 	consent1ID := uuid.New()
 	_, err = pool.Exec(ctx, `
-		INSERT INTO kyc_consent (id, tenant_id, ip_address, user_agent, consent_text, granted_at)
-		VALUES ($1, $2, '127.0.0.1', 'test-ua', 'I consent', NOW())
+		INSERT INTO kyc_consent (id, tenant_id, purpose, consent_version, consent_text, consent_text_hash, consent_given_at, ip_address, user_agent)
+		VALUES ($1, $2, 'residency_verification_and_kyc', 'v1.0', 'I consent', 'testhash1', NOW(), '127.0.0.1', 'test-ua')
 	`, consent1ID, tenant1ID)
 	if err != nil {
 		t.Fatalf("insert consent 1: %v", err)
@@ -877,8 +877,8 @@ func TestLiveKYCRepo_CrossKeyVersionDuplicateDetection_ManualReview(t *testing.T
 	now := time.Now().UTC()
 	_, err = pool.Exec(ctx, `
 		INSERT INTO kyc_verification (id, tenant_id, consent_id, vendor_name, vendor_reference_id, method, status, masked_uid, identity_hash, hash_key_version, is_dedupable, duplicate_detected, verified_at, expires_at)
-		VALUES ($1, $2, $3, 'cashfree', 'cf_v1_test', 'smart_ocr', 'verified', '4321', $4, 1, TRUE, FALSE, $5, $5 + INTERVAL '365 days')
-	`, v1ID, tenant1ID, consent1ID, hashV1, now)
+		VALUES ($1, $2, $3, 'cashfree', $4, 'smart_ocr', 'verified', '4321', $5, 1, TRUE, FALSE, $6, $6 + INTERVAL '365 days')
+	`, v1ID, tenant1ID, consent1ID, "cf_v1_"+uuid.NewString()[:8], hashV1, now)
 	if err != nil {
 		t.Fatalf("insert verification 1: %v", err)
 	}
@@ -902,8 +902,8 @@ func TestLiveKYCRepo_CrossKeyVersionDuplicateDetection_ManualReview(t *testing.T
 
 	consent2ID := uuid.New()
 	_, err = pool.Exec(ctx, `
-		INSERT INTO kyc_consent (id, tenant_id, ip_address, user_agent, consent_text, granted_at)
-		VALUES ($1, $2, '127.0.0.1', 'test-ua', 'I consent', NOW())
+		INSERT INTO kyc_consent (id, tenant_id, purpose, consent_version, consent_text, consent_text_hash, consent_given_at, ip_address, user_agent)
+		VALUES ($1, $2, 'residency_verification_and_kyc', 'v1.0', 'I consent', 'testhash2', NOW(), '127.0.0.1', 'test-ua')
 	`, consent2ID, tenant2ID)
 	if err != nil {
 		t.Fatalf("insert consent 2: %v", err)

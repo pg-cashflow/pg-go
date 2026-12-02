@@ -265,6 +265,9 @@ func TestLivePostgres_VoidVsDecideApproval_ConcurrentRace(t *testing.T) {
 		if _, err := pool.Exec(ctx, `DELETE FROM approval_policies WHERE property_id = $1`, propID); err != nil {
 			t.Errorf("cleanup approval_policies failed: %v", err)
 		}
+		if _, err := pool.Exec(ctx, `DELETE FROM manager_capabilities WHERE property_id = $1`, propID); err != nil {
+			t.Errorf("cleanup manager_capabilities failed: %v", err)
+		}
 		if _, err := pool.Exec(ctx, `DELETE FROM users WHERE property_id = $1`, propID); err != nil {
 			t.Errorf("cleanup users failed: %v", err)
 		}
