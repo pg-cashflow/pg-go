@@ -926,7 +926,7 @@ func TestLiveKYCRepo_CrossKeyVersionDuplicateDetection_ManualReview(t *testing.T
 	}
 
 	// --- 3. Owner performs Manual Review Approval ---
-	approvedV2, err := repo.ApproveManualReviewTx(ctx, v2ID, ownerID, propID, "owner")
+	approvedV2, err := repo.ApproveManualReviewTx(ctx, v2ID, propID, ownerID, "owner")
 	if err != nil {
 		t.Fatalf("ApproveManualReviewTx failed: %v", err)
 	}
