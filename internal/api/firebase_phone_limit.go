@@ -127,8 +127,3 @@ func (l *pgFirebasePhoneLimiter) Allow(ctx context.Context, identity string) (bo
 	}
 	return l.bucket.Allow(ctx, l.bucketKey(norm), firebaseExchangeRPS, firebaseExchangeBurst)
 }
-
-var defaultFirebasePhoneLimiter = newFirebasePhoneLimiter()
-
-// DefaultFirebasePhoneLimiter is the package-level phone limiter instance for auth flows.
-var DefaultFirebasePhoneLimiter = defaultFirebasePhoneLimiter

@@ -8,7 +8,13 @@ $ErrorActionPreference = "Stop"
 $env:PG_TEST_PORT = "$Port"
 $composeProject = if ($env:COMPOSE_PROJECT_NAME) { $env:COMPOSE_PROJECT_NAME } else { "pg_go_live_verify_$PID" }
 $env:COMPOSE_PROJECT_NAME = $composeProject
-$dbUrl = "postgres://postgres:password@localhost:${Port}/pg_test?sslmode=disable"
+
+$useDocker = [string]::IsNullOrWhiteSpace($env:TEST_DATABASE_URL)
+$dbUrl = if ($useDocker) {
+  "postgres://postgres:password@localhost:${Port}/pg_test?sslmode=disable"
+} else {
+  $env:TEST_DATABASE_URL
+}
 
 $env:TEST_DATABASE_URL = $dbUrl
 $env:DATABASE_URL = $dbUrl
@@ -19,12 +25,16 @@ if (-not $env:MAGIC_LINK_HMAC_SECRET) { $env:MAGIC_LINK_HMAC_SECRET = "ci_test_m
 if (-not $env:KYC_IDENTITY_SECRET) { $env:KYC_IDENTITY_SECRET = "ci_test_kyc_identity_secret_32_chars!" }
 if (-not $env:PAYOUT_CHECKSUM_SECRET) { $env:PAYOUT_CHECKSUM_SECRET = "ci_test_payout_checksum_secret_32_chars!" }
 
-Write-Host "Cleaning up any prior disposable container for project $composeProject..."
-docker compose -p $composeProject -f docker-compose.test.yml down -v --remove-orphans | Out-Null
+if ($useDocker) {
+  Write-Host "Cleaning up any prior disposable container for project $composeProject..."
+  docker compose -p $composeProject -f docker-compose.test.yml down -v --remove-orphans | Out-Null
 
-Write-Host "Starting disposable PostgreSQL 17 container on port $Port (project $composeProject)..."
-docker compose -p $composeProject -f docker-compose.test.yml up -d --wait
-if ($LASTEXITCODE -ne 0) { throw "Failed to start docker-compose.test.yml" }
+  Write-Host "Starting disposable PostgreSQL 17 container on port $Port (project $composeProject)..."
+  docker compose -p $composeProject -f docker-compose.test.yml up -d --wait
+  if ($LASTEXITCODE -ne 0) { throw "Failed to start docker-compose.test.yml" }
+} else {
+  Write-Host "Using supplied TEST_DATABASE_URL (direct database mode, Docker skipped)..."
+}
 
 try {
   Write-Host "Running migrations (001..latest)..."
@@ -62,14 +72,18 @@ try {
   )
   foreach ($sql in $sqlFiles) {
     Write-Host "Executing $sql..."
-    Get-Content -Raw $sql | docker compose -p $composeProject -f docker-compose.test.yml exec -T postgres psql -U postgres -d pg_test -v ON_ERROR_STOP=1
+    if ($useDocker) {
+      Get-Content -Raw $sql | docker compose -p $composeProject -f docker-compose.test.yml exec -T postgres psql -U postgres -d pg_test -v ON_ERROR_STOP=1
+    } else {
+      Get-Content -Raw $sql | psql $dbUrl -v ON_ERROR_STOP=1
+    }
     if ($LASTEXITCODE -ne 0) { throw "SQL suite failed: $sql" }
   }
 
   Write-Host "Live PostgreSQL 17 verification passed."
 }
 finally {
-  if (-not $KeepContainer) {
+  if ($useDocker -and -not $KeepContainer) {
     Write-Host "Tearing down disposable PostgreSQL 17 container..."
     docker compose -p $composeProject -f docker-compose.test.yml down -v --remove-orphans
   }

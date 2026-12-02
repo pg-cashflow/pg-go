@@ -109,19 +109,65 @@ func ValidateLoopbackTestURL(rawURL string) error {
 	return nil
 }
 
+// remoteTestDBAllowed reports whether an explicit dedicated remote test DB
+// (such as a disposable Neon test branch) has been opted into.
+func remoteTestDBAllowed() bool {
+	return strings.TrimSpace(os.Getenv("ALLOW_REMOTE_TEST_DB")) == "1"
+}
+
+// ValidateTestURL validates rawURL for live test execution. By default it enforces
+// ValidateLoopbackTestURL. When ALLOW_REMOTE_TEST_DB=1 is explicitly set, remote hosts
+// (e.g., a dedicated Neon test branch) are permitted while still forbidding service
+// directives and any URL matching PROD_DATABASE_URL or STAGING_DATABASE_URL.
+func ValidateTestURL(rawURL string) error {
+	if !remoteTestDBAllowed() {
+		return ValidateLoopbackTestURL(rawURL)
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return fmt.Errorf("refusing live test: TEST_DATABASE_URL is empty")
+	}
+	for _, protectedKey := range []string{"PROD_DATABASE_URL", "STAGING_DATABASE_URL", "STAGING_DATABASE_URL_UNPOOLED"} {
+		if protectedVal := strings.TrimSpace(os.Getenv(protectedKey)); protectedVal != "" && trimmed == protectedVal {
+			return fmt.Errorf("refusing live test: TEST_DATABASE_URL matches %s", protectedKey)
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return fmt.Errorf("refusing live test: invalid TEST_DATABASE_URL: %w", err)
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return fmt.Errorf("refusing live test: database host is empty")
+	}
+	q := u.Query()
+	for k := range q {
+		switch strings.ToLower(k) {
+		case "service", "servicefile":
+			return fmt.Errorf("refusing live test: connection %q parameter is not allowed in TEST_DATABASE_URL", k)
+		}
+	}
+	if _, err := pgxpool.ParseConfig(trimmed); err != nil {
+		return fmt.Errorf("refusing live test: pgxpool.ParseConfig failed: %w", err)
+	}
+	return nil
+}
+
 // ValidateLiveTestPool queries the connected database identity and server version
-// and enforces ValidateLoopbackTestHost (primary + fallbacks) + ValidateLiveTestDB.
+// and enforces ValidateLoopbackTestHost (primary + fallbacks, unless ALLOW_REMOTE_TEST_DB=1)
+// + ValidateLiveTestDB.
 func ValidateLiveTestPool(ctx context.Context, pool *pgxpool.Pool, extraAllowlist ...string) error {
 	if pool == nil {
 		return fmt.Errorf("live test safety check failed: pool is nil")
 	}
-	connCfg := pool.Config().ConnConfig
-	if err := ValidateLoopbackTestHost(connCfg.Host); err != nil {
-		return err
-	}
-	for _, fb := range connCfg.Fallbacks {
-		if err := ValidateLoopbackTestHost(fb.Host); err != nil {
+	if !remoteTestDBAllowed() {
+		connCfg := pool.Config().ConnConfig
+		if err := ValidateLoopbackTestHost(connCfg.Host); err != nil {
 			return err
+		}
+		for _, fb := range connCfg.Fallbacks {
+			if err := ValidateLoopbackTestHost(fb.Host); err != nil {
+				return err
+			}
 		}
 	}
 	var dbName string
@@ -133,9 +179,9 @@ func ValidateLiveTestPool(ctx context.Context, pool *pgxpool.Pool, extraAllowlis
 }
 
 // ValidateLiveTestURL connects to dbURL briefly and verifies it against
-// ValidateLoopbackTestURL and ValidateLiveTestPool.
+// ValidateTestURL and ValidateLiveTestPool.
 func ValidateLiveTestURL(ctx context.Context, dbURL string, extraAllowlist ...string) error {
-	if err := ValidateLoopbackTestURL(dbURL); err != nil {
+	if err := ValidateTestURL(dbURL); err != nil {
 		return err
 	}
 	pool, err := pgxpool.New(ctx, dbURL)
@@ -146,11 +192,11 @@ func ValidateLiveTestURL(ctx context.Context, dbURL string, extraAllowlist ...st
 	return ValidateLiveTestPool(ctx, pool, extraAllowlist...)
 }
 
-// ValidateLiveTestServerVersion verifies that the target server is a local loopback
+// ValidateLiveTestServerVersion verifies that the target server is an allowed
 // PostgreSQL >= 17 instance without requiring the database name to be in the test DB allowlist
 // (used for administrative /postgres connections that create/drop disposable test DBs).
 func ValidateLiveTestServerVersion(ctx context.Context, dbURL string) error {
-	if err := ValidateLoopbackTestURL(dbURL); err != nil {
+	if err := ValidateTestURL(dbURL); err != nil {
 		return err
 	}
 	pool, err := pgxpool.New(ctx, dbURL)
@@ -184,7 +230,7 @@ func RequireDB(t testing.TB) string {
 		t.Skip("TEST_DATABASE_URL not set, skipping live database test")
 		return ""
 	}
-	if err := ValidateLoopbackTestURL(dbURL); err != nil {
+	if err := ValidateTestURL(dbURL); err != nil {
 		t.Fatalf("TEST_DATABASE_URL rejected by live test safety guard: %v", err)
 		return ""
 	}

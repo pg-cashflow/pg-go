@@ -865,3 +865,70 @@ func TestValidateForRealDeployment_AuthReplicaAndCacheGuard(t *testing.T) {
 		}
 	})
 }
+
+func TestDeployEnvExample_HasAllProductionRequiredKeys(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/.env.example")
+	if err != nil {
+		t.Fatalf("read deploy/.env.example: %v", err)
+	}
+
+	parsed := make(map[string]string)
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		parsed[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+
+	requiredKeys := []string{
+		"DATABASE_URL",
+		"DATABASE_MAINT_URL",
+		"DATABASE_WORKER_URL",
+		"JWT_SECRET",
+		"OTP_HMAC_SECRET",
+		"MAGIC_LINK_HMAC_SECRET",
+		"PUBLIC_APP_URL",
+		"AUTH_API_REPLICA_COUNT",
+		"AUTH_CACHE_MODE",
+		"METRICS_SECRET",
+		"ADMIN_EMAIL",
+		"PAYOUT_ENCRYPTION_SECRET",
+		"PAYOUT_CHECKSUM_SECRET",
+		"PAYOUT_APPROVAL_SECRET",
+		"KYC_IDENTITY_SECRET",
+		"KYC_DOC_CRYPTO_KEY",
+	}
+	for _, k := range requiredKeys {
+		if _, ok := parsed[k]; !ok {
+			t.Fatalf("deploy/.env.example missing production-required key %s", k)
+		}
+	}
+
+	for k, v := range parsed {
+		t.Setenv(k, v)
+	}
+	// Populate blank secrets/placeholders with test values and verify Load + ValidateForRealDeployment passes.
+	t.Setenv("JWT_SECRET", "test-jwt-secret-at-least-32-chars-long")
+	t.Setenv("OTP_HMAC_SECRET", "test-otp-hmac-secret-at-least-32-chars")
+	t.Setenv("MAGIC_LINK_HMAC_SECRET", "test-magic-link-secret-at-least-32-ch")
+	t.Setenv("METRICS_SECRET", "test-metrics-secret-16c")
+	t.Setenv("ADMIN_EMAIL", "ops@example.com")
+	t.Setenv("PAYOUT_ENCRYPTION_SECRET", "test-payout-encryption-secret-32-ch")
+	t.Setenv("PAYOUT_CHECKSUM_SECRET", "test-payout-checksum-secret-32-chars")
+	t.Setenv("PAYOUT_APPROVAL_SECRET", "test-payout-approval-secret-32-chars")
+	t.Setenv("KYC_IDENTITY_SECRET", "test-kyc-identity-secret-32-chars-min")
+	t.Setenv("KYC_DOC_CRYPTO_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() from deploy/.env.example failed: %v", err)
+	}
+	if err := cfg.ValidateForRealDeployment(); err != nil {
+		t.Fatalf("ValidateForRealDeployment() failed for deploy/.env.example: %v", err)
+	}
+}

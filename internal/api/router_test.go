@@ -233,4 +233,28 @@ func TestAuthoritativeAuthWiredOnSensitiveRoutes_F2(t *testing.T) {
 			t.Fatalf("expected %s to bypass auth cache via RequireAuthoritativeAuth (before=%d, after=%d)", path, before, userRepo.calls)
 		}
 	}
+
+	// 4. Mutating owner routes fixed in G-4 MUST also bypass auth cache via RequireAuthoritativeAuth.
+	g4Routes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/owner/recommendations/" + uuid.NewString() + "/dismiss"},
+		{http.MethodPatch, "/api/owner/gamification/settings"},
+		{http.MethodPost, "/api/owner/floors"},
+		{http.MethodPost, "/api/owner/floors/bulk"},
+		{http.MethodPost, "/api/owner/rooms"},
+		{http.MethodPost, "/api/owner/gamification/redemptions/" + uuid.NewString() + "/fulfil"},
+		{http.MethodPut, "/api/owner/attendance/leave-policy"},
+		{http.MethodPost, "/api/owner/attendance/daily"},
+	}
+	for _, rt := range g4Routes {
+		before := userRepo.calls
+		req := httptest.NewRequest(rt.method, rt.path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		r.ServeHTTP(httptest.NewRecorder(), req)
+		if userRepo.calls != before+1 {
+			t.Fatalf("expected %s %s to bypass auth cache via RequireAuthoritativeAuth (before=%d, after=%d)", rt.method, rt.path, before, userRepo.calls)
+		}
+	}
 }

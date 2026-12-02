@@ -218,3 +218,23 @@ func TestRequireDB_RejectsRemoteHostEvenWhenAllowlistedName(t *testing.T) {
 		t.Fatalf("expected empty URL when rejected, got %q", got)
 	}
 }
+
+func TestValidateTestURL_AllowsRemoteOnlyWhenExplicitlyOptedInAndNotProtected(t *testing.T) {
+	t.Setenv("ALLOW_REMOTE_TEST_DB", "1")
+	t.Setenv("PROD_DATABASE_URL", "postgres://user:pass@ep-prod.region.aws.neon.tech/neondb?sslmode=require")
+	t.Setenv("STAGING_DATABASE_URL", "postgres://user:pass@ep-staging.region.aws.neon.tech/neondb?sslmode=require")
+
+	neonTestURL := "postgres://user:pass@ep-test-direct.region.aws.neon.tech/pg_test?sslmode=require"
+	if err := ValidateTestURL(neonTestURL); err != nil {
+		t.Fatalf("expected dedicated remote test branch URL to pass with ALLOW_REMOTE_TEST_DB=1, got: %v", err)
+	}
+	if err := ValidateTestURL("postgres://user:pass@ep-prod.region.aws.neon.tech/neondb?sslmode=require"); err == nil {
+		t.Fatalf("expected PROD_DATABASE_URL match to be rejected even with ALLOW_REMOTE_TEST_DB=1")
+	}
+	if err := ValidateTestURL("postgres://user:pass@ep-staging.region.aws.neon.tech/neondb?sslmode=require"); err == nil {
+		t.Fatalf("expected STAGING_DATABASE_URL match to be rejected even with ALLOW_REMOTE_TEST_DB=1")
+	}
+	if err := ValidateTestURL(neonTestURL + "&service=prod"); err == nil {
+		t.Fatalf("expected ?service= parameter to be rejected even with ALLOW_REMOTE_TEST_DB=1")
+	}
+}

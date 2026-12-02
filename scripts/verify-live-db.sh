@@ -4,7 +4,14 @@ set -euo pipefail
 PORT="${PG_TEST_PORT:-54329}"
 export PG_TEST_PORT="$PORT"
 export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-pg_go_live_verify_$$}"
-DB_URL="postgres://postgres:password@localhost:${PORT}/pg_test?sslmode=disable"
+
+USE_DOCKER=1
+if [ -n "${TEST_DATABASE_URL:-}" ]; then
+  USE_DOCKER=0
+  DB_URL="$TEST_DATABASE_URL"
+else
+  DB_URL="postgres://postgres:password@localhost:${PORT}/pg_test?sslmode=disable"
+fi
 
 export TEST_DATABASE_URL="$DB_URL"
 export DATABASE_URL="$DB_URL"
@@ -20,13 +27,17 @@ compose() {
 }
 
 cleanup() {
-  compose down -v --remove-orphans >/dev/null 2>&1 || true
+  if [ "$USE_DOCKER" = "1" ]; then
+    compose down -v --remove-orphans >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
-# Preflight teardown guarantees a clean disposable database even if a prior run was interrupted.
-compose down -v --remove-orphans >/dev/null 2>&1 || true
-compose up -d --wait
+if [ "$USE_DOCKER" = "1" ]; then
+  # Preflight teardown guarantees a clean disposable database even if a prior run was interrupted.
+  compose down -v --remove-orphans >/dev/null 2>&1 || true
+  compose up -d --wait
+fi
 
 go run ./cmd/migrate -url "$DB_URL"
 go test -count=1 ./internal/postgres/...
@@ -45,5 +56,9 @@ for sql in \
   scripts/sql/rls_property_scope_ratchet.sql \
   scripts/sql/verify_gate1_1_explain.sql; do
   echo "Executing $sql..."
-  compose exec -T postgres psql -U postgres -d pg_test -v ON_ERROR_STOP=1 < "$sql"
+  if [ "$USE_DOCKER" = "1" ]; then
+    compose exec -T postgres psql -U postgres -d pg_test -v ON_ERROR_STOP=1 < "$sql"
+  else
+    psql "$DB_URL" -v ON_ERROR_STOP=1 < "$sql"
+  fi
 done

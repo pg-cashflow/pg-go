@@ -43,6 +43,9 @@ secrets/
 internal/web/dist/*
 !internal/web/dist/index.html
 
+# Stray JS dependencies (pg-react lives in sibling repo)
+node_modules/
+
 # Test logs, coverage profiles, and security scan reports
 *.log
 coverage

@@ -260,23 +260,6 @@ func (c *Config) ValidateForRealDeployment() error {
 				errs = append(errs, "DATABASE_PLATFORM_OPS_URL must differ from DATABASE_MAINT_URL in production")
 			}
 		}
-		if c.AuthAPIReplicaCount < 1 {
-			errs = append(errs, "AUTH_API_REPLICA_COUNT must be >= 1 in production")
-		}
-		if strings.TrimSpace(c.AuthCacheMode) == "" {
-			errs = append(errs, "AUTH_CACHE_MODE is required in production ('local' for single-replica or 'disabled' for multi-replica)")
-		}
-	}
-
-	// --- Auth replica & cache mode invariant (AUTH-02) ---
-	if c.AuthAPIReplicaCount < 0 {
-		errs = append(errs, "AUTH_API_REPLICA_COUNT must be a positive integer")
-	}
-	if mode := strings.TrimSpace(c.AuthCacheMode); mode != "" && mode != "local" && mode != "disabled" {
-		errs = append(errs, fmt.Sprintf("AUTH_CACHE_MODE must be 'local' or 'disabled' (got %q)", c.AuthCacheMode))
-	}
-	if c.AuthAPIReplicaCount > 1 && strings.TrimSpace(c.AuthCacheMode) == "local" {
-		errs = append(errs, fmt.Sprintf("AUTH_CACHE_MODE=local is disallowed when AUTH_API_REPLICA_COUNT=%d; set AUTH_CACHE_MODE=disabled or run a single API replica", c.AuthAPIReplicaCount))
 	}
 
 	cashfreePGConfigured := strings.TrimSpace(c.CashfreePGAppID) != "" || strings.TrimSpace(c.CashfreeAppID) != "" ||
