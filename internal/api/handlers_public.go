@@ -596,9 +596,9 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 		return
 	}
 
-	// Grace-window path: service returned an empty refresh token to signal that
-	// the browser's current cookie is already the valid successor token.
-	// Issue only a new access token; do not rotate the cookie.
+	// Set the refresh cookie whenever the service returns a successor token (normal rotation
+	// or AEAD-recovered grace-window retry after a lost Set-Cookie response). If
+	// newRefreshToken is empty (e.g., grace material expired), leave the cookie untouched.
 	if newRefreshToken != "" {
 		h.setRefreshCookie(c, newRefreshToken, time.Now().Add(auth.RefreshTokenTTL))
 		if user != nil {

@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pg-cashflow/pg-go/internal/crypto"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/invite"
 	"github.com/pg-cashflow/pg-go/internal/mailer"
@@ -865,6 +866,13 @@ func (s *Service) IssueSessionWithClient(ctx context.Context, user *domain.User,
 	return accessToken, plaintext, nil
 }
 
+func (s *Service) deriveGraceRecoveryKey() ([]byte, error) {
+	if s.jwtSecret == "" {
+		return nil, nil
+	}
+	return crypto.DeriveKeyHKDF([]byte(s.jwtSecret), nil, "pg-go:refresh-grace-recovery:v1")
+}
+
 // RotateRefreshToken verifies a refresh token, executes replay detection, rotates the token within the family, and returns a new access token and new refresh token.
 func (s *Service) RotateRefreshToken(ctx context.Context, plaintextToken string) (newAccessToken string, newPlaintextRefreshToken string, user *domain.User, err error) {
 	return s.RotateRefreshTokenWithClient(ctx, plaintextToken, "", "")
@@ -898,12 +906,26 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 	}
 
 	now := time.Now().UTC()
+	graceExpiresAt := now.Add(domain.RefreshGraceWindow)
+	graceKey, err := s.deriveGraceRecoveryKey()
+	if err != nil {
+		return "", "", nil, fmt.Errorf("derive grace recovery key: %w", err)
+	}
+	var graceCiphertext []byte
+	if len(graceKey) == 32 {
+		graceCiphertext, err = crypto.Encrypt(graceKey, []byte(newPlaintext))
+		if err != nil {
+			return "", "", nil, fmt.Errorf("encrypt grace recovery token: %w", err)
+		}
+	}
 	newRT := &domain.RefreshToken{
-		TokenHash:  newHash,
-		ExpiresAt:  now.Add(RefreshTokenTTL),
-		UserAgent:  uaPtr,
-		IPAddress:  ipPtr,
-		LastUsedAt: now,
+		TokenHash:       newHash,
+		ExpiresAt:       now.Add(RefreshTokenTTL),
+		UserAgent:       uaPtr,
+		IPAddress:       ipPtr,
+		LastUsedAt:      now,
+		GraceCiphertext: graceCiphertext,
+		GraceExpiresAt:  &graceExpiresAt,
 	}
 
 	// Pre-validate refresh token, user existence/status, and tenant status BEFORE
@@ -970,9 +992,9 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 		}
 		// Grace-window: a duplicate request arrived within RefreshGraceWindow of the original
 		// rotation. The repo walked the replaced_by chain and found the current active leaf.
-		// rotatedRT carries the leaf's UserID so we can issue a fresh access token.
-		// The caller MUST NOT update the refresh cookie — the client's existing cookie
-		// is already the valid successor token.
+		// rotatedRT carries the leaf's UserID and short-lived AEAD-encrypted recovery material
+		// so we can issue a fresh access token and heal a lost Set-Cookie response with the
+		// exact same successor token without minting a new token.
 		if errors.Is(err, domain.ErrGraceWindow) && rotatedRT != nil {
 			if preStatusVerified && preUser != nil && preUser.ID == rotatedRT.UserID {
 				user = preUser
@@ -1006,8 +1028,17 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 				return "", "", nil, fmt.Errorf("grace-window issue access token: %w", aerr)
 			}
 			setCachedTokenVersion(user.ID, user.TokenVersion)
-			// Return empty newPlaintextRefreshToken: handler must not set a new cookie.
-			return accessToken, "", user, nil
+			recoveredRefresh := ""
+			if len(graceKey) == 32 && len(rotatedRT.GraceCiphertext) > 0 &&
+				(rotatedRT.GraceExpiresAt == nil || !time.Now().UTC().After(*rotatedRT.GraceExpiresAt)) {
+				if pt, derr := crypto.Decrypt(graceKey, rotatedRT.GraceCiphertext); derr == nil {
+					candidate := string(pt)
+					if HashRefreshToken(candidate) == rotatedRT.TokenHash {
+						recoveredRefresh = candidate
+					}
+				}
+			}
+			return accessToken, recoveredRefresh, user, nil
 		}
 		return "", "", nil, fmt.Errorf("rotate refresh token: %w", err)
 	}

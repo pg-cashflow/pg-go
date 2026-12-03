@@ -183,31 +183,35 @@ func (m *memoryRefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash stri
 			}
 		}
 
-		// Grace window check (domain.RefreshGraceWindow, only if family is not already nuked)
+		// Grace window check (domain.RefreshGraceWindow, only if family is not already nuked).
+		// Matches Postgres RotateTokenTx: walk replacedBy to find the active leaf and return
+		// (leaf, domain.ErrGraceWindow) without minting a new token.
 		successorID, hasSuccessor := m.replacedBy[oldRT.ID]
 		if activeCount > 0 && oldRT.RevokedAt != nil && time.Since(*oldRT.RevokedAt) <= domain.RefreshGraceWindow && hasSuccessor {
-			successor, exists := m.byID[successorID]
-			if exists && !successor.Revoked {
-				now := time.Now()
-				successor.Revoked = true
-				successor.RevokedAt = &now
-				m.replacedBy[successor.ID] = newRT.ID
-
-				if newRT.ID == uuid.Nil {
-					newRT.ID = uuid.New()
+			var leaf *domain.RefreshToken
+			walkID := successorID
+			for depth := 0; depth < 16 && walkID != uuid.Nil; depth++ {
+				node, exists := m.byID[walkID]
+				if !exists {
+					break
 				}
-				newRT.FamilyID = successor.FamilyID
-				newRT.UserID = successor.UserID
-				newRT.FamilyStartedAt = familyStarted
-				newRT.CreatedAt = now
-				newRT.LastUsedAt = now
-
-				m.tokens[newRT.TokenHash] = newRT
-				m.byID[newRT.ID] = newRT
-				return newRT, nil
+				if !node.Revoked {
+					if !time.Now().After(node.ExpiresAt) {
+						leafCopy := *node
+						if leafCopy.GraceExpiresAt != nil && time.Now().UTC().After(*leafCopy.GraceExpiresAt) {
+							leafCopy.GraceCiphertext = nil
+						}
+						leaf = &leafCopy
+					}
+					break
+				}
+				walkID = m.replacedBy[node.ID]
+			}
+			if leaf != nil {
+				return leaf, domain.ErrGraceWindow
 			}
 		}
-		// Grace window exceeded or family already nuked -> revoke family
+		// Grace window exceeded or family already nuked -> revoke family & scrub grace material
 		now := time.Now()
 		for _, rt := range m.tokens {
 			if rt.FamilyID == oldRT.FamilyID {
@@ -215,6 +219,8 @@ func (m *memoryRefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash stri
 				if rt.RevokedAt == nil {
 					rt.RevokedAt = &now
 				}
+				rt.GraceCiphertext = nil
+				rt.GraceExpiresAt = nil
 			}
 		}
 		return nil, domain.ErrReplayDetected
@@ -450,6 +456,24 @@ func TestRefreshTokenGraceWindowRetry(t *testing.T) {
 	if refTokenRetry == "" {
 		t.Fatalf("expected non-empty refresh token on grace window retry to heal cookie, got empty")
 	}
+	if refTokenRetry != refToken2 {
+		t.Fatalf("expected grace window retry to return exact same successor %q, got %q", refToken2, refTokenRetry)
+	}
+	if got := len(refreshRepo.tokens); got != 2 {
+		t.Fatalf("expected grace window retry not to mint a new token (want 2 tokens, got %d)", got)
+	}
+
+	// Second retry within grace window must still return the exact same successor without minting.
+	accTokenRetry2, refTokenRetry2, _, err := svc.RotateRefreshToken(ctx, refToken1)
+	if err != nil {
+		t.Fatalf("expected second grace window retry to succeed, got: %v", err)
+	}
+	if accTokenRetry2 == "" || refTokenRetry2 != refToken2 {
+		t.Fatalf("expected second retry to return same successor %q, got %q", refToken2, refTokenRetry2)
+	}
+	if got := len(refreshRepo.tokens); got != 2 {
+		t.Fatalf("expected repeated grace retries not to mint tokens (want 2 tokens, got %d)", got)
+	}
 
 	// Step 4: Verify the healed cookie (refTokenRetry) can be rotated cleanly
 	accTokenNext, refTokenNext, _, err := svc.RotateRefreshToken(ctx, refTokenRetry)
@@ -458,6 +482,66 @@ func TestRefreshTokenGraceWindowRetry(t *testing.T) {
 	}
 	if accTokenNext == "" || refTokenNext == "" {
 		t.Fatalf("expected valid tokens after rotating healed token")
+	}
+}
+
+func TestRefreshTokenGraceWindow_ExpiredMaterialAndTamper(t *testing.T) {
+	ctx := context.Background()
+	refreshRepo := newMemoryRefreshTokenRepo()
+	userRepo := &memoryUserRepo{users: make(map[uuid.UUID]*domain.User)}
+
+	user := &domain.User{
+		ID:           uuid.New(),
+		Phone:        "+919876543210",
+		Role:         domain.RoleTenant,
+		TokenVersion: 1,
+	}
+	_ = userRepo.Create(ctx, user)
+
+	svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret", "jwt-secret-very-secure-1234567890")
+	svc.SetRefreshTokenRepo(refreshRepo)
+
+	_, refToken1, err := svc.IssueSession(ctx, user)
+	if err != nil {
+		t.Fatalf("issue session: %v", err)
+	}
+	_, refToken2, _, err := svc.RotateRefreshToken(ctx, refToken1)
+	if err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+
+	// Tamper with GraceCiphertext on refToken2: retry must still succeed for access token
+	// without leaking or returning a forged refresh token.
+	h2 := HashRefreshToken(refToken2)
+	rt2 := refreshRepo.tokens[h2]
+	if len(rt2.GraceCiphertext) == 0 {
+		t.Fatalf("expected AEAD GraceCiphertext to be populated on rotated token")
+	}
+	origCiphertext := append([]byte(nil), rt2.GraceCiphertext...)
+	rt2.GraceCiphertext[len(rt2.GraceCiphertext)-1] ^= 0xff
+
+	accTampered, refTampered, _, err := svc.RotateRefreshToken(ctx, refToken1)
+	if err != nil {
+		t.Fatalf("expected tampered grace ciphertext not to break access refresh, got %v", err)
+	}
+	if accTampered == "" {
+		t.Fatalf("expected access token on grace retry")
+	}
+	if refTampered != "" {
+		t.Fatalf("expected empty refresh token when grace ciphertext is tampered, got %q", refTampered)
+	}
+
+	// Restore ciphertext, but expire GraceExpiresAt: retry must not return plaintext.
+	rt2.GraceCiphertext = origCiphertext
+	expired := time.Now().UTC().Add(-1 * time.Second)
+	rt2.GraceExpiresAt = &expired
+
+	_, refExpired, _, err := svc.RotateRefreshToken(ctx, refToken1)
+	if err != nil {
+		t.Fatalf("expected grace retry with expired grace material to succeed for access token, got %v", err)
+	}
+	if refExpired != "" {
+		t.Fatalf("expected empty refresh token when GraceExpiresAt has passed, got %q", refExpired)
 	}
 }
 

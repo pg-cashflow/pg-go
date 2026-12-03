@@ -76,7 +76,7 @@ func (r *RefreshTokenRepo) GetRefreshTokenByHash(ctx context.Context, hash strin
 func (r *RefreshTokenRepo) RevokeRefreshToken(ctx context.Context, id uuid.UUID) error {
 	_, err := r.db.Exec(ctx, `
 		UPDATE refresh_tokens
-		SET revoked = TRUE, revoked_at = NOW()
+		SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL
 		WHERE id = $1`, id,
 	)
 	return err
@@ -85,7 +85,7 @@ func (r *RefreshTokenRepo) RevokeRefreshToken(ctx context.Context, id uuid.UUID)
 func (r *RefreshTokenRepo) RevokeFamily(ctx context.Context, familyID uuid.UUID) error {
 	_, err := r.db.Exec(ctx, `
 		UPDATE refresh_tokens
-		SET revoked = TRUE, revoked_at = NOW()
+		SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL
 		WHERE family_id = $1`, familyID,
 	)
 	return err
@@ -94,7 +94,7 @@ func (r *RefreshTokenRepo) RevokeFamily(ctx context.Context, familyID uuid.UUID)
 func (r *RefreshTokenRepo) RevokeFamilyByUser(ctx context.Context, userID, familyID uuid.UUID) error {
 	tag, err := r.db.Exec(ctx, `
 		UPDATE refresh_tokens
-		SET revoked = TRUE, revoked_at = NOW()
+		SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL
 		WHERE user_id = $1 AND family_id = $2 AND revoked = FALSE`, userID, familyID,
 	)
 	if err != nil {
@@ -110,7 +110,7 @@ func (r *RefreshTokenRepo) RevokeAllExceptFamily(ctx context.Context, userID, ex
 	rows, err := r.db.Query(ctx, `
 		WITH revoked AS (
 			UPDATE refresh_tokens
-			SET revoked = TRUE, revoked_at = NOW()
+			SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL
 			WHERE user_id = $1 AND family_id != $2 AND revoked = FALSE
 			RETURNING family_id
 		)
@@ -139,7 +139,7 @@ func (r *RefreshTokenRepo) RevokeAllExceptFamily(ctx context.Context, userID, ex
 func (r *RefreshTokenRepo) RevokeUserTokens(ctx context.Context, userID uuid.UUID) error {
 	_, err := r.db.Exec(ctx, `
 		UPDATE refresh_tokens
-		SET revoked = TRUE, revoked_at = NOW()
+		SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL
 		WHERE user_id = $1`, userID,
 	)
 	return err
@@ -256,7 +256,9 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 				var node domain.RefreshToken
 				var nodeReplacedBy *uuid.UUID
 				err := tx.QueryRow(ctx, `
-					SELECT id, user_id, family_id, token_hash, expires_at, revoked, revoked_at, family_started_at, created_at, replaced_by
+					SELECT id, user_id, family_id, token_hash, expires_at, revoked, revoked_at, family_started_at, created_at, replaced_by,
+					       CASE WHEN grace_expires_at > NOW() THEN grace_ciphertext ELSE NULL END,
+					       grace_expires_at
 					FROM refresh_tokens
 					WHERE id = $1
 					FOR UPDATE
@@ -264,6 +266,7 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 					&node.ID, &node.UserID, &node.FamilyID,
 					&node.TokenHash, &node.ExpiresAt, &node.Revoked,
 					&node.RevokedAt, &node.FamilyStartedAt, &node.CreatedAt, &nodeReplacedBy,
+					&node.GraceCiphertext, &node.GraceExpiresAt,
 				)
 				if err != nil {
 					if errors.Is(err, pgx.ErrNoRows) {
@@ -288,7 +291,9 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 			if leaf == nil && exhausted && walkID != nil {
 				var node domain.RefreshToken
 				err := tx.QueryRow(ctx, `
-					SELECT id, user_id, family_id, token_hash, expires_at, revoked, revoked_at, family_started_at, created_at
+					SELECT id, user_id, family_id, token_hash, expires_at, revoked, revoked_at, family_started_at, created_at,
+					       CASE WHEN grace_expires_at > NOW() THEN grace_ciphertext ELSE NULL END,
+					       grace_expires_at
 					FROM refresh_tokens
 					WHERE family_id = $1 AND revoked = FALSE AND expires_at > NOW()
 					ORDER BY created_at DESC, id DESC
@@ -298,6 +303,7 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 					&node.ID, &node.UserID, &node.FamilyID,
 					&node.TokenHash, &node.ExpiresAt, &node.Revoked,
 					&node.RevokedAt, &node.FamilyStartedAt, &node.CreatedAt,
+					&node.GraceCiphertext, &node.GraceExpiresAt,
 				)
 				if err == nil {
 					leaf = &node
@@ -307,7 +313,10 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 			}
 
 			if leaf != nil {
-				// Found the current active leaf. Commit the read-only transaction and signal grace.
+				// Scrub any expired grace recovery ciphertext in this family, then return the active leaf.
+				if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET grace_ciphertext = NULL, grace_expires_at = NULL WHERE family_id = $1 AND grace_expires_at IS NOT NULL AND grace_expires_at <= NOW()`, current.FamilyID); err != nil {
+					return nil, fmt.Errorf("scrub expired grace ciphertext: %w", err)
+				}
 				if r.pool != nil {
 					if err := tx.Commit(ctx); err != nil {
 						return nil, fmt.Errorf("commit grace-window read tx: %w", err)
@@ -318,7 +327,7 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 		}
 
 		// Replay attack confirmed or family already nuked: ensure entire family is revoked!
-		if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = NOW() WHERE family_id = $1`, current.FamilyID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL WHERE family_id = $1`, current.FamilyID); err != nil {
 			return nil, fmt.Errorf("revoke compromised token family: %w", err)
 		}
 		if r.pool != nil {
@@ -363,15 +372,15 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 	}
 
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO refresh_tokens (id, user_id, family_id, token_hash, expires_at, revoked, revoked_at, family_started_at, user_agent, ip_address, last_used_at, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-		newRT.ID, newRT.UserID, newRT.FamilyID, newRT.TokenHash, newRT.ExpiresAt, false, nil, newRT.FamilyStartedAt, newRT.UserAgent, newRT.IPAddress, newRT.LastUsedAt, newRT.CreatedAt,
+		INSERT INTO refresh_tokens (id, user_id, family_id, token_hash, expires_at, revoked, revoked_at, family_started_at, user_agent, ip_address, last_used_at, created_at, grace_ciphertext, grace_expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+		newRT.ID, newRT.UserID, newRT.FamilyID, newRT.TokenHash, newRT.ExpiresAt, false, nil, newRT.FamilyStartedAt, newRT.UserAgent, newRT.IPAddress, newRT.LastUsedAt, newRT.CreatedAt, newRT.GraceCiphertext, newRT.GraceExpiresAt,
 	); err != nil {
 		return nil, fmt.Errorf("insert rotated token: %w", err)
 	}
 
-	// 5. Mark current token revoked with timestamp and pointer to successor token
-	if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = $1, replaced_by = $2 WHERE id = $3`, now, newRT.ID, current.ID); err != nil {
+	// 5. Mark current token revoked with timestamp, pointer to successor token, and scrub any grace recovery material.
+	if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = $1, replaced_by = $2, grace_ciphertext = NULL, grace_expires_at = NULL WHERE id = $3`, now, newRT.ID, current.ID); err != nil {
 		return nil, fmt.Errorf("revoke current token: %w", err)
 	}
 

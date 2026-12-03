@@ -20,10 +20,10 @@ var (
 	// ErrGraceWindow is returned by RotateTokenTx when a concurrent or retransmitted request
 	// replays a token that was consumed within the last RefreshGraceWindow (30 s) and the
 	// token family is still valid. The returned *domain.RefreshToken carries the current active
-	// leaf's UserID and FamilyID so the caller can issue a new access token.
-	// The caller MUST NOT update the refresh cookie — the client's existing cookie is already
-	// the valid successor token. No new refresh token row is inserted in this path.
-	ErrGraceWindow = errors.New("refresh token grace window: access token refreshed, cookie unchanged")
+	// leaf's UserID, FamilyID, and (while within GraceExpiresAt) AEAD-encrypted recovery
+	// material so the caller can issue a new access token and heal a lost Set-Cookie response
+	// with the exact same successor token. No new refresh token row is inserted in this path.
+	ErrGraceWindow = errors.New("refresh token grace window: same successor returned, no new token minted")
 )
 
 const (
@@ -55,6 +55,8 @@ type RefreshToken struct {
 	IPAddress       *string    `json:"ip_address,omitempty"`
 	LastUsedAt      time.Time  `json:"last_used_at"`
 	CreatedAt       time.Time  `json:"created_at"`
+	GraceCiphertext []byte     `json:"-"`
+	GraceExpiresAt  *time.Time `json:"-"`
 }
 
 // ActiveSession represents an authenticated client session/device.

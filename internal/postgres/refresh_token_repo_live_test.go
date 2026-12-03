@@ -607,3 +607,105 @@ func TestLivePostgresRevokeFamilyByUser(t *testing.T) {
 		t.Fatalf("expected User A family revoked (active=0), got %d err=%v", aActive, err)
 	}
 }
+
+// TestLiveRefreshTokenRepo_GraceRecoveryIdempotentAndExpires verifies AUTH-01 against
+// live PostgreSQL:
+//   - R -> S1 stores encrypted grace recovery material on S1.
+//   - Repeated retries of R within RefreshGraceWindow return the exact same S1 + GraceCiphertext
+//     without inserting additional rows.
+//   - Expired grace_expires_at scrubs grace_ciphertext and returns nil GraceCiphertext.
+//   - Replay of R after RefreshGraceWindow revokes the entire family and clears grace_ciphertext.
+func TestLiveRefreshTokenRepo_GraceRecoveryIdempotentAndExpires(t *testing.T) {
+	pool, _ := setupLiveTestPool(t, 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	repo := NewRefreshTokenRepo(pool)
+
+	userID := uuid.New()
+	phone := "+9196666" + uuid.New().String()[:5]
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, phone, role) VALUES ($1, $2, 'tenant')`, userID, phone); err != nil {
+		t.Fatalf("insert test user: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM refresh_tokens WHERE user_id = $1`, userID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, userID)
+	})
+
+	familyID := uuid.New()
+	rHash := "grace_rec_r_" + uuid.New().String()[:8]
+	s1Hash := "grace_rec_s1_" + uuid.New().String()[:8]
+	now := time.Now().UTC()
+	if err := repo.StoreRefreshToken(ctx, &domain.RefreshToken{
+		ID:              uuid.New(),
+		UserID:          userID,
+		FamilyID:        familyID,
+		TokenHash:       rHash,
+		ExpiresAt:       now.Add(30 * 24 * time.Hour),
+		FamilyStartedAt: now,
+		CreatedAt:       now,
+	}); err != nil {
+		t.Fatalf("store R: %v", err)
+	}
+
+	graceExp := now.Add(domain.RefreshGraceWindow)
+	ciphertext := []byte("aead-sealed-s1-test-payload")
+	s1, err := repo.RotateTokenTx(ctx, rHash, &domain.RefreshToken{
+		TokenHash:       s1Hash,
+		ExpiresAt:       now.Add(30 * 24 * time.Hour),
+		GraceCiphertext: ciphertext,
+		GraceExpiresAt:  &graceExp,
+	})
+	if err != nil {
+		t.Fatalf("rotate R -> S1: %v", err)
+	}
+
+	// Retry R twice within grace window: must return same S1 + GraceCiphertext, and row count must stay 2.
+	for i := 0; i < 2; i++ {
+		leaf, gerr := repo.RotateTokenTx(ctx, rHash, &domain.RefreshToken{
+			TokenHash: "grace_rec_unused_" + uuid.New().String()[:8],
+			ExpiresAt: now.Add(30 * 24 * time.Hour),
+		})
+		if !errors.Is(gerr, domain.ErrGraceWindow) {
+			t.Fatalf("retry %d: expected ErrGraceWindow, got %v", i+1, gerr)
+		}
+		if leaf == nil || leaf.ID != s1.ID || string(leaf.GraceCiphertext) != string(ciphertext) {
+			t.Fatalf("retry %d: expected leaf S1=%v with ciphertext, got %+v", i+1, s1.ID, leaf)
+		}
+	}
+	var rowCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM refresh_tokens WHERE family_id = $1`, familyID).Scan(&rowCount); err != nil || rowCount != 2 {
+		t.Fatalf("expected exactly 2 rows in family after grace retries, got %d (err=%v)", rowCount, err)
+	}
+
+	// Expire grace_expires_at on S1, then retry R within revoked_at grace window:
+	// GraceCiphertext must be scrubbed (nil) while access-token grace still succeeds.
+	if _, err := pool.Exec(ctx, `UPDATE refresh_tokens SET grace_expires_at = NOW() - INTERVAL '5 seconds' WHERE id = $1`, s1.ID); err != nil {
+		t.Fatalf("expire grace_expires_at: %v", err)
+	}
+	leafExpired, gerr := repo.RotateTokenTx(ctx, rHash, &domain.RefreshToken{
+		TokenHash: "grace_rec_unused2_" + uuid.New().String()[:8],
+		ExpiresAt: now.Add(30 * 24 * time.Hour),
+	})
+	if !errors.Is(gerr, domain.ErrGraceWindow) {
+		t.Fatalf("expected ErrGraceWindow when grace_expires_at expired, got %v", gerr)
+	}
+	if leafExpired == nil || len(leafExpired.GraceCiphertext) != 0 {
+		t.Fatalf("expected GraceCiphertext to be nil after grace_expires_at, got %+v", leafExpired)
+	}
+
+	// Push R's revoked_at past RefreshGraceWindow: replay must revoke family & clear grace_ciphertext.
+	if _, err := pool.Exec(ctx, `UPDATE refresh_tokens SET revoked_at = NOW() - INTERVAL '45 seconds' WHERE token_hash = $1`, rHash); err != nil {
+		t.Fatalf("backdate revoked_at: %v", err)
+	}
+	if _, rerr := repo.RotateTokenTx(ctx, rHash, &domain.RefreshToken{
+		TokenHash: "grace_rec_replay_" + uuid.New().String()[:8],
+		ExpiresAt: now.Add(30 * 24 * time.Hour),
+	}); !errors.Is(rerr, domain.ErrReplayDetected) {
+		t.Fatalf("expected ErrReplayDetected after grace window, got %v", rerr)
+	}
+	var activeAfterReplay int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM refresh_tokens WHERE family_id = $1 AND revoked = FALSE`, familyID).Scan(&activeAfterReplay); err != nil || activeAfterReplay != 0 {
+		t.Fatalf("expected 0 active tokens after replay, got %d (err=%v)", activeAfterReplay, err)
+	}
+}
