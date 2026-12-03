@@ -486,6 +486,9 @@ func (s *Service) CompleteOnboarding(ctx context.Context, userID uuid.UUID, in P
 	}
 
 	if s.pool != nil && s.joinDB != nil && s.userDB != nil && s.eventDB != nil && s.tenantSvc != nil {
+		if s.refreshDB == nil {
+			return nil, nil, fmt.Errorf("join: refresh token repo not configured")
+		}
 		var out *domain.Tenant
 		err := postgres.WithinTx(ctx, s.pool, func(tx pgx.Tx) error {
 			t, err := s.tenantSvc.CreatePendingFromOnboardingTx(ctx, tx, tenantIn)
@@ -514,10 +517,8 @@ func (s *Service) CompleteOnboarding(ctx context.Context, userID uuid.UUID, in P
 			if err := s.userDB.WithTx(tx).IncrementTokenVersion(ctx, j.UserID); err != nil {
 				return fmt.Errorf("increment token version: %w", err)
 			}
-			if s.refreshDB != nil {
-				if err := s.refreshDB.WithTx(tx).RevokeUserTokens(ctx, j.UserID); err != nil {
-					return fmt.Errorf("revoke prior sessions: %w", err)
-				}
+			if err := s.refreshDB.WithTx(tx).RevokeUserTokens(ctx, j.UserID); err != nil {
+				return fmt.Errorf("revoke prior sessions: %w", err)
 			}
 			out = t
 			return nil

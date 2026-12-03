@@ -50,6 +50,7 @@ func (r *PropertyRepo) Create(ctx context.Context, p *domain.Property) error {
 }
 
 // CreateWithOwner creates a property and links its initial owner in one transaction.
+// Fails closed if neither a pool nor an active transaction is available.
 func (r *PropertyRepo) CreateWithOwner(ctx context.Context, p *domain.Property, ownerUserID uuid.UUID) error {
 	if r.pool != nil {
 		return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
@@ -60,10 +61,13 @@ func (r *PropertyRepo) CreateWithOwner(ctx context.Context, p *domain.Property, 
 			return txRepo.AddOwner(ctx, p.ID, ownerUserID)
 		})
 	}
-	if err := r.Create(ctx, p); err != nil {
-		return err
+	if _, isTx := r.db.(pgx.Tx); isTx {
+		if err := r.Create(ctx, p); err != nil {
+			return err
+		}
+		return r.AddOwner(ctx, p.ID, ownerUserID)
 	}
-	return r.AddOwner(ctx, p.ID, ownerUserID)
+	return errors.New("property_repo: transactional pool or tx required for CreateWithOwner")
 }
 
 func (r *PropertyRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Property, error) {

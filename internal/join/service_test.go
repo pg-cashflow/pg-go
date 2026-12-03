@@ -366,3 +366,46 @@ func TestCompleteOnboardingInvalidatesPriorSessions(t *testing.T) {
 		t.Fatalf("expected prior sessions revoked for %s, got %v", uid, revoker.revoked)
 	}
 }
+
+func TestCompleteOnboardingFailsOnTokenVersionOrRevokeError(t *testing.T) {
+	in := ProfileInput{
+		Name: "Ram", PermanentAddress: "Home St", CurrentAddress: "PG Block A",
+		EmergencyContactName: "Suresh", EmergencyPhone: "+919888777666",
+		OccupationType: domain.OccupationOther, Consent: true,
+	}
+
+	t.Run("token version increment error fails onboarding", func(t *testing.T) {
+		pid, uid := uuid.New(), uuid.New()
+		joins := &stubJoins{byID: map[uuid.UUID]*domain.JoinRequest{}, byUser: map[uuid.UUID]*domain.JoinRequest{}}
+		users := &versionedUsers{tokenVersion: 1, incErr: errors.New("db err")}
+		revoker := &stubSessionRevoker{}
+		tenantSvc := tenant.NewService(&memTenantRepo{}, nil, &depositBilling{}, events.NoopPublisher{})
+		svc := NewService(&stubProps{byID: map[uuid.UUID]*domain.Property{pid: {ID: pid}}}, joins, users, &stubTenants{}, events.NoopPublisher{})
+		svc.tenantSvc = tenantSvc
+		svc.SetSessionRevoker(revoker)
+		_, _ = svc.EnsurePending(context.Background(), &domain.User{ID: uid, Phone: "+919999000002", Role: domain.RoleTenant, PropertyID: &pid}, pid, nil)
+
+		if _, _, err := svc.CompleteOnboarding(context.Background(), uid, in); err == nil {
+			t.Fatal("expected error when IncrementTokenVersion fails")
+		}
+		if len(revoker.revoked) != 0 {
+			t.Fatalf("expected no revocation after IncrementTokenVersion failure")
+		}
+	})
+
+	t.Run("session revocation error fails onboarding", func(t *testing.T) {
+		pid, uid := uuid.New(), uuid.New()
+		joins := &stubJoins{byID: map[uuid.UUID]*domain.JoinRequest{}, byUser: map[uuid.UUID]*domain.JoinRequest{}}
+		users := &versionedUsers{tokenVersion: 1}
+		revoker := &stubSessionRevoker{err: errors.New("revoke failed")}
+		tenantSvc := tenant.NewService(&memTenantRepo{}, nil, &depositBilling{}, events.NoopPublisher{})
+		svc := NewService(&stubProps{byID: map[uuid.UUID]*domain.Property{pid: {ID: pid}}}, joins, users, &stubTenants{}, events.NoopPublisher{})
+		svc.tenantSvc = tenantSvc
+		svc.SetSessionRevoker(revoker)
+		_, _ = svc.EnsurePending(context.Background(), &domain.User{ID: uid, Phone: "+919999000002", Role: domain.RoleTenant, PropertyID: &pid}, pid, nil)
+
+		if _, _, err := svc.CompleteOnboarding(context.Background(), uid, in); err == nil {
+			t.Fatal("expected error when RevokeUserTokens fails")
+		}
+	})
+}
