@@ -679,4 +679,49 @@ func TestOwnerResetManagerCredentials_RevokesSessionsAndRejectsOldTokens(t *test
 			t.Fatalf("expected 403 for old manager token on authoritative route, got %d body=%s", wAuth.Code, wAuth.Body.String())
 		}
 	})
+
+	t.Run("revocation succeeds but token_version increment fails returns error rather than 200", func(t *testing.T) {
+		authStub := &resetCredsAuthStub{}
+		userStore := newInMemoryUserStore()
+		capStore := newInMemoryCapabilityStore()
+		mgrID := uuid.New()
+		userStore.users[mgrID] = &domain.User{
+			ID:           mgrID,
+			Phone:        "+919876543210",
+			Role:         domain.RoleManager,
+			PropertyID:   &propID,
+			Profile:      ProfileFrontDesk,
+			TokenVersion: 1,
+		}
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.Auth = authStub
+		h.AuthUserRepo = &failingTokenVersionRepo{
+			inMemoryUserStore: userStore,
+			err:               errors.New("token_version update failed"),
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/reset-credentials", nil)
+		req.Header.Set("Authorization", "Bearer "+ownerToken)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 when IncrementTokenVersion fails after revocation, got 200 body=%s", w.Body.String())
+		}
+		if len(authStub.revoked) != 1 || authStub.revoked[0] != mgrID {
+			t.Fatalf("expected RevokeUserSessions called for %s, got %+v", mgrID, authStub.revoked)
+		}
+		if userStore.users[mgrID].TokenVersion != 1 {
+			t.Fatalf("expected token_version to remain 1, got %d", userStore.users[mgrID].TokenVersion)
+		}
+	})
+}
+
+type failingTokenVersionRepo struct {
+	*inMemoryUserStore
+	err error
+}
+
+func (r *failingTokenVersionRepo) IncrementTokenVersion(_ context.Context, _ uuid.UUID) error {
+	return r.err
 }
