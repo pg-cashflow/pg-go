@@ -57,6 +57,8 @@ The table below lists all variables supported by `internal/config/validate.go` a
 | `HTTP_ADDR`                       | No                           | `:8080`              | Port and interface binding for the HTTP server.                                 |
 | `DATABASE_STATEMENT_TIMEOUT`      | No                           | `10m`                | Database connection statement timeout.                                          |
 | `WEBHOOK_TIMESTAMP_TOLERANCE_SEC` | No                           | `300`                | Gateway webhook replay protection window (seconds).                             |
+| `AUTH_API_REPLICA_COUNT`          | **Yes** in production        | `1`                  | Max concurrent API instances (including during rolling deploys). Must be `> 0` in production. |
+| `AUTH_CACHE_MODE`                 | **Yes** in production        | `local`              | `local` (single instance only) or `disabled` (required whenever `AUTH_API_REPLICA_COUNT > 1`). |
 
 ---
 

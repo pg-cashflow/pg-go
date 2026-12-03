@@ -512,6 +512,10 @@ func (h *Handlers) OwnerPutManagerCapabilities(c *gin.Context) {
 			})
 			return
 		}
+		if h.AuthUserRepo == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "auth user store unavailable"})
+			return
+		}
 		for _, cap := range body.Revoke {
 			if err := h.CapabilityStore.Revoke(c.Request.Context(), pid, managerID, cap); err != nil {
 				respondErr(c, err)
@@ -524,10 +528,11 @@ func (h *Handlers) OwnerPutManagerCapabilities(c *gin.Context) {
 				return
 			}
 		}
-		mgr.Profile = targetProfile
-		if h.AuthUserRepo != nil {
-			_ = h.AuthUserRepo.IncrementTokenVersion(c.Request.Context(), managerID)
+		if err := h.AuthUserRepo.IncrementTokenVersion(c.Request.Context(), managerID); err != nil {
+			respondErr(c, err)
+			return
 		}
+		mgr.Profile = targetProfile
 		auth.InvalidateTokenVersionCache(managerID)
 		h.publishManagerAudit(c, pid, managerID, "capabilities_updated", body)
 	}
@@ -648,7 +653,7 @@ func (h *Handlers) OwnerReactivateManager(c *gin.Context) {
 		return
 	}
 
-	if h.UserStore == nil {
+	if h.UserStore == nil || h.AuthUserRepo == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "user store unavailable"})
 		return
 	}
@@ -657,10 +662,11 @@ func (h *Handlers) OwnerReactivateManager(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "manager not found"})
 		return
 	}
-	mgr.DisabledAt = nil
-	if h.AuthUserRepo != nil {
-		_ = h.AuthUserRepo.IncrementTokenVersion(c.Request.Context(), managerID)
+	if err := h.AuthUserRepo.IncrementTokenVersion(c.Request.Context(), managerID); err != nil {
+		respondErr(c, err)
+		return
 	}
+	mgr.DisabledAt = nil
 	auth.InvalidateTokenVersionCache(managerID)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "note": "re-grant capabilities via PUT /owner/managers/:id/capabilities"})
 }
@@ -1284,7 +1290,7 @@ func (h *Handlers) OwnerRepairManager(c *gin.Context) {
 		return
 	}
 
-	if h.UserStore == nil || h.CapabilityStore == nil {
+	if h.UserStore == nil || h.CapabilityStore == nil || h.AuthUserRepo == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "service unavailable"})
 		return
 	}
@@ -1295,9 +1301,13 @@ func (h *Handlers) OwnerRepairManager(c *gin.Context) {
 	}
 
 	if mgr.IsDisabled() {
-		_ = h.CapabilityStore.RevokeAll(c.Request.Context(), pid, managerID)
-		if h.AuthUserRepo != nil {
-			_ = h.AuthUserRepo.IncrementTokenVersion(c.Request.Context(), managerID)
+		if err := h.CapabilityStore.RevokeAll(c.Request.Context(), pid, managerID); err != nil {
+			respondErr(c, err)
+			return
+		}
+		if err := h.AuthUserRepo.IncrementTokenVersion(c.Request.Context(), managerID); err != nil {
+			respondErr(c, err)
+			return
 		}
 		auth.InvalidateTokenVersionCache(managerID)
 		c.JSON(http.StatusOK, gin.H{
@@ -1317,14 +1327,21 @@ func (h *Handlers) OwnerRepairManager(c *gin.Context) {
 		}
 	}
 	targetCaps := profileCapabilities[targetProfile]
-	_ = h.CapabilityStore.RevokeAll(c.Request.Context(), pid, managerID)
+	if err := h.CapabilityStore.RevokeAll(c.Request.Context(), pid, managerID); err != nil {
+		respondErr(c, err)
+		return
+	}
 	for _, cap := range targetCaps {
-		_ = h.CapabilityStore.Grant(c.Request.Context(), pid, managerID, cap, actorID)
+		if err := h.CapabilityStore.Grant(c.Request.Context(), pid, managerID, cap, actorID); err != nil {
+			respondErr(c, err)
+			return
+		}
+	}
+	if err := h.AuthUserRepo.IncrementTokenVersion(c.Request.Context(), managerID); err != nil {
+		respondErr(c, err)
+		return
 	}
 	mgr.Profile = targetProfile
-	if h.AuthUserRepo != nil {
-		_ = h.AuthUserRepo.IncrementTokenVersion(c.Request.Context(), managerID)
-	}
 	auth.InvalidateTokenVersionCache(managerID)
 	c.JSON(http.StatusOK, gin.H{
 		"ok":           true,

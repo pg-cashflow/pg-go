@@ -725,3 +725,274 @@ type failingTokenVersionRepo struct {
 func (r *failingTokenVersionRepo) IncrementTokenVersion(_ context.Context, _ uuid.UUID) error {
 	return r.err
 }
+
+type failingCapStore struct {
+	*inMemoryCapabilityStore
+	revokeAllErr error
+	failGrantOn  int // 1-based invocation count to fail Grant; 0 = never fail
+	grantErr     error
+	grantCalls   int
+}
+
+func (s *failingCapStore) RevokeAll(ctx context.Context, pid, userID uuid.UUID) error {
+	if s.revokeAllErr != nil {
+		return s.revokeAllErr
+	}
+	return s.inMemoryCapabilityStore.RevokeAll(ctx, pid, userID)
+}
+
+func (s *failingCapStore) Grant(ctx context.Context, pid, userID uuid.UUID, cap string, grantedBy uuid.UUID) error {
+	s.grantCalls++
+	if s.failGrantOn > 0 && s.grantCalls == s.failGrantOn {
+		return s.grantErr
+	}
+	return s.inMemoryCapabilityStore.Grant(ctx, pid, userID, cap, grantedBy)
+}
+
+func TestOwnerManagerMutationFailures_FailClosed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	jwtSecret := "test-secret-with-at-least-32-characters!!"
+
+	setup := func(disabled bool) (*inMemoryUserStore, *inMemoryCapabilityStore, uuid.UUID, uuid.UUID, string) {
+		userStore := newInMemoryUserStore()
+		capStore := newInMemoryCapabilityStore()
+		propID := uuid.New()
+		ownerID := uuid.New()
+		mgrID := uuid.New()
+
+		owner := &domain.User{
+			ID:           ownerID,
+			Phone:        "+919999900001",
+			Role:         domain.RoleOwner,
+			PropertyID:   &propID,
+			TokenVersion: 1,
+		}
+		var disabledAt *time.Time
+		if disabled {
+			now := time.Now().UTC()
+			disabledAt = &now
+		}
+		mgr := &domain.User{
+			ID:           mgrID,
+			Phone:        "+919999900002",
+			Role:         domain.RoleManager,
+			PropertyID:   &propID,
+			Profile:      ProfileFrontDesk,
+			DisabledAt:   disabledAt,
+			TokenVersion: 1,
+		}
+		_ = userStore.Create(context.Background(), owner)
+		_ = userStore.Create(context.Background(), mgr)
+		_ = capStore.Grant(context.Background(), propID, mgrID, "dues.read", ownerID)
+
+		tok, err := auth.IssueToken(jwtSecret, owner)
+		if err != nil {
+			t.Fatalf("issue owner token: %v", err)
+		}
+		return userStore, capStore, propID, mgrID, tok
+	}
+
+	t.Run("Update capabilities fails on Grant", func(t *testing.T) {
+		userStore, capStore, _, mgrID, tok := setup(false)
+		fc := &failingCapStore{inMemoryCapabilityStore: capStore, failGrantOn: 1, grantErr: errors.New("grant db error")}
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.CapabilityStore = fc
+
+		req := httptest.NewRequest(http.MethodPut, "/api/owner/managers/"+mgrID.String()+"/capabilities", strings.NewReader(`{"profile":"accountant","grant":["expenses.post"]}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on Grant failure, got 200")
+		}
+		if userStore.users[mgrID].Profile != ProfileFrontDesk {
+			t.Fatalf("expected profile to remain %q on failure, got %q", ProfileFrontDesk, userStore.users[mgrID].Profile)
+		}
+	})
+
+	t.Run("Update capabilities fails on IncrementTokenVersion", func(t *testing.T) {
+		userStore, capStore, _, mgrID, tok := setup(false)
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.AuthUserRepo = &failingTokenVersionRepo{inMemoryUserStore: userStore, err: errors.New("tv error")}
+
+		req := httptest.NewRequest(http.MethodPut, "/api/owner/managers/"+mgrID.String()+"/capabilities", strings.NewReader(`{"profile":"accountant","grant":["expenses.post"]}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on IncrementTokenVersion failure, got 200")
+		}
+		if userStore.users[mgrID].Profile != ProfileFrontDesk {
+			t.Fatalf("expected profile unchanged on failure, got %q", userStore.users[mgrID].Profile)
+		}
+	})
+
+	t.Run("Reactivate manager fails on IncrementTokenVersion", func(t *testing.T) {
+		userStore, capStore, _, mgrID, tok := setup(true)
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.AuthUserRepo = &failingTokenVersionRepo{inMemoryUserStore: userStore, err: errors.New("tv error")}
+
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/reactivate", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on reactivate IncrementTokenVersion failure, got 200")
+		}
+		if !userStore.users[mgrID].IsDisabled() {
+			t.Fatalf("expected manager to remain disabled on failure")
+		}
+	})
+
+	t.Run("Repair disabled manager fails on RevokeAll", func(t *testing.T) {
+		userStore, capStore, _, mgrID, tok := setup(true)
+		fc := &failingCapStore{inMemoryCapabilityStore: capStore, revokeAllErr: errors.New("revokeAll error")}
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.CapabilityStore = fc
+
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/repair", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on disabled repair RevokeAll failure, got 200")
+		}
+	})
+
+	t.Run("Repair disabled manager fails on IncrementTokenVersion", func(t *testing.T) {
+		userStore, capStore, _, mgrID, tok := setup(true)
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.AuthUserRepo = &failingTokenVersionRepo{inMemoryUserStore: userStore, err: errors.New("tv error")}
+
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/repair", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on disabled repair IncrementTokenVersion failure, got 200")
+		}
+	})
+
+	t.Run("Repair active manager fails on RevokeAll", func(t *testing.T) {
+		userStore, capStore, _, mgrID, tok := setup(false)
+		fc := &failingCapStore{inMemoryCapabilityStore: capStore, revokeAllErr: errors.New("revokeAll error")}
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.CapabilityStore = fc
+
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/repair", strings.NewReader(`{"profile":"accountant"}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on active repair RevokeAll failure, got 200")
+		}
+		if userStore.users[mgrID].Profile != ProfileFrontDesk {
+			t.Fatalf("expected profile unchanged on failure, got %q", userStore.users[mgrID].Profile)
+		}
+	})
+
+	t.Run("Repair active manager fails on first Grant", func(t *testing.T) {
+		userStore, capStore, _, mgrID, tok := setup(false)
+		fc := &failingCapStore{inMemoryCapabilityStore: capStore, failGrantOn: 1, grantErr: errors.New("grant 1 error")}
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.CapabilityStore = fc
+
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/repair", strings.NewReader(`{"profile":"accountant"}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on active repair 1st Grant failure, got 200")
+		}
+		if userStore.users[mgrID].Profile != ProfileFrontDesk {
+			t.Fatalf("expected profile unchanged on failure, got %q", userStore.users[mgrID].Profile)
+		}
+	})
+
+	t.Run("Repair active manager fails on subsequent Grant", func(t *testing.T) {
+		userStore, capStore, _, mgrID, tok := setup(false)
+		fc := &failingCapStore{inMemoryCapabilityStore: capStore, failGrantOn: 2, grantErr: errors.New("grant 2 error")}
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.CapabilityStore = fc
+
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/repair", strings.NewReader(`{"profile":"accountant"}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on active repair 2nd Grant failure, got 200")
+		}
+		if userStore.users[mgrID].Profile != ProfileFrontDesk {
+			t.Fatalf("expected profile unchanged on failure, got %q", userStore.users[mgrID].Profile)
+		}
+	})
+
+	t.Run("Repair active manager fails on IncrementTokenVersion", func(t *testing.T) {
+		userStore, capStore, _, mgrID, tok := setup(false)
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.AuthUserRepo = &failingTokenVersionRepo{inMemoryUserStore: userStore, err: errors.New("tv error")}
+
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/repair", strings.NewReader(`{"profile":"accountant"}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on active repair IncrementTokenVersion failure, got 200")
+		}
+		if userStore.users[mgrID].Profile != ProfileFrontDesk {
+			t.Fatalf("expected profile unchanged on failure, got %q", userStore.users[mgrID].Profile)
+		}
+	})
+
+	t.Run("Deactivate manager fails on RevokeAll", func(t *testing.T) {
+		userStore, capStore, _, mgrID, tok := setup(false)
+		fc := &failingCapStore{inMemoryCapabilityStore: capStore, revokeAllErr: errors.New("revokeAll error")}
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.CapabilityStore = fc
+
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/deactivate", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on deactivate RevokeAll failure, got 200")
+		}
+		if userStore.users[mgrID].IsDisabled() {
+			t.Fatalf("expected manager to remain active when RevokeAll fails")
+		}
+	})
+
+	t.Run("Deactivate manager fails on IncrementTokenVersion", func(t *testing.T) {
+		userStore, capStore, _, mgrID, tok := setup(false)
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.AuthUserRepo = &failingTokenVersionRepo{inMemoryUserStore: userStore, err: errors.New("tv error")}
+
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/deactivate", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 on deactivate IncrementTokenVersion failure, got 200")
+		}
+		if userStore.users[mgrID].IsDisabled() {
+			t.Fatalf("expected manager to remain active when IncrementTokenVersion fails")
+		}
+	})
+}

@@ -328,11 +328,15 @@ var (
 // call-site-triggered eviction — shrinking the TTL is the wrong lever since
 // it just trades latency back in for every request, not only revoked ones.
 //
-// In multi-instance deployments, process-local memory caches do not broadcast
-// invalidations. The maximum revocation propagation latency SLA across instances
-// is strictly bounded by tokenVersionCacheTTL (30s) and tenantCacheTTL (30s),
-// and activeFamilyCacheTTL (10s). Sub-second cluster-wide revocation requires
-// single-instance routing or a distributed pub/sub bus (AUTH-01).
+// Deployment topology and revocation latency:
+//   - Single instance with AUTH_CACHE_MODE=local (AUTH_API_REPLICA_COUNT=1):
+//     positive caches bound staleness by tokenVersionCacheTTL (30s), tenantCacheTTL (30s),
+//     and activeFamilyCacheTTL (10s); local revocations evict immediately.
+//   - Multiple instances (AUTH_API_REPLICA_COUNT > 1) or AUTH_CACHE_MODE=disabled:
+//     SetPositiveAuthCachesDisabled(true) bypasses all process-local positive caches so
+//     every relevant request performs an authoritative primary-DB lookup (zero cross-instance
+//     staleness). Startup validation rejects AUTH_API_REPLICA_COUNT > 1 with local caches.
+//   - Database unavailable: all authoritative checks fail closed with HTTP 503.
 const tokenVersionCacheTTL = 30 * time.Second
 
 // InvalidateTokenVersionCache evicts the cached token version for a user so

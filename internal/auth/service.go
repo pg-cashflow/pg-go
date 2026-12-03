@@ -1031,7 +1031,7 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 			recoveredRefresh := ""
 			if len(graceKey) == 32 && len(rotatedRT.GraceCiphertext) > 0 &&
 				(rotatedRT.GraceExpiresAt == nil || !time.Now().UTC().After(*rotatedRT.GraceExpiresAt)) {
-				if pt, derr := crypto.Decrypt(graceKey, rotatedRT.GraceCiphertext); derr == nil {
+				if pt, _, derr := crypto.Decrypt(graceKey, rotatedRT.GraceCiphertext); derr == nil {
 					candidate := string(pt)
 					if HashRefreshToken(candidate) == rotatedRT.TokenHash {
 						recoveredRefresh = candidate
