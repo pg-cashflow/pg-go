@@ -17,6 +17,7 @@ This directory contains the production `systemd` service and timer definitions f
 | `pg-slot-invite-expiry` | Every 15 min | `*:05,20,35,50` | `*:05,20,35,50` | Marks open expired slot invites and releases reserved bed occupancy |
 | `pg-waitlist-offer-expiry` | Every 15 min | `*:10,25,40,55` | `*:10,25,40,55` | Expires pending waitlist offers past deadline and advances to next waiter |
 | `pg-join-pending-expiry` | Daily | 03:30 IST | `22:00 UTC` (prev) | Rejects stale pending join requests exceeding TTL |
+| `pg-backup` | Daily | 01:30 IST | `20:00 UTC` (prev) | Nightly `pg_dump` custom archive + SHA-256 manifest uploaded to Cloudflare R2 |
 
 ## Scheduler of record (systemd vs GitHub Actions)
 
@@ -63,4 +64,13 @@ The startup guard `postgres.ValidateWorkerRole` enforces:
 - The role must not own tables in the `public` schema.
 
 Set `DATABASE_WORKER_URL` in `/opt/pg-app/.env`.
+
+## Nightly Database Backups (Cloudflare R2)
+
+`pg-backup.timer` runs `deploy/systemd/backup-db.sh` nightly at 01:30 IST (`20:00 UTC`) and uploads a PostgreSQL custom-format dump plus JSON manifest to Cloudflare R2 (`rclone` by default, or `aws s3 cp` with `R2_ENDPOINT_URL`).
+
+- **Role requirement:** Never use `pgapp_app` (`NOBYPASSRLS`) for `BACKUP_DATABASE_URL`. Use a dedicated read/backup role permitted to read all rows across RLS-protected tables so tenant financial rows are not silently omitted.
+- **Client-side encryption:** Set `BACKUP_AGE_RECIPIENT` in `/opt/pg-app/backup.env` and keep the decryption key off the VPS.
+- **Restore drill:** Monthly, restore the latest archive into an isolated Neon recovery branch via `pg_restore` and verify double-entry ledger invariants before destroying the temporary branch.
+
 

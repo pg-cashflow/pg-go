@@ -1,0 +1,18 @@
+[Unit]
+Description=pg-app nightly PostgreSQL backup to Cloudflare R2
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=pgapp
+Group=pgapp
+WorkingDirectory=/opt/pg-app
+EnvironmentFile=/opt/pg-app/backup.env
+ExecStart=/usr/bin/env bash /opt/pg-app/deploy/systemd/backup-db.sh
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

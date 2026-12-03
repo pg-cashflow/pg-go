@@ -11,7 +11,11 @@ test:
 
 test-db:
 	go clean -testcache
+ifeq ($(OS),Windows_NT)
 	set REQUIRE_DB=1&& go test -count=1 ./...
+else
+	REQUIRE_DB=1 go test -count=1 ./...
+endif
 
 pg17-gate:
 	go run ./scripts/pg17gate -out pg17-release-gate-report.json
@@ -22,7 +26,11 @@ coverage:
 
 golden:
 	go clean -testcache
+ifeq ($(OS),Windows_NT)
 	set REQUIRE_DB=1&& go test -count=1 -run TestE2EMoneyLifecycle_DoubleEntryConservation ./internal/api/
+else
+	REQUIRE_DB=1 go test -count=1 -run TestE2EMoneyLifecycle_DoubleEntryConservation ./internal/api/
+endif
 
 vet:
 	go vet ./...

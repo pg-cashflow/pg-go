@@ -807,6 +807,8 @@ func (h *Handlers) MergeAuthIdentity(c *gin.Context) {
 	}
 	if err := svc.MergeIdentity(c.Request.Context(), claims.UserID, body.CurrentIDToken, body.SecondaryIDToken); err != nil {
 		switch {
+		case errors.Is(err, auth.ErrIdentityAlreadyLinked):
+			respondErr(c, clientErrWithCode(http.StatusConflict, "this sign-in method is already linked to another account", apierr.CodeAuthIdentityAlreadyLinked))
 		case errors.Is(err, auth.ErrStaleAuthToken):
 			respondErr(c, clientErrWithCode(http.StatusUnauthorized, "recent authentication required for both accounts", apierr.CodeAuthInvalidFirebaseToken))
 		case errors.Is(err, auth.ErrInvalidFirebaseToken):

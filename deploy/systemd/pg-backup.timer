@@ -1,0 +1,11 @@
+[Unit]
+Description=Run pg-app nightly PostgreSQL backup daily at 01:30 IST
+
+[Timer]
+# 01:30 IST = 20:00 UTC previous day
+OnCalendar=*-*-* 20:00:00 UTC
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target
