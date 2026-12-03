@@ -1061,12 +1061,23 @@ func (s *Service) revokeFamilyChecked(ctx context.Context, familyID uuid.UUID) e
 	return nil
 }
 
-// RevokeUserSessions revokes all stored refresh tokens for a user.
+// RevokeUserSessions revokes all stored refresh tokens for a user and invalidates
+// their active session families and token-version cache. Fails closed if refreshRepo is nil.
 func (s *Service) RevokeUserSessions(ctx context.Context, userID uuid.UUID) error {
-	InvalidateTokenVersionCache(userID)
-	if s.refreshRepo != nil {
-		return s.refreshRepo.RevokeUserTokens(ctx, userID)
+	if s.refreshRepo == nil {
+		return errors.New("auth: refresh repository not configured")
 	}
+	sessions, err := s.refreshRepo.ListActiveSessions(ctx, userID)
+	if err != nil {
+		return fmt.Errorf("auth: list active sessions for revocation: %w", err)
+	}
+	if err := s.refreshRepo.RevokeUserTokens(ctx, userID); err != nil {
+		return fmt.Errorf("auth: revoke user tokens: %w", err)
+	}
+	for _, sess := range sessions {
+		InvalidateFamily(sess.ID)
+	}
+	InvalidateTokenVersionCache(userID)
 	return nil
 }
 
@@ -1082,7 +1093,7 @@ func (s *Service) RevokeSession(ctx context.Context, plaintextToken string) erro
 	hash := HashRefreshToken(trimmed)
 	rt, err := s.refreshRepo.GetRefreshTokenByHash(ctx, hash)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, domain.ErrRefreshTokenNotFound) {
 			return nil // token genuinely unknown — already revoked or never issued
 		}
 		return fmt.Errorf("auth: revoke session lookup: %w", err) // infrastructure failure — propagate

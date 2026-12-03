@@ -216,6 +216,7 @@ func TestAuthorizationMatrix(t *testing.T) {
 	store := &mockGamificationStore{}
 	deps := Deps{
 		JWTSecret:         jwtSecret,
+		Gamification:      gamification.NewService(store, nil, nil, nil, nil),
 		GamificationStore: store,
 		KYCSvc:            verifiedKYCSvc(),
 		CapabilityStore:   &stubCapabilityStore{allActive: true},
@@ -330,6 +331,7 @@ func TestGamificationCrossPropertyIDORGuards(t *testing.T) {
 
 	deps := Deps{
 		JWTSecret:         jwtSecret,
+		Gamification:      gamification.NewService(store, nil, nil, nil, nil),
 		GamificationStore: store,
 		KYCSvc:            verifiedKYCSvc(),
 		CapabilityStore:   &stubCapabilityStore{allActive: true},

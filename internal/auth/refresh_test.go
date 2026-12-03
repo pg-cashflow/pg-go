@@ -722,3 +722,102 @@ func TestRotateRefreshToken_Vacated_GraceWindowAndPreCheck(t *testing.T) {
 		}
 	})
 }
+
+type transientRefreshRepo struct {
+	*memoryRefreshTokenRepo
+	getErr error
+}
+
+func (r *transientRefreshRepo) GetRefreshTokenByHash(ctx context.Context, hash string) (*domain.RefreshToken, error) {
+	if r.getErr != nil {
+		return nil, r.getErr
+	}
+	return r.memoryRefreshTokenRepo.GetRefreshTokenByHash(ctx, hash)
+}
+
+func TestRotateRefreshToken_PreflightNotFoundVsTransient(t *testing.T) {
+	ctx := context.Background()
+	jwtSecret := "test-secret-32-bytes-minimum-1234"
+	userRepo := &memoryUserRepo{users: make(map[uuid.UUID]*domain.User)}
+
+	t.Run("unknown token returns ErrInvalidToken", func(t *testing.T) {
+		refreshRepo := newMemoryRefreshTokenRepo()
+		svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret", jwtSecret)
+		svc.SetRefreshTokenRepo(refreshRepo)
+
+		_, _, _, err := svc.RotateRefreshToken(ctx, "unknown-plaintext-token")
+		if !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("want ErrInvalidToken for unknown token, got %v", err)
+		}
+	})
+
+	t.Run("transient lookup error does not map to ErrInvalidToken", func(t *testing.T) {
+		dbErr := errors.New("connection reset by peer")
+		refreshRepo := &transientRefreshRepo{
+			memoryRefreshTokenRepo: newMemoryRefreshTokenRepo(),
+			getErr:                 dbErr,
+		}
+		svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret", jwtSecret)
+		svc.SetRefreshTokenRepo(refreshRepo)
+
+		_, _, _, err := svc.RotateRefreshToken(ctx, "some-token")
+		if errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("transient error must not map to ErrInvalidToken, got %v", err)
+		}
+		if !errors.Is(err, dbErr) {
+			t.Fatalf("expected wrapped dbErr, got %v", err)
+		}
+	})
+}
+
+func TestRevokeUserSessions_FailClosedAndFamilyInvalidation(t *testing.T) {
+	ctx := context.Background()
+	jwtSecret := "test-secret-32-bytes-minimum-1234"
+	ResetRevokedFamilyCache()
+	t.Cleanup(ResetRevokedFamilyCache)
+
+	t.Run("nil refreshRepo fails closed", func(t *testing.T) {
+		svc := NewService(nil, &memoryUserRepo{users: make(map[uuid.UUID]*domain.User)}, nil, nil, nil, "otp-secret", jwtSecret)
+		if err := svc.RevokeUserSessions(ctx, uuid.New()); err == nil {
+			t.Fatal("expected RevokeUserSessions to fail closed when refreshRepo is nil")
+		}
+	})
+
+	t.Run("revokes tokens and invalidates active families", func(t *testing.T) {
+		refreshRepo := newMemoryRefreshTokenRepo()
+		userRepo := &memoryUserRepo{users: make(map[uuid.UUID]*domain.User)}
+		propID := uuid.New()
+		user := &domain.User{
+			ID:           uuid.New(),
+			Phone:        "+919876543210",
+			Role:         domain.RoleManager,
+			PropertyID:   &propID,
+			TokenVersion: 1,
+		}
+		_ = userRepo.Create(ctx, user)
+		svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret", jwtSecret)
+		svc.SetRefreshTokenRepo(refreshRepo)
+
+		acc1, _, err := svc.IssueSession(ctx, user)
+		if err != nil {
+			t.Fatalf("IssueSession 1: %v", err)
+		}
+		acc2, _, err := svc.IssueSession(ctx, user)
+		if err != nil {
+			t.Fatalf("IssueSession 2: %v", err)
+		}
+		c1, _ := VerifyToken(jwtSecret, acc1)
+		c2, _ := VerifyToken(jwtSecret, acc2)
+
+		if err := svc.RevokeUserSessions(ctx, user.ID); err != nil {
+			t.Fatalf("RevokeUserSessions: %v", err)
+		}
+		if !IsFamilyRevoked(*c1.FamilyID) || !IsFamilyRevoked(*c2.FamilyID) {
+			t.Fatalf("expected both session families to be invalidated in memory")
+		}
+		active, _ := refreshRepo.ListActiveSessions(ctx, user.ID)
+		if len(active) != 0 {
+			t.Fatalf("expected 0 active sessions after revocation, got %d", len(active))
+		}
+	})
+}

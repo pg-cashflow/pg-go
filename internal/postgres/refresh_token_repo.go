@@ -65,6 +65,9 @@ func (r *RefreshTokenRepo) GetRefreshTokenByHash(ctx context.Context, hash strin
 		WHERE token_hash = $1`, hash,
 	).Scan(&rt.ID, &rt.UserID, &rt.FamilyID, &rt.TokenHash, &rt.ExpiresAt, &rt.Revoked, &rt.RevokedAt, &rt.FamilyStartedAt, &rt.UserAgent, &rt.IPAddress, &rt.LastUsedAt, &rt.CreatedAt)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrRefreshTokenNotFound
+		}
 		return nil, err
 	}
 	return &rt, nil

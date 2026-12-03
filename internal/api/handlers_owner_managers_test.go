@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -569,4 +570,113 @@ func TestOwnerAuditAndRepairManagers(t *testing.T) {
 	if len(deactCaps) != 0 {
 		t.Fatalf("expected 0 caps after repairing deactivated manager, got %v", deactCaps)
 	}
+}
+
+type resetCredsAuthStub struct {
+	AuthService
+	revoked []uuid.UUID
+	err     error
+}
+
+func (s *resetCredsAuthStub) RevokeUserSessions(_ context.Context, userID uuid.UUID) error {
+	if s.err != nil {
+		return s.err
+	}
+	s.revoked = append(s.revoked, userID)
+	return nil
+}
+
+func TestOwnerResetManagerCredentials_RevokesSessionsAndRejectsOldTokens(t *testing.T) {
+	jwtSecret := "test-secret-key-with-sufficient-length-32"
+	propID := uuid.New()
+	ownerToken, _ := auth.IssueToken(jwtSecret, &domain.User{
+		ID:         uuid.New(),
+		Role:       domain.RoleOwner,
+		PropertyID: &propID,
+	})
+
+	newRouter := func(authSvc AuthService) (*gin.Engine, *inMemoryUserStore, uuid.UUID, string) {
+		userStore := newInMemoryUserStore()
+		capStore := newInMemoryCapabilityStore()
+		mgrID := uuid.New()
+		mgr := &domain.User{
+			ID:           mgrID,
+			Phone:        "+919876543210",
+			Role:         domain.RoleManager,
+			PropertyID:   &propID,
+			Profile:      ProfileFrontDesk,
+			TokenVersion: 1,
+		}
+		userStore.users[mgrID] = mgr
+		mgrToken, _ := auth.IssueAccessToken(jwtSecret, mgr)
+
+		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+		h.Auth = authSvc
+		// Authoritative manager route to verify old access token is rejected after reset
+		router.GET("/api/manager/authoritative-check",
+			auth.RequireAuthoritativeAuth(),
+			auth.RequireManagerOrOwner(jwtSecret, userStore),
+			func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) },
+		)
+		return router, userStore, mgrID, mgrToken
+	}
+
+	t.Run("nil Auth fails closed with 503 and does not increment token_version", func(t *testing.T) {
+		router, userStore, mgrID, _ := newRouter(nil)
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/reset-credentials", nil)
+		req.Header.Set("Authorization", "Bearer "+ownerToken)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 when Auth is nil, got %d body=%s", w.Code, w.Body.String())
+		}
+		if userStore.users[mgrID].TokenVersion != 1 {
+			t.Fatalf("expected token_version to remain 1, got %d", userStore.users[mgrID].TokenVersion)
+		}
+	})
+
+	t.Run("revocation failure aborts reset without incrementing token_version", func(t *testing.T) {
+		authStub := &resetCredsAuthStub{err: errors.New("revocation db failure")}
+		router, userStore, mgrID, _ := newRouter(authStub)
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/reset-credentials", nil)
+		req.Header.Set("Authorization", "Bearer "+ownerToken)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code == http.StatusOK {
+			t.Fatalf("expected non-200 when revocation fails, got %d", w.Code)
+		}
+		if userStore.users[mgrID].TokenVersion != 1 {
+			t.Fatalf("expected token_version to remain 1 on revocation failure, got %d", userStore.users[mgrID].TokenVersion)
+		}
+	})
+
+	t.Run("revokes manager sessions, bumps token_version, and rejects old access token", func(t *testing.T) {
+		authStub := &resetCredsAuthStub{}
+		router, userStore, mgrID, oldMgrToken := newRouter(authStub)
+		req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/reset-credentials", nil)
+		req.Header.Set("Authorization", "Bearer "+ownerToken)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 on reset-credentials, got %d body=%s", w.Code, w.Body.String())
+		}
+		if len(authStub.revoked) != 1 || authStub.revoked[0] != mgrID {
+			t.Fatalf("expected RevokeUserSessions called for %s, got %+v", mgrID, authStub.revoked)
+		}
+		if userStore.users[mgrID].TokenVersion != 2 {
+			t.Fatalf("expected token_version incremented to 2, got %d", userStore.users[mgrID].TokenVersion)
+		}
+
+		// Old access token must be rejected on authoritative routes
+		reqAuth := httptest.NewRequest(http.MethodGet, "/api/manager/authoritative-check", nil)
+		reqAuth.Header.Set("Authorization", "Bearer "+oldMgrToken)
+		wAuth := httptest.NewRecorder()
+		router.ServeHTTP(wAuth, reqAuth)
+		if wAuth.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for old manager token on authoritative route, got %d body=%s", wAuth.Code, wAuth.Body.String())
+		}
+	})
 }

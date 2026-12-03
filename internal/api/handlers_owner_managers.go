@@ -713,6 +713,37 @@ func (h *Handlers) OwnerResetManagerCredentials(c *gin.Context) {
 			return
 		}
 
+		revokedRows, err := tx.Query(ctx, `
+			UPDATE refresh_tokens
+			SET revoked = TRUE, revoked_at = NOW()
+			WHERE user_id = $1 AND revoked = FALSE
+			RETURNING family_id`, managerID,
+		)
+		if err != nil {
+			respondErr(c, err)
+			return
+		}
+		seenFamilies := make(map[uuid.UUID]struct{})
+		var familyIDs []uuid.UUID
+		for revokedRows.Next() {
+			var fid uuid.UUID
+			if scanErr := revokedRows.Scan(&fid); scanErr != nil {
+				revokedRows.Close()
+				respondErr(c, scanErr)
+				return
+			}
+			if _, ok := seenFamilies[fid]; !ok {
+				seenFamilies[fid] = struct{}{}
+				familyIDs = append(familyIDs, fid)
+			}
+		}
+		if rowsErr := revokedRows.Err(); rowsErr != nil {
+			revokedRows.Close()
+			respondErr(c, rowsErr)
+			return
+		}
+		revokedRows.Close()
+
 		outboxPayload, _ := json.Marshal(map[string]any{
 			"manager_id": managerID.String(),
 			"action":     "credentials_reset",
@@ -732,19 +763,26 @@ func (h *Handlers) OwnerResetManagerCredentials(c *gin.Context) {
 			return
 		}
 
+		for _, fid := range familyIDs {
+			auth.InvalidateFamily(fid)
+		}
 		auth.InvalidateTokenVersionCache(managerID)
 		h.publishManagerAudit(c, pid, managerID, "credentials_reset", nil)
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 		return
 	}
 
-	if h.AuthUserRepo == nil || h.UserStore == nil {
+	if h.Auth == nil || h.AuthUserRepo == nil || h.UserStore == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "session store unavailable"})
 		return
 	}
 	mgr, err := h.UserStore.GetByID(c.Request.Context(), managerID)
 	if err != nil || mgr == nil || mgr.Role != domain.RoleManager || mgr.PropertyID == nil || *mgr.PropertyID != pid {
 		c.JSON(http.StatusNotFound, gin.H{"error": "manager not found"})
+		return
+	}
+	if err := h.Auth.RevokeUserSessions(c.Request.Context(), managerID); err != nil {
+		respondErr(c, err)
 		return
 	}
 	if err := h.AuthUserRepo.IncrementTokenVersion(c.Request.Context(), managerID); err != nil {

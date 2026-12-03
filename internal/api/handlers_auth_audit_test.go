@@ -85,6 +85,54 @@ func TestAuthRefreshReplayEmitsStructuredAudit(t *testing.T) {
 	}
 }
 
+func TestAuthRefresh_UnknownToken401ClearsCookie_Transient503PreservesCookie(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("unknown token returns 401 and expires cookie", func(t *testing.T) {
+		h := &api.Handlers{Deps: api.Deps{Auth: &fakeAuthRefreshService{rotateErr: auth.ErrInvalidToken}}}
+		r := gin.New()
+		r.POST("/auth/refresh", h.AuthRefresh)
+
+		req := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+		req.AddCookie(&http.Cookie{Name: api.RefreshCookieName, Value: "unknown-token"})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401, got %d body=%s", w.Code, w.Body.String())
+		}
+		var cleared bool
+		for _, c := range w.Result().Cookies() {
+			if c.Name == api.RefreshCookieName && c.MaxAge < 0 {
+				cleared = true
+			}
+		}
+		if !cleared {
+			t.Fatalf("expected expired %s Set-Cookie header, got %+v", api.RefreshCookieName, w.Result().Cookies())
+		}
+	})
+
+	t.Run("transient DB error returns 503 and preserves cookie", func(t *testing.T) {
+		h := &api.Handlers{Deps: api.Deps{Auth: &fakeAuthRefreshService{rotateErr: errors.New("db connection timeout")}}}
+		r := gin.New()
+		r.POST("/auth/refresh", h.AuthRefresh)
+
+		req := httptest.NewRequest(http.MethodPost, "/auth/refresh", nil)
+		req.AddCookie(&http.Cookie{Name: api.RefreshCookieName, Value: "valid-token"})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503, got %d body=%s", w.Code, w.Body.String())
+		}
+		for _, c := range w.Result().Cookies() {
+			if c.Name == api.RefreshCookieName {
+				t.Fatalf("expected %s cookie to be preserved on 503, got Set-Cookie %+v", api.RefreshCookieName, c)
+			}
+		}
+	})
+}
+
 func TestRevokeSessionsEmitsStructuredAudit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	logs := captureSecurityAuditLog(t)
