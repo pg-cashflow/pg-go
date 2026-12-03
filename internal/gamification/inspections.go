@@ -66,11 +66,16 @@ func (s *Service) SubmitInspection(ctx context.Context, insp *domain.Inspection)
 }
 
 // DisputeInspectionItem allows tenant to dispute a failed item within 48h.
-func (s *Service) DisputeInspectionItem(ctx context.Context, itemID uuid.UUID, tenantID uuid.UUID, disputeNote string) error {
-	// Find inspection item
-	inspItem, insp, err := s.findInspectionItem(ctx, itemID)
+func (s *Service) DisputeInspectionItem(ctx context.Context, propertyID uuid.UUID, tenantID uuid.UUID, tenantRoomID *uuid.UUID, itemID uuid.UUID, disputeNote string) error {
+	inspItem, insp, err := s.store.GetInspectionItem(ctx, itemID)
 	if err != nil {
 		return err
+	}
+	if insp.PropertyID != propertyID {
+		return domain.ErrNotFound
+	}
+	if insp.RoomID != nil && (tenantRoomID == nil || *insp.RoomID != *tenantRoomID) {
+		return domain.ErrForbidden
 	}
 
 	// Verify 48-hour dispute window
@@ -82,7 +87,7 @@ func (s *Service) DisputeInspectionItem(ctx context.Context, itemID uuid.UUID, t
 		return errors.New("cannot dispute a passed item")
 	}
 
-	if err := s.store.DisputeInspectionItem(ctx, itemID, disputeNote); err != nil {
+	if err := s.store.DisputeInspectionItem(ctx, propertyID, itemID, disputeNote); err != nil {
 		return err
 	}
 
@@ -199,9 +204,4 @@ func (s *Service) getTenantsInRoom(ctx context.Context, roomID uuid.UUID) ([]dom
 	_ = allTenants
 	// Query tenants matching room_id
 	return nil, nil // Handled via tenant repo queries in handlers
-}
-
-func (s *Service) findInspectionItem(ctx context.Context, itemID uuid.UUID) (*domain.InspectionItem, *domain.Inspection, error) {
-	// Simple lookup via query
-	return &domain.InspectionItem{ID: itemID}, &domain.Inspection{InspectedAt: s.now().UTC()}, nil
 }

@@ -812,7 +812,7 @@ func TestOwnerCalendar_TokenAndFeedGeneration(t *testing.T) {
 	}
 
 	// 7. Security Check: Access feed with validly signed but unrecorded token -> 401 Unauthorized
-	unrecordedTok := generateCalendarToken(propID, jwtSecret, time.Now().UTC().Add(80*24*time.Hour))
+	unrecordedTok := generateCalendarToken(propID, deriveCalendarFeedSecret(jwtSecret), time.Now().UTC().Add(20*24*time.Hour))
 	reqFeedUnrecorded := httptest.NewRequest(http.MethodGet, "/api/owner/calendar.ics?token="+unrecordedTok, nil)
 	wFeedUnrecorded := httptest.NewRecorder()
 	r.ServeHTTP(wFeedUnrecorded, reqFeedUnrecorded)

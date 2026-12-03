@@ -810,15 +810,48 @@ func (r *GamificationRepo) GetInspectionByID(ctx context.Context, id uuid.UUID) 
 	return &insp, nil
 }
 
-func (r *GamificationRepo) DisputeInspectionItem(ctx context.Context, itemID uuid.UUID, disputeNote string) error {
+func (r *GamificationRepo) GetInspectionItem(ctx context.Context, itemID uuid.UUID) (*domain.InspectionItem, *domain.Inspection, error) {
+	var it domain.InspectionItem
+	var insp domain.Inspection
+	err := r.pool.QueryRow(ctx, `
+		SELECT ii.id, ii.inspection_id, ii.item_key, ii.description, ii.passed, ii.has_photo, ii.notes,
+		       ii.disputed_at, ii.dispute_note, ii.resolved_at, ii.resolved_by, ii.resolution_status,
+		       i.id, i.property_id, i.inspection_type, i.room_id, i.floor_id, i.inspector_user_id, i.score_percent, i.passed, i.inspected_at, i.created_at
+		FROM inspection_items ii
+		JOIN inspections i ON i.id = ii.inspection_id
+		WHERE ii.id = $1`,
+		itemID,
+	).Scan(
+		&it.ID, &it.InspectionID, &it.ItemKey, &it.Description, &it.Passed, &it.HasPhoto, &it.Notes,
+		&it.DisputedAt, &it.DisputeNote, &it.ResolvedAt, &it.ResolvedBy, &it.ResolutionStatus,
+		&insp.ID, &insp.PropertyID, &insp.InspectionType, &insp.RoomID, &insp.FloorID, &insp.InspectorUserID, &insp.ScorePercent, &insp.Passed, &insp.InspectedAt, &insp.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, domain.ErrNotFound
+		}
+		return nil, nil, err
+	}
+	return &it, &insp, nil
+}
+
+func (r *GamificationRepo) DisputeInspectionItem(ctx context.Context, propertyID uuid.UUID, itemID uuid.UUID, disputeNote string) error {
 	now := time.Now().UTC()
-	_, err := r.pool.Exec(ctx, `
+	tag, err := r.pool.Exec(ctx, `
 		UPDATE inspection_items
 		SET disputed_at = $2, dispute_note = $3, resolution_status = 'disputed'
-		WHERE id = $1 AND resolution_status = 'none'`,
-		itemID, now, disputeNote,
+		WHERE id = $1
+		  AND resolution_status = 'none'
+		  AND inspection_id IN (SELECT id FROM inspections WHERE property_id = $4)`,
+		itemID, now, disputeNote, propertyID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
 }
 
 func (r *GamificationRepo) ResolveInspectionItem(ctx context.Context, propertyID uuid.UUID, itemID uuid.UUID, resolvedBy uuid.UUID, status string) error {
@@ -1008,15 +1041,21 @@ func (r *GamificationRepo) GetHazardByID(ctx context.Context, id uuid.UUID) (*do
 	return &h, nil
 }
 
-func (r *GamificationRepo) ResolveHazard(ctx context.Context, id uuid.UUID, resolvedBy uuid.UUID, status string) error {
+func (r *GamificationRepo) ResolveHazard(ctx context.Context, propertyID uuid.UUID, id uuid.UUID, resolvedBy uuid.UUID, status string) error {
 	now := time.Now().UTC()
-	_, err := r.pool.Exec(ctx, `
+	tag, err := r.pool.Exec(ctx, `
 		UPDATE hazards
 		SET status=$2, resolved_at=$3, resolved_by=$4, points_awarded=true
-		WHERE id=$1`,
-		id, status, now, resolvedBy,
+		WHERE id=$1 AND property_id=$5`,
+		id, status, now, resolvedBy, propertyID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
 }
 
 // 7. Meter Readings

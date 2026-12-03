@@ -12,7 +12,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"testing"
 	"time"
+
+	"github.com/gin-gonic/gin"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -59,6 +62,9 @@ type Server struct {
 
 // Build constructs pools, services, and the Gin router for cmd/server.
 func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
+	if gin.Mode() == gin.TestMode && !testing.Testing() {
+		return nil, fmt.Errorf("startup refused: gin.TestMode is prohibited outside test binaries")
+	}
 	logger := slog.Default()
 
 	maintPool, err := postgres.NewPool(ctx, cfg.DatabaseMaintURL)

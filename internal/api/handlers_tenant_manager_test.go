@@ -76,9 +76,32 @@ func (s *t4cGamificationStore) GetInspectionByID(_ context.Context, id uuid.UUID
 	return nil, domain.ErrNotFound
 }
 
-func (s *t4cGamificationStore) DisputeInspectionItem(_ context.Context, itemID uuid.UUID, disputeNote string) error {
-	s.disputes[itemID] = disputeNote
-	return nil
+func (s *t4cGamificationStore) GetInspectionItem(_ context.Context, itemID uuid.UUID) (*domain.InspectionItem, *domain.Inspection, error) {
+	for i := range s.inspections {
+		insp := s.inspections[i]
+		for j := range insp.Items {
+			if insp.Items[j].ID == itemID {
+				it := insp.Items[j]
+				return &it, &insp, nil
+			}
+		}
+	}
+	return nil, nil, domain.ErrNotFound
+}
+
+func (s *t4cGamificationStore) DisputeInspectionItem(_ context.Context, propertyID uuid.UUID, itemID uuid.UUID, disputeNote string) error {
+	for _, insp := range s.inspections {
+		if insp.PropertyID != propertyID {
+			continue
+		}
+		for _, it := range insp.Items {
+			if it.ID == itemID {
+				s.disputes[itemID] = disputeNote
+				return nil
+			}
+		}
+	}
+	return domain.ErrNotFound
 }
 
 func (s *t4cGamificationStore) ResolveInspectionItem(_ context.Context, _ uuid.UUID, itemID uuid.UUID, _ uuid.UUID, status string) error {

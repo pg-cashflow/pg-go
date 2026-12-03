@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -117,6 +118,24 @@ func RequireOwnerOrManagerOrTenant(jwtSecret string, users UserLookup) gin.Handl
 	}
 }
 
+// RequireAuthenticatedRole validates the Bearer JWT and accepts any
+// authenticated application role (owner, manager, tenant, platform_ops).
+func RequireAuthenticatedRole(jwtSecret string, users UserLookup) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claims, ok := authenticate(c, jwtSecret, users)
+		if !ok {
+			return
+		}
+		switch claims.Role {
+		case domain.RoleOwner, domain.RoleManager, domain.RoleTenant, domain.RolePlatformOps:
+			c.Set(ContextClaimsKey, claims)
+			c.Next()
+		default:
+			apierr.Abort(c, http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden)
+		}
+	}
+}
+
 // RequireActiveTenantIfTenant enforces live tenant.CanSignIn() on shared
 // owner/manager/tenant routes when the caller is a tenant, ensuring vacated
 // tenants cannot access /api/search, /api/notifications, /api/me/preferences,
@@ -129,7 +148,7 @@ func RequireActiveTenantIfTenant(tenantRepo TenantRepository) gin.HandlerFunc {
 			return
 		}
 		if tenantRepo == nil {
-			if gin.Mode() == gin.TestMode {
+			if gin.Mode() == gin.TestMode && testing.Testing() {
 				c.Next()
 				return
 			}
@@ -620,7 +639,7 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 	}
 
 	if users == nil {
-		if gin.Mode() == gin.TestMode {
+		if gin.Mode() == gin.TestMode && testing.Testing() {
 			return true
 		}
 		slog.Error("ALERT: sessionStillValid invoked with nil UserRepository in non-test mode")

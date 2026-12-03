@@ -147,7 +147,15 @@ func (h *Handlers) TenantDisputeInspectionItem(c *gin.Context) {
 		return
 	}
 
-	if err := h.Gamification.DisputeInspectionItem(c.Request.Context(), itemID, tenant.ID, body.DisputeNote); err != nil {
+	if err := h.Gamification.DisputeInspectionItem(c.Request.Context(), tenant.PropertyID, tenant.ID, tenant.RoomID, itemID, body.DisputeNote); err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			respondErr(c, gamificationClientErr(http.StatusNotFound, err))
+			return
+		}
+		if errors.Is(err, domain.ErrForbidden) {
+			respondErr(c, gamificationClientErr(http.StatusForbidden, err))
+			return
+		}
 		respondErr(c, gamificationClientErr(http.StatusBadRequest, err))
 		return
 	}
@@ -761,9 +769,13 @@ func (h *Handlers) ManagerListHazards(c *gin.Context) {
 }
 
 func (h *Handlers) ManagerResolveHazard(c *gin.Context) {
+	pid, ok := propertyIDFromClaims(c)
+	if !ok {
+		return
+	}
 	claims, _ := auth.ClaimsFromContext(c)
-	if claims.PropertyID == nil {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "no property scope"})
+	if h.Gamification == nil || h.GamificationStore == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gamification service unavailable"})
 		return
 	}
 	hazardID, ok := ParseUUIDParam(c, "id")
@@ -771,12 +783,10 @@ func (h *Handlers) ManagerResolveHazard(c *gin.Context) {
 		return
 	}
 
-	if h.GamificationStore != nil {
-		hz, err := h.GamificationStore.GetHazardByID(c.Request.Context(), hazardID)
-		if err != nil || hz == nil || hz.PropertyID != *claims.PropertyID {
-			c.JSON(http.StatusNotFound, gin.H{"error": "hazard not found"})
-			return
-		}
+	hz, err := h.GamificationStore.GetHazardByID(c.Request.Context(), hazardID)
+	if err != nil || hz == nil || hz.PropertyID != pid {
+		c.JSON(http.StatusNotFound, gin.H{"error": "hazard not found"})
+		return
 	}
 
 	var body struct {
@@ -785,8 +795,12 @@ func (h *Handlers) ManagerResolveHazard(c *gin.Context) {
 	if err := c.ShouldBindJSON(&body); err != nil || body.Status == "" {
 		body.Status = "resolved"
 	}
+	if body.Status != "resolved" && body.Status != "rejected" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "status must be 'resolved' or 'rejected'"})
+		return
+	}
 
-	if err := h.Gamification.ResolveHazard(c.Request.Context(), hazardID, claims.UserID, body.Status); err != nil {
+	if err := h.Gamification.ResolveHazard(c.Request.Context(), pid, hazardID, claims.UserID, body.Status); err != nil {
 		respondErr(c, gamificationClientErr(http.StatusBadRequest, err))
 		return
 	}

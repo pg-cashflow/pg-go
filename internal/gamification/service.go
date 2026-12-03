@@ -93,7 +93,8 @@ type Store interface {
 	CreateInspection(ctx context.Context, insp *domain.Inspection) error
 	ListInspections(ctx context.Context, propertyID uuid.UUID, roomID *uuid.UUID, floorID *uuid.UUID, limit int) ([]domain.Inspection, error)
 	GetInspectionByID(ctx context.Context, id uuid.UUID) (*domain.Inspection, error)
-	DisputeInspectionItem(ctx context.Context, itemID uuid.UUID, disputeNote string) error
+	GetInspectionItem(ctx context.Context, itemID uuid.UUID) (*domain.InspectionItem, *domain.Inspection, error)
+	DisputeInspectionItem(ctx context.Context, propertyID uuid.UUID, itemID uuid.UUID, disputeNote string) error
 	ResolveInspectionItem(ctx context.Context, propertyID uuid.UUID, itemID uuid.UUID, resolvedBy uuid.UUID, status string) error
 	GetFloorCleanlinessAverage(ctx context.Context, floorID uuid.UUID, monthYear string) (float64, error)
 	CreateVendorInspection(ctx context.Context, vi *domain.VendorInspection) error
@@ -107,7 +108,7 @@ type Store interface {
 	CreateHazard(ctx context.Context, h *domain.HazardReport) error
 	ListHazards(ctx context.Context, propertyID uuid.UUID, status string) ([]domain.HazardReport, error)
 	GetHazardByID(ctx context.Context, id uuid.UUID) (*domain.HazardReport, error)
-	ResolveHazard(ctx context.Context, id uuid.UUID, resolvedBy uuid.UUID, status string) error
+	ResolveHazard(ctx context.Context, propertyID uuid.UUID, id uuid.UUID, resolvedBy uuid.UUID, status string) error
 
 	// Meter Readings
 	GetLatestMeterReading(ctx context.Context, propertyID uuid.UUID, roomID *uuid.UUID, floorID *uuid.UUID, kind string) (*domain.MeterReading, error)

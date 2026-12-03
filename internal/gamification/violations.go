@@ -2,6 +2,7 @@ package gamification
 
 import (
 	"context"
+	"errors"
 
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/domain"
@@ -121,13 +122,19 @@ func (s *Service) ReportHazard(ctx context.Context, tenantID uuid.UUID, category
 }
 
 // ResolveHazard marks a hazard resolved and awards HAZARD_REPORT (25 points) to the anonymous reporter.
-func (s *Service) ResolveHazard(ctx context.Context, hazardID uuid.UUID, resolvedBy uuid.UUID, status string) error {
+func (s *Service) ResolveHazard(ctx context.Context, propertyID uuid.UUID, hazardID uuid.UUID, resolvedBy uuid.UUID, status string) error {
+	if status != "resolved" && status != "rejected" {
+		return errors.New("hazard resolution status must be 'resolved' or 'rejected'")
+	}
 	h, err := s.store.GetHazardByID(ctx, hazardID)
 	if err != nil {
 		return err
 	}
+	if h.PropertyID != propertyID {
+		return domain.ErrNotFound
+	}
 
-	if err := s.store.ResolveHazard(ctx, hazardID, resolvedBy, status); err != nil {
+	if err := s.store.ResolveHazard(ctx, propertyID, hazardID, resolvedBy, status); err != nil {
 		return err
 	}
 

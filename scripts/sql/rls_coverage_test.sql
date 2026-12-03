@@ -78,25 +78,12 @@ END $$;
 
 -- 3. RLS Ratchet: Verify No Unregistered Property-Scoped Tables Lack RLS
 -- Note: 42 tables previously in this register have RLS + FORCE RLS declared in
--- migrations 094, 127, and 128 and were removed from the exemption list during
--- static audit (AUTH-01). Live Neon catalog verification is still required.
--- The 12 tables below remain in the debt register without declared RLS:
+-- migrations 094, 127, and 128, and the 11 property-scoped tables in migration 149.
+-- Only 'users' (mixed/global user scope with optional property_id) remains below:
 DO $$
 DECLARE
     r RECORD;
     debt_register text[] := ARRAY[
-        -- Direct property-scoped operational/gamification/search tables (no RLS migration yet):
-        'hazards',
-        'import_logs',
-        'join_requests',
-        'meal_rsvps',
-        'menu_polls',
-        'point_rules',
-        'property_gamification_settings',
-        'rewards_catalog',
-        'search_documents',
-        'vendor_inspections',
-        'violations',
         -- Identity table (mixed/global user scope with property_id):
         'users'
     ];

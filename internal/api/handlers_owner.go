@@ -59,10 +59,8 @@ func (h *Handlers) ListProperties(c *gin.Context) {
 		isMatch := false
 		if claims.PropertyID != nil && p.ID == *claims.PropertyID {
 			isMatch = true
-		} else if phone != "" && p.OwnerPhone == phone {
-			isMatch = true
-		} else if email != "" && strings.EqualFold(p.OwnerEmail, email) {
-			isMatch = true
+		} else {
+			isMatch = isPropertyOwner(c.Request.Context(), h.PropertyStore, p, claims.UserID, phone, email)
 		}
 		if isMatch {
 			p.UPIVPA = "" // never expose in API
@@ -265,6 +263,11 @@ func (h *Handlers) CreateProperty(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "create property failed"})
 		return
 	}
+	if ownerAdder, ok := h.PropertyStore.(interface {
+		AddOwner(ctx context.Context, propertyID, userID uuid.UUID) error
+	}); ok {
+		_ = ownerAdder.AddOwner(c.Request.Context(), prop.ID, claims.UserID)
+	}
 
 	floorsCreated, roomsCreated, _ := generateFloorsAndRooms(
 		c.Request.Context(),
@@ -321,10 +324,8 @@ func (h *Handlers) OwnerSwitchProperty(c *gin.Context) {
 	authorized := false
 	if claims.PropertyID != nil && *claims.PropertyID == targetID {
 		authorized = true
-	} else if userPhone != "" && prop.OwnerPhone == userPhone {
-		authorized = true
-	} else if userEmail != "" && strings.EqualFold(prop.OwnerEmail, userEmail) {
-		authorized = true
+	} else {
+		authorized = isPropertyOwner(c.Request.Context(), h.PropertyStore, *prop, claims.UserID, userPhone, userEmail)
 	}
 
 	if !authorized {
@@ -407,12 +408,7 @@ func (h *Handlers) ResolveOwnerPropertyScope() gin.HandlerFunc {
 			}
 		}
 
-		authorized := false
-		if userPhone != "" && prop.OwnerPhone == userPhone {
-			authorized = true
-		} else if userEmail != "" && strings.EqualFold(prop.OwnerEmail, userEmail) {
-			authorized = true
-		}
+		authorized := isPropertyOwner(c.Request.Context(), h.PropertyStore, *prop, claims.UserID, userPhone, userEmail)
 
 		if !authorized {
 			apierr.RespondClientErr(c, http.StatusForbidden, "forbidden: property not owned by user", apierr.CodeAuthForbidden)
@@ -423,4 +419,25 @@ func (h *Handlers) ResolveOwnerPropertyScope() gin.HandlerFunc {
 		c.Request = c.Request.WithContext(requestscope.WithPropertyID(c.Request.Context(), targetID))
 		c.Next()
 	}
+}
+
+// isPropertyOwner checks explicit property_owners membership first, then falls back to normalized contact matching.
+func isPropertyOwner(ctx context.Context, store PropertyStore, prop domain.Property, userID uuid.UUID, userPhone, userEmail string) bool {
+	if store != nil {
+		if checker, ok := store.(interface {
+			IsOwner(ctx context.Context, propertyID, userID uuid.UUID) (bool, error)
+		}); ok {
+			if owned, err := checker.IsOwner(ctx, prop.ID, userID); err == nil && owned {
+				return true
+			}
+		}
+	}
+	normUserPhone := auth.NormalizePhone(userPhone)
+	normPropPhone := auth.NormalizePhone(prop.OwnerPhone)
+	if normUserPhone != "" && normPropPhone != "" && normUserPhone == normPropPhone {
+		return true
+	}
+	cleanUserEmail := strings.TrimSpace(userEmail)
+	cleanPropEmail := strings.TrimSpace(prop.OwnerEmail)
+	return cleanUserEmail != "" && cleanPropEmail != "" && strings.EqualFold(cleanPropEmail, cleanUserEmail)
 }

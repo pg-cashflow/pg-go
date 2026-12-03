@@ -851,9 +851,24 @@ func escapeICalText(s string) string {
 	return s
 }
 
+// calendarFeedSecret returns the dedicated calendar feed secret, or derives a
+// domain-separated key from JWTSecret so raw JWT signing keys are never reused directly.
+func (h *Handlers) calendarFeedSecret() string {
+	if s := strings.TrimSpace(h.CalendarFeedSecret); s != "" {
+		return s
+	}
+	return deriveCalendarFeedSecret(h.JWTSecret)
+}
+
+func deriveCalendarFeedSecret(jwtSecret string) string {
+	mac := hmac.New(sha256.New, []byte(jwtSecret))
+	mac.Write([]byte("pg-cashflow:calendar-feed:v1"))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 // Generate calendar token scoped to property with optional expiration
 func generateCalendarToken(propertyID uuid.UUID, secret string, expiresAt ...time.Time) string {
-	exp := time.Now().UTC().Add(90 * 24 * time.Hour).Unix()
+	exp := time.Now().UTC().Add(30 * 24 * time.Hour).Unix()
 	if len(expiresAt) > 0 && !expiresAt[0].IsZero() {
 		exp = expiresAt[0].UTC().Unix()
 	}
@@ -896,10 +911,10 @@ func (h *Handlers) OwnerGetCalendarToken(c *gin.Context) {
 		return
 	}
 
-	tok := generateCalendarToken(pid, h.JWTSecret)
+	tok := generateCalendarToken(pid, h.calendarFeedSecret())
 	hash := sha256.Sum256([]byte(tok))
 	tokenHash := hex.EncodeToString(hash[:])
-	expiresAt := time.Now().UTC().Add(90 * 24 * time.Hour)
+	expiresAt := time.Now().UTC().Add(30 * 24 * time.Hour)
 
 	if h.CalendarTokenStore != nil {
 		if err := h.CalendarTokenStore.InsertToken(c.Request.Context(), pid, tokenHash, expiresAt); err != nil {
@@ -940,7 +955,7 @@ func (h *Handlers) OwnerCalendarICS(c *gin.Context) {
 		return
 	}
 
-	propID, ok := verifyCalendarToken(token, h.JWTSecret)
+	propID, ok := verifyCalendarToken(token, h.calendarFeedSecret())
 	if !ok {
 		c.String(http.StatusUnauthorized, "invalid calendar token")
 		return

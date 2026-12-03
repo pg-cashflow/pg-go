@@ -223,6 +223,23 @@ func (r *PropertyRepo) UpsertSettings(ctx context.Context, s *domain.PropertySet
 	return err
 }
 
+func (r *PropertyRepo) IsOwner(ctx context.Context, propertyID, userID uuid.UUID) (bool, error) {
+	var exists bool
+	err := r.db.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM property_owners WHERE property_id=$1 AND user_id=$2)`,
+		propertyID, userID,
+	).Scan(&exists)
+	return exists, err
+}
+
+func (r *PropertyRepo) AddOwner(ctx context.Context, propertyID, userID uuid.UUID) error {
+	_, err := r.db.Exec(ctx,
+		`INSERT INTO property_owners (property_id, user_id) VALUES ($1, $2) ON CONFLICT (property_id, user_id) DO NOTHING`,
+		propertyID, userID,
+	)
+	return err
+}
+
 func scanProperty(row pgx.Row) (*domain.Property, error) {
 	var p domain.Property
 	err := row.Scan(&p.ID, &p.Name, &p.Address, &p.OwnerPhone, &p.UPIVPA, &p.OwnerName, &p.OwnerEmail, &p.InviteCode, &p.PaymentMode, &p.CreatedAt)

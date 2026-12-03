@@ -28,7 +28,8 @@ import (
 
 // Deps aggregates services and stores for HTTP handlers.
 type Deps struct {
-	JWTSecret string
+	JWTSecret          string
+	CalendarFeedSecret string
 
 	Auth      AuthService
 	MagicLink MagicLinkService

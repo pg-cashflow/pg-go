@@ -1186,3 +1186,148 @@ func TestCalculateWaterRUBS_ErrorAndAllocationCases(t *testing.T) {
 		}
 	})
 }
+
+type f1f2MemStore struct {
+	Store
+	items         map[uuid.UUID]domain.InspectionItem
+	inspections   map[uuid.UUID]domain.Inspection
+	hazards       map[uuid.UUID]domain.HazardReport
+	disputedItems map[uuid.UUID]string
+	resolvedHaz   map[uuid.UUID]string
+}
+
+func newF1F2MemStore() *f1f2MemStore {
+	return &f1f2MemStore{
+		items:         make(map[uuid.UUID]domain.InspectionItem),
+		inspections:   make(map[uuid.UUID]domain.Inspection),
+		hazards:       make(map[uuid.UUID]domain.HazardReport),
+		disputedItems: make(map[uuid.UUID]string),
+		resolvedHaz:   make(map[uuid.UUID]string),
+	}
+}
+
+func (m *f1f2MemStore) GetInspectionItem(_ context.Context, itemID uuid.UUID) (*domain.InspectionItem, *domain.Inspection, error) {
+	it, ok := m.items[itemID]
+	if !ok {
+		return nil, nil, domain.ErrNotFound
+	}
+	insp, ok := m.inspections[it.InspectionID]
+	if !ok {
+		return nil, nil, domain.ErrNotFound
+	}
+	return &it, &insp, nil
+}
+
+func (m *f1f2MemStore) DisputeInspectionItem(_ context.Context, propertyID uuid.UUID, itemID uuid.UUID, disputeNote string) error {
+	it, ok := m.items[itemID]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	insp, ok := m.inspections[it.InspectionID]
+	if !ok || insp.PropertyID != propertyID {
+		return domain.ErrNotFound
+	}
+	m.disputedItems[itemID] = disputeNote
+	return nil
+}
+
+func (m *f1f2MemStore) GetHazardByID(_ context.Context, id uuid.UUID) (*domain.HazardReport, error) {
+	hz, ok := m.hazards[id]
+	if !ok {
+		return nil, domain.ErrNotFound
+	}
+	return &hz, nil
+}
+
+func (m *f1f2MemStore) ResolveHazard(_ context.Context, propertyID uuid.UUID, id uuid.UUID, _ uuid.UUID, status string) error {
+	hz, ok := m.hazards[id]
+	if !ok || hz.PropertyID != propertyID {
+		return domain.ErrNotFound
+	}
+	m.resolvedHaz[id] = status
+	return nil
+}
+
+func TestDisputeInspectionItem_SecurityAndWindow(t *testing.T) {
+	ctx := context.Background()
+	propA := uuid.New()
+	propB := uuid.New()
+	roomA := uuid.New()
+	roomB := uuid.New()
+	tenantID := uuid.New()
+
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	inspRecent := uuid.New()
+	inspExpired := uuid.New()
+	itemFailed := uuid.New()
+	itemPassed := uuid.New()
+	itemExpired := uuid.New()
+
+	store := newF1F2MemStore()
+	store.inspections[inspRecent] = domain.Inspection{
+		ID:          inspRecent,
+		PropertyID:  propA,
+		RoomID:      &roomA,
+		InspectedAt: now.Add(-12 * time.Hour),
+	}
+	store.inspections[inspExpired] = domain.Inspection{
+		ID:          inspExpired,
+		PropertyID:  propA,
+		RoomID:      &roomA,
+		InspectedAt: now.Add(-49 * time.Hour),
+	}
+	store.items[itemFailed] = domain.InspectionItem{ID: itemFailed, InspectionID: inspRecent, Passed: false}
+	store.items[itemPassed] = domain.InspectionItem{ID: itemPassed, InspectionID: inspRecent, Passed: true}
+	store.items[itemExpired] = domain.InspectionItem{ID: itemExpired, InspectionID: inspExpired, Passed: false}
+
+	svc := NewService(store, &memTenantRepo{}, &noopDueWriter{}, &noopPublisher{}, NewBlobStore())
+	svc.now = func() time.Time { return now }
+
+	if err := svc.DisputeInspectionItem(ctx, propB, tenantID, &roomA, itemFailed, "cross-prop"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-property dispute, got %v", err)
+	}
+	if err := svc.DisputeInspectionItem(ctx, propA, tenantID, &roomB, itemFailed, "cross-room"); !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for cross-room dispute, got %v", err)
+	}
+	if err := svc.DisputeInspectionItem(ctx, propA, tenantID, &roomA, itemPassed, "passed-item"); err == nil {
+		t.Fatal("expected error for disputing passed item, got nil")
+	}
+	if err := svc.DisputeInspectionItem(ctx, propA, tenantID, &roomA, itemExpired, "too-late"); !errors.Is(err, ErrDisputeWindowExpired) {
+		t.Fatalf("expected ErrDisputeWindowExpired, got %v", err)
+	}
+	if err := svc.DisputeInspectionItem(ctx, propA, tenantID, &roomA, itemFailed, "valid note"); err != nil {
+		t.Fatalf("expected valid dispute to succeed, got %v", err)
+	}
+	if store.disputedItems[itemFailed] != "valid note" {
+		t.Fatalf("expected dispute note stored, got %q", store.disputedItems[itemFailed])
+	}
+}
+
+func TestResolveHazard_SecurityAndStatus(t *testing.T) {
+	ctx := context.Background()
+	propA := uuid.New()
+	propB := uuid.New()
+	hzID := uuid.New()
+	resolver := uuid.New()
+
+	store := newF1F2MemStore()
+	store.hazards[hzID] = domain.HazardReport{
+		ID:            hzID,
+		PropertyID:    propA,
+		PointsAwarded: true,
+	}
+	svc := NewService(store, &memTenantRepo{}, &noopDueWriter{}, &noopPublisher{}, NewBlobStore())
+
+	if err := svc.ResolveHazard(ctx, propA, hzID, resolver, "arbitrary_status"); err == nil {
+		t.Fatal("expected error for invalid hazard status, got nil")
+	}
+	if err := svc.ResolveHazard(ctx, propB, hzID, resolver, "resolved"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for cross-property hazard resolution, got %v", err)
+	}
+	if err := svc.ResolveHazard(ctx, propA, hzID, resolver, "rejected"); err != nil {
+		t.Fatalf("expected valid hazard resolution to succeed, got %v", err)
+	}
+	if store.resolvedHaz[hzID] != "rejected" {
+		t.Fatalf("expected hazard status 'rejected', got %q", store.resolvedHaz[hzID])
+	}
+}

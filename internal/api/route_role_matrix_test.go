@@ -95,7 +95,7 @@ func classifyRoute(path string) (routeClass, bool) {
 	// CONTRACT.md grants these to "any authenticated role", so it is included.
 	case path == "/api/auth/revoke-sessions", path == "/api/auth/sessions", path == "/api/auth/sessions/:id",
 		path == "/api/auth/identities", path == "/api/auth/identities/link", path == "/api/auth/identities/merge":
-		return routeClass{allowed: allow(callerOwner, callerManager, callerTenant, callerPendingJoin)}, true
+		return routeClass{allowed: allow(callerOwner, callerManager, callerTenant, callerPendingJoin, callerPlatformOps)}, true
 	case path == "/api/join/me", path == "/api/join",
 		path == "/api/join/waitlist", path == "/api/join/waitlist/accept":
 		return routeClass{allowed: allow(callerPendingJoin)}, true
@@ -115,7 +115,7 @@ func classifyRoute(path string) (routeClass, bool) {
 		return routeClass{allowed: allow(callerTenant)}, true
 	case path == "/api/search", path == "/api/notifications",
 		strings.HasPrefix(path, "/api/notifications/"), strings.HasPrefix(path, "/api/me/preferences"):
-		return routeClass{allowed: allow(callerOwner, callerManager, callerTenant, callerPendingJoin)}, true
+		return routeClass{allowed: allow(callerOwner, callerManager, callerTenant, callerPendingJoin, callerPlatformOps)}, true
 	}
 	return routeClass{}, false
 }
