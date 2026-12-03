@@ -45,9 +45,14 @@ func TestOwnerRevokeSlotInvite_CrossPropertyIDOR(t *testing.T) {
 
 	router := NewRouter(Deps{
 		JWTSecret: secret,
-		PropertyStore: &scopeTestPropertyStore{props: map[uuid.UUID]*domain.Property{
-			propA: {ID: propA, OwnerPhone: owner.Phone},
-		}},
+		PropertyStore: &scopeTestPropertyStore{
+			props: map[uuid.UUID]*domain.Property{
+				propA: {ID: propA, OwnerPhone: owner.Phone},
+			},
+			owners: map[uuid.UUID]map[uuid.UUID]bool{
+				propA: {owner.ID: true},
+			},
+		},
 		UserStore: &scopeTestUserStore{users: map[uuid.UUID]*domain.User{owner.ID: owner}},
 		SlotInvites: &stubSlotInviteService{
 			revoke: func(_ context.Context, propertyID, id, _ uuid.UUID) (*domain.SlotInvite, error) {

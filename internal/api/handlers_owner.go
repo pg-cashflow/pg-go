@@ -25,28 +25,16 @@ func (h *Handlers) ListProperties(c *gin.Context) {
 		apierr.RespondClientErr(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
 		return
 	}
-	var phone, email string
-	if h.UserStore != nil {
-		if u, err := h.UserStore.GetByID(c.Request.Context(), claims.UserID); err == nil && u != nil {
-			phone = u.Phone
-			email = u.Email
-		}
-	} else if h.AuthUserRepo != nil {
-		if u, err := h.AuthUserRepo.GetByID(c.Request.Context(), claims.UserID); err == nil && u != nil {
-			phone = u.Phone
-			email = u.Email
-		}
+	if h.PropertyStore == nil {
+		c.JSON(http.StatusOK, gin.H{"properties": []domain.Property{}})
+		return
 	}
 	var all []domain.Property
 	var err error
 	if lister, ok := h.PropertyStore.(interface {
-		ListByOwner(ctx context.Context, phone, email string) ([]domain.Property, error)
-	}); ok && (phone != "" || email != "") {
-		all, err = lister.ListByOwner(c.Request.Context(), phone, email)
-	} else if phone == "" && email == "" && claims.PropertyID != nil {
-		if p, getErr := h.PropertyStore.GetByID(c.Request.Context(), *claims.PropertyID); getErr == nil && p != nil {
-			all = []domain.Property{*p}
-		}
+		ListByOwnerUser(ctx context.Context, userID uuid.UUID) ([]domain.Property, error)
+	}); ok {
+		all, err = lister.ListByOwnerUser(c.Request.Context(), claims.UserID)
 	} else {
 		all, err = h.PropertyStore.List(c.Request.Context())
 	}
@@ -56,13 +44,7 @@ func (h *Handlers) ListProperties(c *gin.Context) {
 	}
 	out := make([]domain.Property, 0, len(all))
 	for _, p := range all {
-		isMatch := false
-		if claims.PropertyID != nil && p.ID == *claims.PropertyID {
-			isMatch = true
-		} else {
-			isMatch = isPropertyOwner(c.Request.Context(), h.PropertyStore, p, claims.UserID, phone, email)
-		}
-		if isMatch {
+		if isPropertyOwner(c.Request.Context(), h.PropertyStore, p.ID, claims.UserID) {
 			p.UPIVPA = "" // never expose in API
 			out = append(out, p)
 		}
@@ -259,14 +241,26 @@ func (h *Handlers) CreateProperty(c *gin.Context) {
 		trimmed := strings.TrimSpace(body.Address)
 		prop.Address = &trimmed
 	}
-	if err := h.PropertyStore.Create(c.Request.Context(), &prop); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "create property failed"})
-		return
-	}
-	if ownerAdder, ok := h.PropertyStore.(interface {
-		AddOwner(ctx context.Context, propertyID, userID uuid.UUID) error
+	if creator, ok := h.PropertyStore.(interface {
+		CreateWithOwner(ctx context.Context, p *domain.Property, ownerUserID uuid.UUID) error
 	}); ok {
-		_ = ownerAdder.AddOwner(c.Request.Context(), prop.ID, claims.UserID)
+		if err := creator.CreateWithOwner(c.Request.Context(), &prop, claims.UserID); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "create property failed"})
+			return
+		}
+	} else {
+		if err := h.PropertyStore.Create(c.Request.Context(), &prop); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "create property failed"})
+			return
+		}
+		if ownerAdder, ok := h.PropertyStore.(interface {
+			AddOwner(ctx context.Context, propertyID, userID uuid.UUID) error
+		}); ok {
+			if err := ownerAdder.AddOwner(c.Request.Context(), prop.ID, claims.UserID); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "create property failed"})
+				return
+			}
+		}
 	}
 
 	floorsCreated, roomsCreated, _ := generateFloorsAndRooms(
@@ -309,24 +303,7 @@ func (h *Handlers) OwnerSwitchProperty(c *gin.Context) {
 		return
 	}
 
-	var userPhone, userEmail string
-	var user *domain.User
-	if h.UserStore != nil {
-		user, _ = h.UserStore.GetByID(c.Request.Context(), claims.UserID)
-	} else if h.AuthUserRepo != nil {
-		user, _ = h.AuthUserRepo.GetByID(c.Request.Context(), claims.UserID)
-	}
-	if user != nil {
-		userPhone = user.Phone
-		userEmail = user.Email
-	}
-
-	authorized := false
-	if claims.PropertyID != nil && *claims.PropertyID == targetID {
-		authorized = true
-	} else {
-		authorized = isPropertyOwner(c.Request.Context(), h.PropertyStore, *prop, claims.UserID, userPhone, userEmail)
-	}
+	authorized := isPropertyOwner(c.Request.Context(), h.PropertyStore, prop.ID, claims.UserID)
 
 	if !authorized {
 		apierr.RespondClientErr(c, http.StatusForbidden, "forbidden: property not owned by user", apierr.CodeAuthForbidden)
@@ -361,6 +338,15 @@ func (h *Handlers) ResolveOwnerPropertyScope() gin.HandlerFunc {
 
 		if targetStr == "" {
 			if claims.PropertyID != nil && *claims.PropertyID != uuid.Nil {
+				if h.PropertyStore != nil {
+					if _, ok := h.PropertyStore.(interface {
+						IsOwner(ctx context.Context, propertyID, userID uuid.UUID) (bool, error)
+					}); ok && !isPropertyOwner(c.Request.Context(), h.PropertyStore, *claims.PropertyID, claims.UserID) {
+						apierr.RespondClientErr(c, http.StatusForbidden, "forbidden: property not owned by user", apierr.CodeAuthForbidden)
+						c.Abort()
+						return
+					}
+				}
 				c.Request = c.Request.WithContext(requestscope.WithPropertyID(c.Request.Context(), *claims.PropertyID))
 			}
 			c.Next()
@@ -374,15 +360,8 @@ func (h *Handlers) ResolveOwnerPropertyScope() gin.HandlerFunc {
 			return
 		}
 
-		if claims.PropertyID != nil && *claims.PropertyID == targetID {
-			c.Request = c.Request.WithContext(requestscope.WithPropertyID(c.Request.Context(), targetID))
-			c.Next()
-			return
-		}
-
-		// Fail closed: a cross-property switch must be verified against the property
-		// store. Without a store we cannot prove ownership, so the request is refused
-		// rather than binding an arbitrary property ID into the request scope.
+		// Fail closed: property scope must be verified against explicit property_owners
+		// membership rather than trusting JWT or request-supplied property IDs.
 		if h.PropertyStore == nil {
 			apierr.RespondClientErr(c, http.StatusForbidden, "forbidden: property not owned by user", apierr.CodeAuthForbidden)
 			c.Abort()
@@ -395,20 +374,7 @@ func (h *Handlers) ResolveOwnerPropertyScope() gin.HandlerFunc {
 			return
 		}
 
-		var userPhone, userEmail string
-		if h.UserStore != nil {
-			if u, err := h.UserStore.GetByID(c.Request.Context(), claims.UserID); err == nil && u != nil {
-				userPhone = u.Phone
-				userEmail = u.Email
-			}
-		} else if h.AuthUserRepo != nil {
-			if u, err := h.AuthUserRepo.GetByID(c.Request.Context(), claims.UserID); err == nil && u != nil {
-				userPhone = u.Phone
-				userEmail = u.Email
-			}
-		}
-
-		authorized := isPropertyOwner(c.Request.Context(), h.PropertyStore, *prop, claims.UserID, userPhone, userEmail)
+		authorized := isPropertyOwner(c.Request.Context(), h.PropertyStore, prop.ID, claims.UserID)
 
 		if !authorized {
 			apierr.RespondClientErr(c, http.StatusForbidden, "forbidden: property not owned by user", apierr.CodeAuthForbidden)
@@ -421,23 +387,20 @@ func (h *Handlers) ResolveOwnerPropertyScope() gin.HandlerFunc {
 	}
 }
 
-// isPropertyOwner checks explicit property_owners membership first, then falls back to normalized contact matching.
-func isPropertyOwner(ctx context.Context, store PropertyStore, prop domain.Property, userID uuid.UUID, userPhone, userEmail string) bool {
-	if store != nil {
-		if checker, ok := store.(interface {
-			IsOwner(ctx context.Context, propertyID, userID uuid.UUID) (bool, error)
-		}); ok {
-			if owned, err := checker.IsOwner(ctx, prop.ID, userID); err == nil && owned {
-				return true
-			}
-		}
+// isPropertyOwner verifies explicit property_owners membership and fails closed on missing store or errors.
+func isPropertyOwner(ctx context.Context, store PropertyStore, propertyID, userID uuid.UUID) bool {
+	if store == nil || propertyID == uuid.Nil || userID == uuid.Nil {
+		return false
 	}
-	normUserPhone := auth.NormalizePhone(userPhone)
-	normPropPhone := auth.NormalizePhone(prop.OwnerPhone)
-	if normUserPhone != "" && normPropPhone != "" && normUserPhone == normPropPhone {
-		return true
+	checker, ok := store.(interface {
+		IsOwner(ctx context.Context, propertyID, userID uuid.UUID) (bool, error)
+	})
+	if !ok {
+		return false
 	}
-	cleanUserEmail := strings.TrimSpace(userEmail)
-	cleanPropEmail := strings.TrimSpace(prop.OwnerEmail)
-	return cleanUserEmail != "" && cleanPropEmail != "" && strings.EqualFold(cleanPropEmail, cleanUserEmail)
+	owned, err := checker.IsOwner(ctx, propertyID, userID)
+	if err != nil {
+		return false
+	}
+	return owned
 }

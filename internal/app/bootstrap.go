@@ -193,6 +193,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	joinIdempotencyRepo := postgres.NewJoinIdempotencyRepo(maintPool)
 	joinSvc := joinsvc.NewServiceWithPool(appPool, propertyRepo, joinRepo, userRepo, tenantSvc, eventRepo, inviteResolver, slotInviteRepo, onboardingSettingsRepo)
+	joinSvc.SetRefreshTokenRepo(refreshRepo)
 
 	referralRepo := postgres.NewReferralRepo(maintPool)
 	referralSvc := referral.NewService(referralRepo)

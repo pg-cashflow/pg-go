@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -17,10 +18,14 @@ import (
 )
 
 type joinProfileUserStore struct {
-	user *domain.User
+	user   *domain.User
+	getErr error
 }
 
 func (s *joinProfileUserStore) GetByID(_ context.Context, id uuid.UUID) (*domain.User, error) {
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
 	if s.user == nil || s.user.ID != id {
 		return nil, errSessionNotFound
 	}
@@ -34,6 +39,8 @@ func (s *joinProfileUserStore) IncrementTokenVersion(_ context.Context, id uuid.
 	}
 	if s.user.TokenVersion < 1 {
 		s.user.TokenVersion = 1
+	} else {
+		s.user.TokenVersion++
 	}
 	return nil
 }
@@ -60,6 +67,8 @@ func (j *joinProfileJoinStub) CompleteOnboarding(_ context.Context, userID uuid.
 		Name:       in.Name,
 	}
 	j.userStore.user.TenantID = &j.tenantID
+	_ = j.userStore.IncrementTokenVersion(context.Background(), userID)
+	auth.InvalidateTokenVersionCache(userID)
 	return jr, t, nil
 }
 
@@ -182,5 +191,80 @@ func TestJoinProfileIssuesSessionAndTenantRoute(t *testing.T) {
 	r.ServeHTTP(meW, meReq)
 	if meW.Code != http.StatusOK {
 		t.Fatalf("GET /tenant/me status=%d body=%s", meW.Code, meW.Body.String())
+	}
+
+	// AUTH-01: Old pending access token must be rejected immediately after onboarding.
+	stalePendingReq := httptest.NewRequest(http.MethodGet, "/api/join/me", nil)
+	stalePendingReq.Header.Set("Authorization", "Bearer "+pendingTok)
+	stalePendingW := httptest.NewRecorder()
+	r.ServeHTTP(stalePendingW, stalePendingReq)
+	if stalePendingW.Code != http.StatusForbidden {
+		t.Fatalf("expected stale pending token rejected with 403, got %d body=%s", stalePendingW.Code, stalePendingW.Body.String())
+	}
+
+	// Also rejected on /api/join/waitlist
+	staleWaitlistBody, _ := json.Marshal(map[string]string{"room_id": uuid.New().String()})
+	staleWaitlistReq := httptest.NewRequest(http.MethodPost, "/api/join/waitlist", bytes.NewReader(staleWaitlistBody))
+	staleWaitlistReq.Header.Set("Authorization", "Bearer "+pendingTok)
+	staleWaitlistReq.Header.Set("Content-Type", "application/json")
+	staleWaitlistW := httptest.NewRecorder()
+	r.ServeHTTP(staleWaitlistW, staleWaitlistReq)
+	if staleWaitlistW.Code != http.StatusForbidden {
+		t.Fatalf("expected stale pending token on /join/waitlist rejected with 403, got %d body=%s", staleWaitlistW.Code, staleWaitlistW.Body.String())
+	}
+}
+
+func TestRequirePendingJoinRejectsActivatedUserAndDBError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	jwtSecret := "test-secret-key-with-sufficient-length-32"
+	userID := uuid.New()
+	propID := uuid.New()
+	tenantID := uuid.New()
+
+	user := &domain.User{
+		ID:           userID,
+		Role:         domain.RoleTenant,
+		PropertyID:   &propID,
+		TokenVersion: 1,
+	}
+	pendingTok, err := auth.IssueToken(jwtSecret, user)
+	if err != nil {
+		t.Fatalf("IssueToken: %v", err)
+	}
+
+	userStore := &joinProfileUserStore{user: user}
+	r := gin.New()
+	r.GET("/pending", auth.RequirePendingJoin(jwtSecret, userStore), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	// 1. Pending user succeeds
+	req1 := httptest.NewRequest(http.MethodGet, "/pending", nil)
+	req1.Header.Set("Authorization", "Bearer "+pendingTok)
+	w1 := httptest.NewRecorder()
+	r.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusOK {
+		t.Fatalf("pending user status=%d body=%s", w1.Code, w1.Body.String())
+	}
+
+	// 2. Even if TokenVersion were unchanged, live DB TenantID != nil must reject stale pending JWT immediately.
+	user.TenantID = &tenantID
+	req2 := httptest.NewRequest(http.MethodGet, "/pending", nil)
+	req2.Header.Set("Authorization", "Bearer "+pendingTok)
+	w2 := httptest.NewRecorder()
+	r.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when DB user has TenantID set, got %d body=%s", w2.Code, w2.Body.String())
+	}
+
+	// 3. DB lookup failure in RequirePendingJoin must fail closed (503).
+	user.TenantID = nil
+	userStore.getErr = errors.New("db connection failed")
+	req3 := httptest.NewRequest(http.MethodGet, "/pending", nil)
+	req3.Header.Set("Authorization", "Bearer "+pendingTok)
+	w3 := httptest.NewRecorder()
+	r.ServeHTTP(w3, req3)
+	if w3.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on DB error, got %d body=%s", w3.Code, w3.Body.String())
 	}
 }

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -19,11 +18,46 @@ import (
 )
 
 type multiPropMemStore struct {
-	props map[uuid.UUID]*domain.Property
+	props       map[uuid.UUID]*domain.Property
+	owners      map[uuid.UUID]map[uuid.UUID]bool
+	isOwnerErr  error
+	addOwnerErr error
 }
 
 func newMultiPropMemStore() *multiPropMemStore {
-	return &multiPropMemStore{props: make(map[uuid.UUID]*domain.Property)}
+	return &multiPropMemStore{
+		props:  make(map[uuid.UUID]*domain.Property),
+		owners: make(map[uuid.UUID]map[uuid.UUID]bool),
+	}
+}
+
+func (m *multiPropMemStore) IsOwner(_ context.Context, propertyID, userID uuid.UUID) (bool, error) {
+	if m.isOwnerErr != nil {
+		return false, m.isOwnerErr
+	}
+	return m.owners[propertyID][userID], nil
+}
+
+func (m *multiPropMemStore) AddOwner(_ context.Context, propertyID, userID uuid.UUID) error {
+	if m.addOwnerErr != nil {
+		return m.addOwnerErr
+	}
+	if m.owners[propertyID] == nil {
+		m.owners[propertyID] = make(map[uuid.UUID]bool)
+	}
+	m.owners[propertyID][userID] = true
+	return nil
+}
+
+func (m *multiPropMemStore) CreateWithOwner(ctx context.Context, p *domain.Property, ownerUserID uuid.UUID) error {
+	if err := m.Create(ctx, p); err != nil {
+		return err
+	}
+	if err := m.AddOwner(ctx, p.ID, ownerUserID); err != nil {
+		delete(m.props, p.ID)
+		return err
+	}
+	return nil
 }
 
 func (m *multiPropMemStore) GetByID(_ context.Context, id uuid.UUID) (*domain.Property, error) {
@@ -43,18 +77,10 @@ func (m *multiPropMemStore) List(_ context.Context) ([]domain.Property, error) {
 	return out, nil
 }
 
-func (m *multiPropMemStore) ListByOwner(_ context.Context, phone, email string) ([]domain.Property, error) {
-	cleanPhone := strings.TrimSpace(phone)
-	cleanEmail := strings.ToLower(strings.TrimSpace(email))
+func (m *multiPropMemStore) ListByOwnerUser(_ context.Context, userID uuid.UUID) ([]domain.Property, error) {
 	var out []domain.Property
 	for _, p := range m.props {
-		match := false
-		if cleanPhone != "" && p.OwnerPhone == cleanPhone {
-			match = true
-		} else if cleanEmail != "" && strings.EqualFold(p.OwnerEmail, cleanEmail) {
-			match = true
-		}
-		if match {
+		if m.owners[p.ID][userID] {
 			out = append(out, *p)
 		}
 	}
@@ -199,6 +225,8 @@ func setupMultiPropRouter() (*gin.Engine, *Handlers, *domain.User, uuid.UUID, uu
 		TokenVersion: 1,
 	}
 	_ = userStore.Create(context.Background(), user)
+	_ = propStore.AddOwner(context.Background(), p1ID, userID)
+	_ = propStore.AddOwner(context.Background(), p2ID, userID)
 
 	jwtSecret := "test-secret-key-multi-property-test-32bytes"
 
@@ -502,5 +530,112 @@ func TestOwner_BulkGenerateFloorsRooms(t *testing.T) {
 	}
 	if !res.Ok || res.FloorsCreated != 2 || res.RoomsCreated != 6 {
 		t.Errorf("bulk generate result: got %+v, want floors=2, rooms=6", res)
+	}
+}
+
+func TestOwner_ExplicitPropertyOwnersAuthoritative(t *testing.T) {
+	jwtSecret := "test-secret-key-multi-property-test-32bytes"
+	r, h, user, p1ID, _, p3ID := setupMultiPropRouter()
+	propStore := h.PropertyStore.(*multiPropMemStore)
+
+	// Give prop3 matching phone AND email of `user`, WITHOUT property_owners membership.
+	propStore.props[p3ID].OwnerPhone = user.Phone
+	propStore.props[p3ID].OwnerEmail = user.Email
+
+	token, err := auth.IssueToken(jwtSecret, user)
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+
+	// 1. Matching phone/email without membership must NOT appear in ListProperties.
+	reqList := httptest.NewRequest(http.MethodGet, "/owner/properties", nil)
+	reqList.Header.Set("Authorization", "Bearer "+token)
+	wList := httptest.NewRecorder()
+	r.ServeHTTP(wList, reqList)
+	if wList.Code != http.StatusOK {
+		t.Fatalf("list status=%d body=%s", wList.Code, wList.Body.String())
+	}
+	var listRes struct {
+		Properties []domain.Property `json:"properties"`
+	}
+	if err := json.Unmarshal(wList.Body.Bytes(), &listRes); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	for _, p := range listRes.Properties {
+		if p.ID == p3ID {
+			t.Fatalf("prop3 with matching contact but no membership leaked into ListProperties")
+		}
+	}
+
+	// 2. Matching phone/email without membership must be denied on OwnerSwitchProperty.
+	reqSwitch := httptest.NewRequest(http.MethodPost, "/owner/properties/"+p3ID.String()+"/switch", nil)
+	reqSwitch.Header.Set("Authorization", "Bearer "+token)
+	wSwitch := httptest.NewRecorder()
+	r.ServeHTTP(wSwitch, reqSwitch)
+	if wSwitch.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 switching to unowned prop3 with matching contact, got %d body=%s", wSwitch.Code, wSwitch.Body.String())
+	}
+
+	// 3. Matching phone/email without membership must be denied on ResolveOwnerPropertyScope (X-Property-ID).
+	reqScope := httptest.NewRequest(http.MethodPost, "/owner/floors/bulk", bytes.NewReader([]byte(`{"floors_count":1,"total_rooms_count":1}`)))
+	reqScope.Header.Set("Authorization", "Bearer "+token)
+	reqScope.Header.Set("Content-Type", "application/json")
+	reqScope.Header.Set("X-Property-ID", p3ID.String())
+	wScope := httptest.NewRecorder()
+	r.ServeHTTP(wScope, reqScope)
+	if wScope.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 scoping to unowned prop3 with matching contact, got %d body=%s", wScope.Code, wScope.Body.String())
+	}
+
+	// 4. IsOwner DB error must fail closed (denied), even for p1ID.
+	propStore.isOwnerErr = errors.New("db unavailable")
+	reqErr := httptest.NewRequest(http.MethodPost, "/owner/properties/"+p1ID.String()+"/switch", nil)
+	reqErr.Header.Set("Authorization", "Bearer "+token)
+	wErr := httptest.NewRecorder()
+	r.ServeHTTP(wErr, reqErr)
+	if wErr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on IsOwner DB error, got %d body=%s", wErr.Code, wErr.Body.String())
+	}
+	propStore.isOwnerErr = nil
+
+	// 5. AddOwner failure during CreateProperty must fail and roll back property creation.
+	beforeCount := len(propStore.props)
+	propStore.addOwnerErr = errors.New("insert property_owners failed")
+	createBody, _ := json.Marshal(map[string]any{"name": "Rollback PG"})
+	reqCreate := httptest.NewRequest(http.MethodPost, "/owner/properties", bytes.NewReader(createBody))
+	reqCreate.Header.Set("Authorization", "Bearer "+token)
+	reqCreate.Header.Set("Content-Type", "application/json")
+	wCreate := httptest.NewRecorder()
+	r.ServeHTTP(wCreate, reqCreate)
+	if wCreate.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on AddOwner failure, got %d body=%s", wCreate.Code, wCreate.Body.String())
+	}
+	if len(propStore.props) != beforeCount {
+		t.Fatalf("expected property creation rolled back (count=%d, want=%d)", len(propStore.props), beforeCount)
+	}
+	propStore.addOwnerErr = nil
+
+	// 6. Multiple legitimate owners of one property remain supported.
+	coOwnerID := uuid.New()
+	coOwner := &domain.User{
+		ID:           coOwnerID,
+		Phone:        "+919999888877",
+		Email:        "coowner@test.com",
+		Role:         domain.RoleOwner,
+		TokenVersion: 1,
+	}
+	userStore := h.UserStore.(*multiPropUserStore)
+	_ = userStore.Create(context.Background(), coOwner)
+	_ = propStore.AddOwner(context.Background(), p1ID, coOwnerID)
+	coTok, err := auth.IssueToken(jwtSecret, coOwner)
+	if err != nil {
+		t.Fatalf("issue co-owner token: %v", err)
+	}
+	reqCo := httptest.NewRequest(http.MethodPost, "/owner/properties/"+p1ID.String()+"/switch", nil)
+	reqCo.Header.Set("Authorization", "Bearer "+coTok)
+	wCo := httptest.NewRecorder()
+	r.ServeHTTP(wCo, reqCo)
+	if wCo.Code != http.StatusOK {
+		t.Fatalf("expected 200 for co-owner switching to shared property, got %d body=%s", wCo.Code, wCo.Body.String())
 	}
 }

@@ -209,7 +209,8 @@ func TestAuthorizationMatrix(t *testing.T) {
 	propB := uuid.New()
 	tenantA := &domain.Tenant{ID: uuid.New(), PropertyID: propA, Status: domain.TenantStatusActive}
 
-	ownerToken, _ := auth.IssueToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propA})
+	ownerID := uuid.New()
+	ownerToken, _ := auth.IssueToken(jwtSecret, &domain.User{ID: ownerID, Role: domain.RoleOwner, PropertyID: &propA})
 	managerAToken, _ := auth.IssueToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleManager, PropertyID: &propA})
 	tenantToken, _ := auth.IssueToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleTenant, TenantID: &tenantA.ID, PropertyID: &propA})
 
@@ -218,6 +219,15 @@ func TestAuthorizationMatrix(t *testing.T) {
 		JWTSecret:         jwtSecret,
 		Gamification:      gamification.NewService(store, nil, nil, nil, nil),
 		GamificationStore: store,
+		PropertyStore: &scopeTestPropertyStore{
+			props: map[uuid.UUID]*domain.Property{
+				propA: {ID: propA},
+				propB: {ID: propB},
+			},
+			owners: map[uuid.UUID]map[uuid.UUID]bool{
+				propA: {ownerID: true},
+			},
+		},
 		KYCSvc:            verifiedKYCSvc(),
 		CapabilityStore:   &stubCapabilityStore{allActive: true},
 		TenantStore:       &stubTenantStore{t: tenantA},

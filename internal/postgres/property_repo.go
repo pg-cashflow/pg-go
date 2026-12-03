@@ -11,14 +11,24 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
-type PropertyRepo struct{ db DBTX }
+type PropertyRepo struct {
+	pool *pgxpool.Pool
+	db   DBTX
+}
 
-func NewPropertyRepo(db DBTX) *PropertyRepo { return &PropertyRepo{db: db} }
+func NewPropertyRepo(db DBTX) *PropertyRepo {
+	r := &PropertyRepo{db: db}
+	if pool, ok := db.(*pgxpool.Pool); ok {
+		r.pool = pool
+	}
+	return r
+}
 
-func (r *PropertyRepo) WithTx(tx pgx.Tx) *PropertyRepo { return &PropertyRepo{db: tx} }
+func (r *PropertyRepo) WithTx(tx pgx.Tx) *PropertyRepo { return &PropertyRepo{pool: r.pool, db: tx} }
 
 func (r *PropertyRepo) Create(ctx context.Context, p *domain.Property) error {
 	if p.PaymentMode == "" {
@@ -37,6 +47,23 @@ func (r *PropertyRepo) Create(ctx context.Context, p *domain.Property) error {
 		RETURNING id, created_at`,
 		p.Name, p.Address, p.OwnerPhone, p.UPIVPA, p.OwnerName, p.OwnerEmail, p.InviteCode, p.PaymentMode,
 	).Scan(&p.ID, &p.CreatedAt)
+}
+
+// CreateWithOwner creates a property and links its initial owner in one transaction.
+func (r *PropertyRepo) CreateWithOwner(ctx context.Context, p *domain.Property, ownerUserID uuid.UUID) error {
+	if r.pool != nil {
+		return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+			txRepo := r.WithTx(tx)
+			if err := txRepo.Create(ctx, p); err != nil {
+				return err
+			}
+			return txRepo.AddOwner(ctx, p.ID, ownerUserID)
+		})
+	}
+	if err := r.Create(ctx, p); err != nil {
+		return err
+	}
+	return r.AddOwner(ctx, p.ID, ownerUserID)
 }
 
 func (r *PropertyRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Property, error) {
@@ -60,18 +87,18 @@ func (r *PropertyRepo) GetByOwnerEmail(ctx context.Context, email string) (*doma
 		ORDER BY created_at ASC LIMIT 1`, clean))
 }
 
-func (r *PropertyRepo) ListByOwner(ctx context.Context, phone, email string) ([]domain.Property, error) {
-	cleanPhone := strings.TrimSpace(phone)
-	cleanEmail := strings.ToLower(strings.TrimSpace(email))
-	if cleanPhone == "" && cleanEmail == "" {
+// ListByOwnerUser returns non-archived properties explicitly owned by userID via property_owners.
+func (r *PropertyRepo) ListByOwnerUser(ctx context.Context, userID uuid.UUID) ([]domain.Property, error) {
+	if userID == uuid.Nil {
 		return nil, nil
 	}
 	rows, err := r.db.Query(ctx, `
-		SELECT id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code, payment_mode, created_at
-		FROM properties
-		WHERE archived_at IS NULL
-		  AND (($1 != '' AND owner_phone = $1) OR ($2 != '' AND LOWER(owner_email) = $2))
-		ORDER BY created_at`, cleanPhone, cleanEmail)
+		SELECT p.id, p.name, p.address, p.owner_phone, p.upi_vpa, p.owner_name, p.owner_email, p.invite_code, p.payment_mode, p.created_at
+		FROM properties p
+		JOIN property_owners po ON po.property_id = p.id
+		WHERE p.archived_at IS NULL
+		  AND po.user_id = $1
+		ORDER BY p.created_at`, userID)
 	if err != nil {
 		return nil, err
 	}

@@ -17,7 +17,15 @@ import (
 
 // scopeTestPropertyStore is a fixed in-memory PropertyStore.
 type scopeTestPropertyStore struct {
-	props map[uuid.UUID]*domain.Property
+	props  map[uuid.UUID]*domain.Property
+	owners map[uuid.UUID]map[uuid.UUID]bool
+}
+
+func (s *scopeTestPropertyStore) IsOwner(_ context.Context, propertyID, userID uuid.UUID) (bool, error) {
+	if s.owners == nil {
+		return false, nil
+	}
+	return s.owners[propertyID][userID], nil
 }
 
 func (s *scopeTestPropertyStore) GetByID(_ context.Context, id uuid.UUID) (*domain.Property, error) {
@@ -141,9 +149,14 @@ func TestManagerRoutes_OwnerOfPropertyViaHeader_StillWorks(t *testing.T) {
 		JWTSecret:      secret,
 		Finance:        finance.NewService(memStore, nil),
 		FinanceEnabled: true,
-		PropertyStore: &scopeTestPropertyStore{props: map[uuid.UUID]*domain.Property{
-			prop: {ID: prop, OwnerPhone: owner.Phone},
-		}},
+		PropertyStore: &scopeTestPropertyStore{
+			props: map[uuid.UUID]*domain.Property{
+				prop: {ID: prop, OwnerPhone: owner.Phone},
+			},
+			owners: map[uuid.UUID]map[uuid.UUID]bool{
+				prop: {owner.ID: true},
+			},
+		},
 		UserStore: &scopeTestUserStore{users: map[uuid.UUID]*domain.User{owner.ID: owner}},
 	}
 	router := NewRouter(deps)

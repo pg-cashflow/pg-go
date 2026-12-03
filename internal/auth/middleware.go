@@ -229,6 +229,7 @@ func verifyActiveTenant(c *gin.Context, tenantRepo TenantRepository, claims *Cla
 // RequirePendingJoin allows a tenant JWT that is not yet linked to a tenant row (invite wait).
 func RequirePendingJoin(jwtSecret string, users UserLookup) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		c.Set("auth.authoritative", true)
 		claims, ok := authenticate(c, jwtSecret, users)
 		if !ok {
 			return
@@ -244,6 +245,26 @@ func RequirePendingJoin(jwtSecret string, users UserLookup) gin.HandlerFunc {
 		if claims.PropertyID == nil {
 			apierr.Abort(c, http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden)
 			return
+		}
+		if users != nil {
+			u, err := users.GetByID(c.Request.Context(), claims.UserID)
+			if err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
+					return
+				}
+				c.Header("Retry-After", "3")
+				apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
+				return
+			}
+			if u == nil || u.IsDisabled() {
+				apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
+				return
+			}
+			if u.TenantID != nil {
+				apierr.Abort(c, http.StatusForbidden, "already activated", apierr.CodeAuthAlreadyActivated)
+				return
+			}
 		}
 		c.Set(ContextClaimsKey, claims)
 		c.Next()

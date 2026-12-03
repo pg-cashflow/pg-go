@@ -105,16 +105,20 @@ type Service struct {
 	pub     events.Publisher
 	now     func() time.Time
 
-	pool         *pgxpool.Pool
-	joinDB       *postgres.JoinRepo
-	userDB       *postgres.UserRepo
-	eventDB      *postgres.EventRepo
-	tenantTx     TenantTxCreator
-	tenantSvc    *tenant.Service
-	resolver     InviteResolver
-	slotDB       *postgres.SlotInviteRepo
-	onboardingDB *postgres.OnboardingSettingsRepo
-	referralBind ReferralJoinBinder
+	pool           *pgxpool.Pool
+	joinDB         *postgres.JoinRepo
+	userDB         *postgres.UserRepo
+	refreshDB      *postgres.RefreshTokenRepo
+	eventDB        *postgres.EventRepo
+	tenantTx       TenantTxCreator
+	tenantSvc      *tenant.Service
+	resolver       InviteResolver
+	slotDB         *postgres.SlotInviteRepo
+	onboardingDB   *postgres.OnboardingSettingsRepo
+	referralBind   ReferralJoinBinder
+	sessionRevoker interface {
+		RevokeUserTokens(ctx context.Context, userID uuid.UUID) error
+	}
 }
 
 // InviteResolver resolves invite codes to property and optional slot invite.
@@ -133,6 +137,18 @@ func NewService(props PropertyStore, joins JoinStore, users UserLinker, tenants 
 
 func (s *Service) SetResolver(r InviteResolver) {
 	s.resolver = r
+}
+
+// SetRefreshTokenRepo configures transactional refresh-token revocation during onboarding.
+func (s *Service) SetRefreshTokenRepo(r *postgres.RefreshTokenRepo) {
+	s.refreshDB = r
+}
+
+// SetSessionRevoker configures non-pool refresh-token revocation for unit tests.
+func (s *Service) SetSessionRevoker(r interface {
+	RevokeUserTokens(ctx context.Context, userID uuid.UUID) error
+}) {
+	s.sessionRevoker = r
 }
 
 // NewServiceWithPool enables transactional CompleteOnboarding and Activate.
@@ -495,12 +511,21 @@ func (s *Service) CompleteOnboarding(ctx context.Context, userID uuid.UUID, in P
 			if err := finish(s.joinDB.WithTx(tx), s.userDB.WithTx(tx), events.NewPostgresPublisher(s.eventDB.WithTx(tx)), t); err != nil {
 				return err
 			}
+			if err := s.userDB.WithTx(tx).IncrementTokenVersion(ctx, j.UserID); err != nil {
+				return fmt.Errorf("increment token version: %w", err)
+			}
+			if s.refreshDB != nil {
+				if err := s.refreshDB.WithTx(tx).RevokeUserTokens(ctx, j.UserID); err != nil {
+					return fmt.Errorf("revoke prior sessions: %w", err)
+				}
+			}
 			out = t
 			return nil
 		})
 		if err != nil {
 			return nil, nil, err
 		}
+		auth.InvalidateTokenVersionCache(j.UserID)
 		return j, out, nil
 	}
 
@@ -530,6 +555,19 @@ func (s *Service) CompleteOnboarding(ctx context.Context, userID uuid.UUID, in P
 	if err := finish(s.joins, s.users, s.pub, t); err != nil {
 		return nil, nil, err
 	}
+	if tv, ok := s.users.(interface {
+		IncrementTokenVersion(ctx context.Context, id uuid.UUID) error
+	}); ok {
+		if err := tv.IncrementTokenVersion(ctx, j.UserID); err != nil {
+			return nil, nil, fmt.Errorf("increment token version: %w", err)
+		}
+	}
+	if s.sessionRevoker != nil {
+		if err := s.sessionRevoker.RevokeUserTokens(ctx, j.UserID); err != nil {
+			return nil, nil, fmt.Errorf("revoke prior sessions: %w", err)
+		}
+	}
+	auth.InvalidateTokenVersionCache(j.UserID)
 	return j, t, nil
 }
 

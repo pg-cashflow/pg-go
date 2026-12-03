@@ -29,9 +29,14 @@ func setupFinanceRouter(t *testing.T) (*gin.Engine, *domain.User, string, uuid.U
 		PropertyID: &propID,
 	}
 
-	propStore := &scopeTestPropertyStore{props: map[uuid.UUID]*domain.Property{
-		propID: {ID: propID, OwnerPhone: ownerUser.Phone},
-	}}
+	propStore := &scopeTestPropertyStore{
+		props: map[uuid.UUID]*domain.Property{
+			propID: {ID: propID, OwnerPhone: ownerUser.Phone},
+		},
+		owners: map[uuid.UUID]map[uuid.UUID]bool{
+			propID: {ownerUser.ID: true},
+		},
+	}
 	userStore := &scopeTestUserStore{users: map[uuid.UUID]*domain.User{
 		ownerUser.ID: ownerUser,
 	}}

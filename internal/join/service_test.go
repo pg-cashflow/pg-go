@@ -306,3 +306,63 @@ func TestActivateLinkNotNeeded(t *testing.T) {
 type failLinkUsers struct{ err error }
 
 func (s *failLinkUsers) SetTenantID(context.Context, uuid.UUID, uuid.UUID) error { return s.err }
+
+type versionedUsers struct {
+	stubUsers
+	tokenVersion int
+	incErr       error
+}
+
+func (u *versionedUsers) IncrementTokenVersion(_ context.Context, _ uuid.UUID) error {
+	if u.incErr != nil {
+		return u.incErr
+	}
+	u.tokenVersion++
+	return nil
+}
+
+type stubSessionRevoker struct {
+	revoked []uuid.UUID
+	err     error
+}
+
+func (r *stubSessionRevoker) RevokeUserTokens(_ context.Context, userID uuid.UUID) error {
+	if r.err != nil {
+		return r.err
+	}
+	r.revoked = append(r.revoked, userID)
+	return nil
+}
+
+func TestCompleteOnboardingInvalidatesPriorSessions(t *testing.T) {
+	pid := uuid.New()
+	uid := uuid.New()
+	joins := &stubJoins{byID: map[uuid.UUID]*domain.JoinRequest{}, byUser: map[uuid.UUID]*domain.JoinRequest{}}
+	users := &versionedUsers{tokenVersion: 1}
+	revoker := &stubSessionRevoker{}
+	repo := &memTenantRepo{}
+	tenantSvc := tenant.NewService(repo, nil, &depositBilling{}, events.NoopPublisher{})
+	svc := NewService(&stubProps{byID: map[uuid.UUID]*domain.Property{pid: {ID: pid}}}, joins, users, &stubTenants{}, events.NoopPublisher{})
+	svc.tenantSvc = tenantSvc
+	svc.SetSessionRevoker(revoker)
+
+	user := &domain.User{ID: uid, Phone: "+919999000002", Role: domain.RoleTenant, PropertyID: &pid}
+	if _, err := svc.EnsurePending(context.Background(), user, pid, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := svc.CompleteOnboarding(context.Background(), uid, ProfileInput{
+		Name: "Ram", PermanentAddress: "Home St", CurrentAddress: "PG Block A",
+		EmergencyContactName: "Suresh", EmergencyPhone: "+919888777666",
+		OccupationType: domain.OccupationOther, Consent: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if users.tokenVersion != 2 {
+		t.Fatalf("expected tokenVersion=2, got %d", users.tokenVersion)
+	}
+	if len(revoker.revoked) != 1 || revoker.revoked[0] != uid {
+		t.Fatalf("expected prior sessions revoked for %s, got %v", uid, revoker.revoked)
+	}
+}

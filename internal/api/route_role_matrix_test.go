@@ -167,10 +167,15 @@ func newMatrixFixture(t *testing.T) *matrixFixture {
 
 // newRouter builds a fresh router per case, so per-route rate limiters start clean.
 func (f *matrixFixture) newRouter() *gin.Engine {
-	propertyStore := &scopeTestPropertyStore{props: map[uuid.UUID]*domain.Property{
-		f.propA: {ID: f.propA, OwnerPhone: f.ownerUser.Phone},
-		f.propB: {ID: f.propB, OwnerPhone: "+919000000199"}, // owned by someone else
-	}}
+	propertyStore := &scopeTestPropertyStore{
+		props: map[uuid.UUID]*domain.Property{
+			f.propA: {ID: f.propA, OwnerPhone: f.ownerUser.Phone},
+			f.propB: {ID: f.propB, OwnerPhone: "+919000000199"}, // owned by someone else
+		},
+		owners: map[uuid.UUID]map[uuid.UUID]bool{
+			f.propA: {f.ownerUser.ID: true},
+		},
+	}
 	userStore := &scopeTestUserStore{users: map[uuid.UUID]*domain.User{
 		f.ownerUser.ID:       f.ownerUser,
 		f.managerUser.ID:     f.managerUser,
