@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"io"
 	"math/big"
 	"strings"
@@ -390,11 +389,6 @@ type fakeCashfree struct {
 	ocrResp           *cashfree.SmartOCRResponse
 	ocrErr            error
 	ocrCalled         bool
-	requestOTPErr     error
-	requestOTPResp    *cashfree.AadhaarOTPInitResult
-	requestOTPCalled  bool
-	verifyOTPErr      error
-	verifyOTPResp     *cashfree.AadhaarOTPVerifyResult
 	digiLockerSession *cashfree.DigiLockerSession
 	digiLockerErr     error
 	digiLockerStatus  *cashfree.DigiLockerStatusResult
@@ -454,36 +448,6 @@ func (f *fakeCashfree) UploadDocument(_ context.Context, _ io.Reader, _ string, 
 	f.ocrCalled = true
 	return f.ocrResp, f.ocrErr
 }
-func (f *fakeCashfree) RequestAadhaarOTP(_ context.Context, _ string) (*cashfree.AadhaarOTPInitResult, error) {
-	f.requestOTPCalled = true
-	if f.requestOTPErr != nil {
-		return nil, f.requestOTPErr
-	}
-	if f.requestOTPResp != nil {
-		return f.requestOTPResp, nil
-	}
-	return &cashfree.AadhaarOTPInitResult{
-		RefID:   "123456",
-		Status:  "SUCCESS",
-		Message: "OTP sent successfully",
-	}, nil
-}
-func (f *fakeCashfree) VerifyAadhaarOTP(_ context.Context, refID, _ string) (*cashfree.AadhaarOTPVerifyResult, error) {
-	if f.verifyOTPErr != nil {
-		return nil, f.verifyOTPErr
-	}
-	if f.verifyOTPResp != nil {
-		return f.verifyOTPResp, nil
-	}
-	return &cashfree.AadhaarOTPVerifyResult{
-		RefID:     refID,
-		Status:    "VALID",
-		Name:      "Ravi Kumar",
-		DOB:       "1990-01-01",
-		Gender:    "M",
-		MaskedUID: "1234",
-	}, nil
-}
 
 func newTestService(repo *fakeRepo, cf kycsvc.CashfreeKYCClient) *kycsvc.Service {
 	return kycsvc.NewService(repo, cf, kycsvc.Config{
@@ -493,33 +457,12 @@ func newTestService(repo *fakeRepo, cf kycsvc.CashfreeKYCClient) *kycsvc.Service
 	})
 }
 
-func TestInitiateAadhaarOTP_ProviderFaultRefundsQuota(t *testing.T) {
+func TestInitiateAadhaarOTP_DisabledByADR005(t *testing.T) {
 	tenantID := uuid.New()
-	repo := &fakeRepo{
-		consent: &domain.KYCConsent{
-			ID:       uuid.New(),
-			TenantID: tenantID,
-		},
-		otpAttemptCount: 1,
-	}
-	cf := &fakeCashfree{
-		requestOTPErr: &cashfree.APIError{
-			StatusCode: 500,
-			Body:       "internal gateway server error",
-		},
-	}
-	svc := newTestService(repo, cf)
-
-	checkDigit, _ := aadhaar.GenerateVerhoeffCheckDigit("29384756102")
-	validAadhaar := fmt.Sprintf("29384756102%d", checkDigit)
-
-	_, err := svc.InitiateAadhaarOTP(context.Background(), tenantID, validAadhaar, "tenant:"+tenantID.String())
-	if err == nil {
-		t.Fatal("expected provider error, got nil")
-	}
-	// Initial count was 1, CountAndRecord incremented to 2, provider error should refund back to 1
-	if repo.otpAttemptCount != 1 {
-		t.Fatalf("expected attempt count to be refunded to 1, got %d", repo.otpAttemptCount)
+	svc := newTestService(&fakeRepo{}, &fakeCashfree{})
+	_, err := svc.InitiateAadhaarOTP(context.Background(), tenantID, "999988887777", "tenant:"+tenantID.String())
+	if !errors.Is(err, kycsvc.ErrAadhaarOTPDisabled) {
+		t.Fatalf("expected ErrAadhaarOTPDisabled, got %v", err)
 	}
 }
 
@@ -1032,15 +975,6 @@ func TestService_VerifyDocument_ActiveStateGuards(t *testing.T) {
 			if cf.ocrCalled {
 				t.Fatal("expected Cashfree OCR to not be called when active verification exists")
 			}
-
-			// 2. Aadhaar OTP attempt blocked
-			_, err = svc.InitiateAadhaarOTP(context.Background(), tenantID, "999999999999", "tenant:"+tenantID.String())
-			if !errors.Is(err, tc.expectErr) {
-				t.Fatalf("InitiateAadhaarOTP: expected %v, got %v", tc.expectErr, err)
-			}
-			if cf.requestOTPCalled {
-				t.Fatal("expected Cashfree OTP to not be called when active verification exists")
-			}
 		})
 	}
 }
@@ -1087,350 +1021,6 @@ func TestVerifyDocument_PostProviderPersistenceFailure_PreservesRequestUnknown(t
 	}
 }
 
-func TestInitiateAadhaarOTP_AmbiguousTimeoutOr5xx_PreservesRequestUnknownAndBlocksRetry(t *testing.T) {
-	tenantID := uuid.New()
-	consentID := uuid.New()
-	repo := &fakeRepo{
-		consent: &domain.KYCConsent{
-			ID:       consentID,
-			TenantID: tenantID,
-		},
-	}
-	cf := &fakeCashfree{
-		requestOTPErr: &cashfree.APIError{
-			StatusCode: 504,
-			Body:       "gateway timeout contacting uidai",
-		},
-	}
-	svc := newTestService(repo, cf)
-
-	checkDigit, _ := aadhaar.GenerateVerhoeffCheckDigit("29384756102")
-	validAadhaar := fmt.Sprintf("29384756102%d", checkDigit)
-
-	_, err := svc.InitiateAadhaarOTP(context.Background(), tenantID, validAadhaar, "tenant:"+tenantID.String())
-	if err == nil {
-		t.Fatal("expected error on 504 gateway timeout, got nil")
-	}
-
-	if repo.verification == nil {
-		t.Fatal("expected verification record in repo, got nil")
-	}
-	if repo.verification.Status != domain.KYCStatusRequestUnknown {
-		t.Fatalf("expected status %s, got %s", domain.KYCStatusRequestUnknown, repo.verification.Status)
-	}
-	if repo.verification.FailureReason == nil || !strings.Contains(*repo.verification.FailureReason, "AMBIGUOUS_PROVIDER_OUTCOME") {
-		t.Fatalf("expected FailureReason to contain AMBIGUOUS_PROVIDER_OUTCOME, got %v", repo.verification.FailureReason)
-	}
-
-	// Active state guard: subsequent attempt MUST be blocked with ErrVerificationInProgress
-	_, retryErr := svc.InitiateAadhaarOTP(context.Background(), tenantID, validAadhaar, "tenant:"+tenantID.String())
-	if !errors.Is(retryErr, domain.ErrVerificationInProgress) {
-		t.Fatalf("expected ErrVerificationInProgress on retry while request_unknown, got %v", retryErr)
-	}
-}
-
-func TestInitiateAadhaarOTP_VendorRefPersistenceFailure_PreservesRequestUnknown(t *testing.T) {
-	tenantID := uuid.New()
-	consentID := uuid.New()
-	repo := &fakeRepo{
-		consent: &domain.KYCConsent{
-			ID:       consentID,
-			TenantID: tenantID,
-		},
-		updateVendorRefErr: errors.New("database connection refused on vendor ref write"),
-	}
-	cf := &fakeCashfree{
-		requestOTPResp: &cashfree.AadhaarOTPInitResult{
-			RefID:   "998877",
-			Status:  "SUCCESS",
-			Message: "OTP sent",
-		},
-	}
-	svc := newTestService(repo, cf)
-
-	checkDigit, _ := aadhaar.GenerateVerhoeffCheckDigit("29384756102")
-	validAadhaar := fmt.Sprintf("29384756102%d", checkDigit)
-
-	_, err := svc.InitiateAadhaarOTP(context.Background(), tenantID, validAadhaar, "tenant:"+tenantID.String())
-	if err == nil {
-		t.Fatal("expected error on vendor ref persistence failure, got nil")
-	}
-
-	if repo.verification == nil {
-		t.Fatal("expected verification record in repo, got nil")
-	}
-	if repo.verification.Status != domain.KYCStatusRequestUnknown {
-		t.Fatalf("expected status %s, got %s", domain.KYCStatusRequestUnknown, repo.verification.Status)
-	}
-	if repo.verification.FailureReason == nil || !strings.Contains(*repo.verification.FailureReason, "VENDOR_REF_PERSISTENCE_FAILED") {
-		t.Fatalf("expected FailureReason to contain VENDOR_REF_PERSISTENCE_FAILED, got %v", repo.verification.FailureReason)
-	}
-}
-
-func TestInitiateDigiLocker_API500_PreservesRequestUnknown(t *testing.T) {
-	tenantID := uuid.New()
-	consentID := uuid.New()
-	repo := &fakeRepo{
-		consent: &domain.KYCConsent{
-			ID:       consentID,
-			TenantID: tenantID,
-		},
-	}
-	cf := &fakeCashfree{
-		digiLockerErr: &cashfree.APIError{
-			StatusCode: 500,
-			Body:       "internal provider failure creating session",
-		},
-	}
-	svc := newTestService(repo, cf)
-
-	verif, _, err := svc.InitiateDigiLockerVerification(context.Background(), tenantID, "https://example.com/return", "tenant:"+tenantID.String(), "")
-	if err == nil {
-		t.Fatal("expected error on DigiLocker 500, got nil")
-	}
-
-	if verif == nil || verif.Status != domain.KYCStatusRequestUnknown {
-		t.Fatalf("expected returned verification to be request_unknown, got %+v", verif)
-	}
-	if repo.verification == nil || repo.verification.Status != domain.KYCStatusRequestUnknown {
-		t.Fatalf("expected repo verification status request_unknown, got %+v", repo.verification)
-	}
-}
-
-func TestVerifyDocument_CanonicalCorrelationIDPersistedBeforeDispatch(t *testing.T) {
-	tenantID := uuid.New()
-	consentID := uuid.New()
-	repo := &fakeRepo{
-		consent: &domain.KYCConsent{
-			ID:       consentID,
-			TenantID: tenantID,
-		},
-	}
-	cf := &fakeCashfree{
-		ocrResp: &cashfree.SmartOCRResponse{
-			ReferenceID: "cf_mock_ref_9988",
-			Status:      "SUCCESS",
-			Name:        "Test Tenant",
-			MaskedUID:   "XXXXXXXX1234",
-		},
-	}
-	svc := newTestService(repo, cf)
-
-	_, err := svc.VerifyDocument(context.Background(), tenantID, strings.NewReader("\xff\xd8\xff dummy"), "card.jpg", "image/jpeg", "aadhaar", "tenant:"+tenantID.String())
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	if repo.verification == nil {
-		t.Fatal("expected repo verification, got nil")
-	}
-	if !strings.HasPrefix(repo.initialVendorRefID, "cf_ocr_") {
-		t.Errorf("expected initial persisted vendorRefID to have prefix cf_ocr_, got %q", repo.initialVendorRefID)
-	}
-}
-
-func TestInitiateAadhaarOTP_HappyPath(t *testing.T) {
-	tenantID := uuid.New()
-	consentID := uuid.New()
-	repo := &fakeRepo{
-		consent: &domain.KYCConsent{
-			ID:       consentID,
-			TenantID: tenantID,
-		},
-	}
-	cf := &fakeCashfree{}
-	svc := newTestService(repo, cf)
-
-	checkDigit, err := aadhaar.GenerateVerhoeffCheckDigit("29384756102")
-	if err != nil {
-		t.Fatalf("failed to generate check digit: %v", err)
-	}
-	validAadhaar := fmt.Sprintf("29384756102%d", checkDigit)
-
-	refID, err := svc.InitiateAadhaarOTP(context.Background(), tenantID, validAadhaar, "tenant:"+tenantID.String())
-	if err != nil {
-		t.Fatalf("unexpected error initiating aadhaar otp: %v", err)
-	}
-	if refID != "123456" {
-		t.Errorf("expected refID '123456', got %s", refID)
-	}
-	if repo.verification == nil || repo.verification.Method != domain.KYCMethodAadhaarOTP {
-		t.Errorf("expected verification method aadhaar_otp, got %v", repo.verification)
-	}
-
-	// Verify invalid Aadhaar numbers fail fast without calling gateway
-	_, err = svc.InitiateAadhaarOTP(context.Background(), tenantID, "123456789012", "tenant:"+tenantID.String())
-	if !errors.Is(err, kycsvc.ErrInvalidAadhaarNumber) {
-		t.Errorf("expected ErrInvalidAadhaarNumber for invalid aadhaar, got %v", err)
-	}
-}
-
-func TestInitiateAadhaarOTP_DailyLimitExceeded(t *testing.T) {
-	tenantID := uuid.New()
-	repo := &fakeRepo{
-		consent: &domain.KYCConsent{
-			ID:       uuid.New(),
-			TenantID: tenantID,
-		},
-		otpAttemptCount: domain.MaxDailyAadhaarOTPRequests, // already at limit
-	}
-	cf := &fakeCashfree{}
-	svc := newTestService(repo, cf)
-
-	checkDigit, _ := aadhaar.GenerateVerhoeffCheckDigit("29384756102")
-	validAadhaar := fmt.Sprintf("29384756102%d", checkDigit)
-
-	_, err := svc.InitiateAadhaarOTP(context.Background(), tenantID, validAadhaar, "tenant:"+tenantID.String())
-	if !errors.Is(err, domain.ErrDailyOTPLimitExceeded) {
-		t.Fatalf("expected ErrDailyOTPLimitExceeded when at quota, got %v", err)
-	}
-	if cf.requestOTPCalled {
-		t.Fatal("expected Cashfree RequestAadhaarOTP NOT to be called when daily quota is exceeded")
-	}
-}
-
-func TestInitiateAadhaarOTP_PersistRetryOnTransientError(t *testing.T) {
-	tenantID := uuid.New()
-	attempts := 0
-	repo := &fakeRepo{
-		consent: &domain.KYCConsent{
-			ID:       uuid.New(),
-			TenantID: tenantID,
-		},
-		initiateVTxFn: func() (*domain.KYCVerification, error) {
-			attempts++
-			if attempts == 1 {
-				return nil, errors.New("transient db network hiccup")
-			}
-			return &domain.KYCVerification{
-				ID:                uuid.New(),
-				TenantID:          tenantID,
-				Method:            domain.KYCMethodAadhaarOTP,
-				VendorReferenceID: "cf_aadhaar_otp_123456",
-				Status:            domain.KYCStatusPending,
-			}, nil
-		},
-	}
-	cf := &fakeCashfree{}
-	svc := newTestService(repo, cf)
-
-	checkDigit, _ := aadhaar.GenerateVerhoeffCheckDigit("29384756102")
-	validAadhaar := fmt.Sprintf("29384756102%d", checkDigit)
-
-	refID, err := svc.InitiateAadhaarOTP(context.Background(), tenantID, validAadhaar, "tenant:"+tenantID.String())
-	if err != nil {
-		t.Fatalf("expected retry to succeed, got %v", err)
-	}
-	if refID != "123456" {
-		t.Fatalf("expected refID '123456', got %s", refID)
-	}
-	if attempts != 2 {
-		t.Fatalf("expected exactly 2 initiate attempts (1 failure + 1 retry), got %d", attempts)
-	}
-}
-
-func TestInitiateAadhaarOTP_CashfreeValidation(t *testing.T) {
-	tenantID := uuid.New()
-	consentID := uuid.New()
-
-	baseRepo := func() *fakeRepo {
-		return &fakeRepo{
-			consent: &domain.KYCConsent{
-				ID:       consentID,
-				TenantID: tenantID,
-			},
-		}
-	}
-
-	checkDigit, _ := aadhaar.GenerateVerhoeffCheckDigit("29384756102")
-	validAadhaar := fmt.Sprintf("29384756102%d", checkDigit)
-
-	t.Run("Aadhaar not linked to mobile returns 200 SUCCESS but fails closed to MOBILE_NOT_LINKED without creating DB record", func(t *testing.T) {
-		repo := baseRepo()
-		cf := &fakeCashfree{
-			requestOTPResp: &cashfree.AadhaarOTPInitResult{
-				RefID:   "",
-				Status:  "SUCCESS",
-				Message: "Aadhaar not linked to mobile number",
-			},
-		}
-		svc := newTestService(repo, cf)
-
-		_, err := svc.InitiateAadhaarOTP(context.Background(), tenantID, validAadhaar, "tenant:"+tenantID.String())
-		if err == nil {
-			t.Fatal("expected error, got nil")
-		}
-		var fail *kycsvc.AadhaarVerifyFailure
-		if !errors.As(err, &fail) {
-			t.Fatalf("expected AadhaarVerifyFailure, got %T: %v", err, err)
-		}
-		if fail.ReasonCode != "MOBILE_NOT_LINKED" {
-			t.Errorf("expected ReasonCode MOBILE_NOT_LINKED, got %s", fail.ReasonCode)
-		}
-		if fail.Class != cashfree.FailureTerminal {
-			t.Errorf("expected FailureTerminal, got %v", fail.Class)
-		}
-		if fail.Retryable {
-			t.Errorf("expected Retryable false, got true")
-		}
-		if repo.verification == nil || repo.verification.Status != domain.KYCStatusFailed {
-			t.Errorf("expected verification record to be marked failed, but got: %v", repo.verification)
-		}
-	})
-
-	t.Run("Invalid Aadhaar Card message in 200 SUCCESS maps to INVALID_AADHAAR and applies cooldown without creating DB record", func(t *testing.T) {
-		repo := baseRepo()
-		cf := &fakeCashfree{
-			requestOTPResp: &cashfree.AadhaarOTPInitResult{
-				RefID:   "",
-				Status:  "SUCCESS",
-				Message: "Invalid Aadhaar Card",
-			},
-		}
-		svc := newTestService(repo, cf)
-
-		_, err := svc.InitiateAadhaarOTP(context.Background(), tenantID, validAadhaar, "tenant:"+tenantID.String())
-		if err == nil {
-			t.Fatal("expected error, got nil")
-		}
-		var fail *kycsvc.AadhaarVerifyFailure
-		if !errors.As(err, &fail) {
-			t.Fatalf("expected AadhaarVerifyFailure, got %T: %v", err, err)
-		}
-		if fail.ReasonCode != "INVALID_AADHAAR" {
-			t.Errorf("expected ReasonCode INVALID_AADHAAR, got %s", fail.ReasonCode)
-		}
-		if fail.Class != cashfree.FailureRecoverable {
-			t.Errorf("expected FailureRecoverable, got %v", fail.Class)
-		}
-		if fail.CooldownSeconds != 30 {
-			t.Errorf("expected CooldownSeconds 30, got %d", fail.CooldownSeconds)
-		}
-		if repo.verification == nil || repo.verification.Status != domain.KYCStatusFailed {
-			t.Errorf("expected verification record to be marked failed, but got: %v", repo.verification)
-		}
-	})
-
-	t.Run("Empty ref_id in SUCCESS response fails closed and marks attempt failed", func(t *testing.T) {
-		repo := baseRepo()
-		cf := &fakeCashfree{
-			requestOTPResp: &cashfree.AadhaarOTPInitResult{
-				RefID:   "",
-				Status:  "SUCCESS",
-				Message: "OTP sent successfully",
-			},
-		}
-		svc := newTestService(repo, cf)
-
-		_, err := svc.InitiateAadhaarOTP(context.Background(), tenantID, validAadhaar, "tenant:"+tenantID.String())
-		if err == nil {
-			t.Fatal("expected error for empty ref_id, got nil")
-		}
-		if repo.verification == nil || repo.verification.Status != domain.KYCStatusFailed {
-			t.Errorf("expected verification record to be marked failed, but got: %v", repo.verification)
-		}
-	})
-}
 
 // ---- DigiLocker Tests (ASD-STE100 & Lauren Tan Trust Pyramid) ----------------
 

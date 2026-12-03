@@ -68,6 +68,7 @@ type Store interface {
 	GetTenantMonthPoints(ctx context.Context, tenantID uuid.UUID, monthYear string, isRSVP bool) (int, error)
 	GetPropertyMonthPoints(ctx context.Context, propertyID uuid.UUID, monthYear string) (int, error)
 	GetRuleMonthPoints(ctx context.Context, tenantID uuid.UUID, ruleCode string, monthYear string) (int, error)
+	GetRuleMonthPointsBatch(ctx context.Context, tenantIDs []uuid.UUID, ruleCode string, monthYear string) (map[uuid.UUID]int, error)
 	InsertLedgerEntry(ctx context.Context, entry *domain.PointsLedgerEntry) error
 	InsertLedgerEntryTx(ctx context.Context, tx pgx.Tx, entry *domain.PointsLedgerEntry) error
 	ListLedgerByTenant(ctx context.Context, tenantID uuid.UUID, limit int) ([]domain.PointsLedgerEntry, error)

@@ -225,6 +225,20 @@ func (m *memStore) GetRuleMonthPoints(ctx context.Context, tenantID uuid.UUID, r
 	return sum, nil
 }
 
+func (m *memStore) GetRuleMonthPointsBatch(ctx context.Context, tenantIDs []uuid.UUID, ruleCode string, monthYear string) (map[uuid.UUID]int, error) {
+	want := make(map[uuid.UUID]struct{}, len(tenantIDs))
+	for _, id := range tenantIDs {
+		want[id] = struct{}{}
+	}
+	out := make(map[uuid.UUID]int, len(tenantIDs))
+	for _, e := range m.ledger {
+		if _, ok := want[e.TenantID]; ok && e.RuleCode == ruleCode && e.Delta > 0 {
+			out[e.TenantID] += e.Delta
+		}
+	}
+	return out, nil
+}
+
 func (m *memStore) InsertLedgerEntry(ctx context.Context, entry *domain.PointsLedgerEntry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

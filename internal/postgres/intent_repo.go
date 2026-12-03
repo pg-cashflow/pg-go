@@ -85,7 +85,8 @@ func (r *PaymentIntentRepo) ListStaleCreated(ctx context.Context, olderThan time
 		WHERE status IN ('created', 'superseded', 'initiating', 'dispatch_unknown')
 		  AND (updated_at < $1 OR (created_at < $1 AND updated_at IS NULL))
 		  AND (expires_at IS NULL OR expires_at + INTERVAL '2 hours' > NOW())
-		ORDER BY created_at ASC`, olderThan)
+		ORDER BY created_at ASC
+		LIMIT 100`, olderThan)
 	if err != nil {
 		return nil, err
 	}

@@ -683,15 +683,38 @@ func (h *Handlers) BulkMarkCashPaidPreview(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "due_ids cannot be empty"})
 		return
 	}
+	const maxBulkMarkPaidDues = 200
+	if len(req.DueIDs) > maxBulkMarkPaidDues {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("due_ids cannot exceed %d items", maxBulkMarkPaidDues)})
+		return
+	}
 
 	ctx := c.Request.Context()
+	duesByID, err := loadDuesByID(ctx, h.DueStore, req.DueIDs)
+	if err != nil {
+		respondErr(c, err)
+		return
+	}
+
+	var tenantIDs []uuid.UUID
+	seenTenants := make(map[uuid.UUID]struct{})
+	for _, id := range req.DueIDs {
+		if due, ok := duesByID[id]; ok && due.PropertyID == pid && (due.Status == domain.DueStatusPending || due.Status == domain.DueStatusPartial) {
+			if _, seen := seenTenants[due.TenantID]; !seen {
+				seenTenants[due.TenantID] = struct{}{}
+				tenantIDs = append(tenantIDs, due.TenantID)
+			}
+		}
+	}
+	tenantsByID := loadTenantsByID(ctx, h.TenantStore, tenantIDs)
+
 	var eligible []EligibleDueItem
 	var skipped []SkippedDueItem
 	var totalPaise int64
 
 	for _, id := range req.DueIDs {
-		due, err := h.DueStore.GetByID(ctx, id)
-		if err != nil || due.PropertyID != pid {
+		due, ok := duesByID[id]
+		if !ok || due.PropertyID != pid {
 			skipped = append(skipped, SkippedDueItem{DueID: id, Reason: "not_found"})
 			continue
 		}
@@ -701,10 +724,8 @@ func (h *Handlers) BulkMarkCashPaidPreview(c *gin.Context) {
 		}
 
 		tenantName := ""
-		if h.TenantStore != nil {
-			if t, err := h.TenantStore.GetByID(ctx, due.TenantID); err == nil && t != nil {
-				tenantName = t.Name
-			}
+		if t, ok := tenantsByID[due.TenantID]; ok && t != nil {
+			tenantName = t.Name
 		}
 
 		eligible = append(eligible, EligibleDueItem{
@@ -755,14 +776,24 @@ func (h *Handlers) BulkMarkCashPaidConfirm(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "due_ids cannot be empty"})
 		return
 	}
+	const maxBulkMarkPaidDues = 200
+	if len(req.DueIDs) > maxBulkMarkPaidDues {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("due_ids cannot exceed %d items", maxBulkMarkPaidDues)})
+		return
+	}
 
 	ctx := c.Request.Context()
+	duesByID, err := loadDuesByID(ctx, h.DueStore, req.DueIDs)
+	if err != nil {
+		respondErr(c, err)
+		return
+	}
 	var eligibleDues []*domain.Due
 	var computedTotal int64
 
 	for _, id := range req.DueIDs {
-		due, err := h.DueStore.GetByID(ctx, id)
-		if err != nil || due.PropertyID != pid {
+		due, ok := duesByID[id]
+		if !ok || due.PropertyID != pid {
 			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("due %s not found or property mismatch", id)})
 			return
 		}
@@ -1292,4 +1323,60 @@ func (h *Handlers) appOrMaintPool() *pgxpool.Pool {
 		return h.AppPool
 	}
 	return h.Pool
+}
+
+func loadDuesByID(ctx context.Context, store DueStore, ids []uuid.UUID) (map[uuid.UUID]*domain.Due, error) {
+	out := make(map[uuid.UUID]*domain.Due, len(ids))
+	if len(ids) == 0 || store == nil {
+		return out, nil
+	}
+	if batch, ok := store.(interface {
+		GetByIDs(ctx context.Context, ids []uuid.UUID) ([]domain.Due, error)
+	}); ok {
+		dues, err := batch.GetByIDs(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		for i := range dues {
+			d := dues[i]
+			out[d.ID] = &d
+		}
+		return out, nil
+	}
+	for _, id := range ids {
+		if _, seen := out[id]; seen {
+			continue
+		}
+		if d, err := store.GetByID(ctx, id); err == nil && d != nil {
+			out[id] = d
+		}
+	}
+	return out, nil
+}
+
+func loadTenantsByID(ctx context.Context, store TenantStore, ids []uuid.UUID) map[uuid.UUID]*domain.Tenant {
+	out := make(map[uuid.UUID]*domain.Tenant, len(ids))
+	if len(ids) == 0 || store == nil {
+		return out
+	}
+	if batch, ok := store.(interface {
+		GetByIDs(ctx context.Context, ids []uuid.UUID) ([]domain.Tenant, error)
+	}); ok {
+		if tenants, err := batch.GetByIDs(ctx, ids); err == nil {
+			for i := range tenants {
+				t := tenants[i]
+				out[t.ID] = &t
+			}
+			return out
+		}
+	}
+	for _, id := range ids {
+		if _, seen := out[id]; seen {
+			continue
+		}
+		if t, err := store.GetByID(ctx, id); err == nil && t != nil {
+			out[id] = t
+		}
+	}
+	return out
 }

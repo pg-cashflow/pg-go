@@ -121,46 +121,69 @@ func (s *Service) EvaluateFloorMultipliers(ctx context.Context, propertyID uuid.
 	awardedCount := make(map[uuid.UUID]int)
 	threshold := float64(settings.FloorBonusThreshold)
 
+	rooms, err := s.store.ListRooms(ctx, propertyID)
+	if err != nil {
+		return nil, err
+	}
+	roomsByFloor := make(map[uuid.UUID][]domain.Room)
+	for _, rm := range rooms {
+		roomsByFloor[rm.FloorId] = append(roomsByFloor[rm.FloorId], rm)
+	}
+
+	type floorTenant struct {
+		floorID  uuid.UUID
+		tenantID uuid.UUID
+	}
+	var candidates []floorTenant
+	var tenantIDs []uuid.UUID
+	seenTenants := make(map[uuid.UUID]struct{})
+
 	for _, fl := range floors {
 		avgScore, err := s.store.GetFloorCleanlinessAverage(ctx, fl.ID, monthYear)
 		if err != nil || avgScore < threshold {
 			continue
 		}
-
-		// Floor qualified! Award +25% bonus on individual ROOM_CLEAN points
-		rooms, err := s.store.ListRooms(ctx, propertyID)
-		if err != nil {
-			continue
-		}
-
-		for _, rm := range rooms {
-			if rm.FloorId != fl.ID {
-				continue
-			}
+		for _, rm := range roomsByFloor[fl.ID] {
 			tenants, err := s.getTenantsInRoom(ctx, rm.ID)
 			if err != nil {
 				continue
 			}
 			for _, t := range tenants {
-				// Get clean points earned this month
-				cleanPts, err := s.store.GetRuleMonthPoints(ctx, t.ID, "ROOM_CLEAN", monthYear)
-				if err != nil || cleanPts <= 0 {
-					// 0 points earned means 0 bonus (anti-free-riding)
-					continue
-				}
-
-				// Multiplier: 25% of individual clean points
-				bonusPts := int(float64(cleanPts) * 0.25)
-				if bonusPts <= 0 {
-					bonusPts = 5
-				}
-				refType := "floor_multiplier"
-				refID := fmt.Sprintf("%s-%s", fl.ID, monthYear)
-				_, err = s.AwardPoints(ctx, t.ID, "FLOOR_CLEAN_BONUS", &refType, &refID, nil)
-				if err == nil {
-					awardedCount[fl.ID]++
+				candidates = append(candidates, floorTenant{floorID: fl.ID, tenantID: t.ID})
+				if _, ok := seenTenants[t.ID]; !ok {
+					seenTenants[t.ID] = struct{}{}
+					tenantIDs = append(tenantIDs, t.ID)
 				}
 			}
+		}
+	}
+
+	if len(candidates) == 0 {
+		return awardedCount, nil
+	}
+
+	pointsByTenant, err := s.store.GetRuleMonthPointsBatch(ctx, tenantIDs, "ROOM_CLEAN", monthYear)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, c := range candidates {
+		cleanPts := pointsByTenant[c.tenantID]
+		if cleanPts <= 0 {
+			// 0 points earned means 0 bonus (anti-free-riding)
+			continue
+		}
+
+		// Multiplier: 25% of individual clean points
+		bonusPts := int(float64(cleanPts) * 0.25)
+		if bonusPts <= 0 {
+			bonusPts = 5
+		}
+		refType := "floor_multiplier"
+		refID := fmt.Sprintf("%s-%s", c.floorID, monthYear)
+		_, err = s.AwardPoints(ctx, c.tenantID, "FLOOR_CLEAN_BONUS", &refType, &refID, nil)
+		if err == nil {
+			awardedCount[c.floorID]++
 		}
 	}
 

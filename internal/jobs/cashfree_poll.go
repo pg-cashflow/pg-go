@@ -166,9 +166,19 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, intent := range stale {
+	const maxStaleIntentsPerRun = 100
+	if len(stale) > maxStaleIntentsPerRun {
+		stale = stale[:maxStaleIntentsPerRun]
+	}
+	for i, intent := range stale {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
 		cfID, bankRef, amount, ok, err := j.Client.FetchSuccessfulPayment(ctx, intent.ProviderOrderID)
-		_ = j.Intents.Touch(ctx, intent.ID)
 		if err != nil {
 			log.Error("cashfree poll fetch", "order", intent.ProviderOrderID, "err", err)
 			continue
@@ -185,25 +195,37 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 							TransitionFailed(ctx context.Context, intentID uuid.UUID) error
 						}); tOk {
 							if order.OrderStatus == "ACTIVE" && order.PaymentSessionID != "" {
-								_ = trans.TransitionCreated(ctx, intent.ID, order.PaymentSessionID, order.ExpiresAt)
+								if tErr := trans.TransitionCreated(ctx, intent.ID, order.PaymentSessionID, order.ExpiresAt); tErr != nil {
+									log.Error("cashfree poll transition created", "order", intent.ProviderOrderID, "err", tErr)
+								}
 							} else if order.OrderStatus == "EXPIRED" || order.OrderStatus == "TERMINATED" {
-								_ = trans.TransitionFailed(ctx, intent.ID)
+								if tErr := trans.TransitionFailed(ctx, intent.ID); tErr != nil {
+									log.Error("cashfree poll transition failed", "order", intent.ProviderOrderID, "err", tErr)
+								}
 							}
 						}
 					}
 				}
 			}
+			if tErr := j.Intents.Touch(ctx, intent.ID); tErr != nil {
+				log.Error("cashfree poll touch intent", "order", intent.ProviderOrderID, "err", tErr)
+			}
 			continue
 		}
 		if amount != intent.AmountPaise {
 			log.Error("cashfree poll amount mismatch", "order", intent.ProviderOrderID, "got", amount, "want", intent.AmountPaise)
+			if tErr := j.Intents.Touch(ctx, intent.ID); tErr != nil {
+				log.Error("cashfree poll touch intent", "order", intent.ProviderOrderID, "err", tErr)
+			}
 			continue
 		}
 		bankRefTrimmed := strings.TrimSpace(bankRef)
 		intentCopy := intent
 		if err := j.OrderSettler.SettleGatewayOrder(ctx, intent.ProviderOrderID, cfID, bankRefTrimmed, amount, &intentCopy, nil); err != nil {
 			log.Error("cashfree poll settle order", "order", intent.ProviderOrderID, "err", err)
-			continue
+		}
+		if tErr := j.Intents.Touch(ctx, intent.ID); tErr != nil {
+			log.Error("cashfree poll touch intent", "order", intent.ProviderOrderID, "err", tErr)
 		}
 	}
 	return nil

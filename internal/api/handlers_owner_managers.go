@@ -922,24 +922,49 @@ func (h *Handlers) OwnerAuditManagers(c *gin.Context) {
 		Audits:        make([]ManagerAuditResult, 0, len(managers)),
 	}
 
+	capsByUser := make(map[uuid.UUID][]string, len(managers))
+	if h.CapabilityStore == nil && len(managers) > 0 {
+		if pool := h.getPool(); pool != nil {
+			userIDs := make([]uuid.UUID, 0, len(managers))
+			for _, m := range managers {
+				userIDs = append(userIDs, m.ID)
+			}
+			rows, err := pool.Query(c.Request.Context(), `
+				SELECT user_id, capability FROM manager_capabilities
+				WHERE property_id = $1 AND user_id = ANY($2) AND revoked_at IS NULL
+				ORDER BY user_id, capability`, pid, userIDs)
+			if err != nil {
+				respondErr(c, err)
+				return
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var uid uuid.UUID
+				var cap string
+				if err := rows.Scan(&uid, &cap); err != nil {
+					respondErr(c, err)
+					return
+				}
+				capsByUser[uid] = append(capsByUser[uid], cap)
+			}
+			if err := rows.Err(); err != nil {
+				respondErr(c, err)
+				return
+			}
+		}
+	}
+
 	for _, m := range managers {
 		var actualCaps []string
 		if h.CapabilityStore != nil {
-			actualCaps, _ = h.CapabilityStore.ListActive(c.Request.Context(), pid, m.ID)
-		} else if pool := h.getPool(); pool != nil {
-			rows, _ := pool.Query(c.Request.Context(), `
-				SELECT capability FROM manager_capabilities
-				WHERE property_id = $1 AND user_id = $2 AND revoked_at IS NULL
-				ORDER BY capability`, pid, m.ID)
-			if rows != nil {
-				defer rows.Close()
-				for rows.Next() {
-					var cap string
-					if err := rows.Scan(&cap); err == nil {
-						actualCaps = append(actualCaps, cap)
-					}
-				}
+			var err error
+			actualCaps, err = h.CapabilityStore.ListActive(c.Request.Context(), pid, m.ID)
+			if err != nil {
+				respondErr(c, err)
+				return
 			}
+		} else {
+			actualCaps = capsByUser[m.ID]
 		}
 		if actualCaps == nil {
 			actualCaps = []string{}

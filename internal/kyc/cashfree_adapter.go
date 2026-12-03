@@ -28,14 +28,6 @@ func (a *CashfreeAdapter) UploadAadhaarDocument(ctx context.Context, fileReader 
 	return a.client.UploadAadhaarDocument(ctx, fileReader, filename)
 }
 
-func (a *CashfreeAdapter) RequestAadhaarOTP(ctx context.Context, aadhaarNumber string) (*cashfree.AadhaarOTPInitResult, error) {
-	return a.client.RequestAadhaarOTP(ctx, aadhaarNumber)
-}
-
-func (a *CashfreeAdapter) VerifyAadhaarOTP(ctx context.Context, refID, otp string) (*cashfree.AadhaarOTPVerifyResult, error) {
-	return a.client.VerifyAadhaarOTP(ctx, refID, otp)
-}
-
 func (a *CashfreeAdapter) CreateDigiLockerURL(ctx context.Context, in cashfree.CreateDigiLockerURLInput) (*cashfree.DigiLockerSession, error) {
 	return a.client.CreateDigiLockerURL(ctx, in)
 }

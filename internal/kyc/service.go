@@ -98,13 +98,11 @@ type KYCRepo interface {
 	RecordGuardianConsentTx(ctx context.Context, tenantID uuid.UUID, guardianName, guardianPhone, relation, refID string, actor string) (*domain.Tenant, error)
 }
 
-// CashfreeKYCClient is the Cashfree dependency for document OCR, DigiLocker, and Aadhaar OTP.
+// CashfreeKYCClient is the Cashfree dependency for document OCR and DigiLocker.
 // Implemented by *cashfree.Client via CashfreeAdapter.
 type CashfreeKYCClient interface {
 	UploadDocument(ctx context.Context, fileReader io.Reader, filename string, documentType string, verificationID ...string) (*cashfree.SmartOCRResponse, error)
 	UploadAadhaarDocument(ctx context.Context, fileReader io.Reader, filename string) (*cashfree.SmartOCRResponse, error)
-	RequestAadhaarOTP(ctx context.Context, aadhaarNumber string) (*cashfree.AadhaarOTPInitResult, error)
-	VerifyAadhaarOTP(ctx context.Context, refID, otp string) (*cashfree.AadhaarOTPVerifyResult, error)
 	CreateDigiLockerURL(ctx context.Context, in cashfree.CreateDigiLockerURLInput) (*cashfree.DigiLockerSession, error)
 	GetDigiLockerStatus(ctx context.Context, verificationID string) (*cashfree.DigiLockerStatusResult, error)
 	GetDigiLockerAadhaar(ctx context.Context, verificationID string) (*cashfree.DigiLockerAadhaar, error)
@@ -585,240 +583,14 @@ func (s *Service) VerifyAadhaarDocument(
 	return s.VerifyDocument(ctx, tenantID, fileReader, filename, contentType, "aadhaar", actor)
 }
 
-// InitiateAadhaarOTP requests an Aadhaar OTP from UIDAI via Cashfree for a tenant.
+// InitiateAadhaarOTP is disabled platform-wide under ADR-005 (Cashfree discontinued Offline Aadhaar OTP).
 func (s *Service) InitiateAadhaarOTP(
 	ctx context.Context,
 	tenantID uuid.UUID,
 	aadhaarNumber string,
 	actor string,
 ) (string, error) {
-	cleanedNum := strings.ReplaceAll(aadhaarNumber, " ", "")
-	cleanedNum = strings.ReplaceAll(cleanedNum, "-", "")
-	if err := aadhaar.ValidateAadhaarNumber(cleanedNum); err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidAadhaarNumber, err)
-	}
-
-	consent, err := s.repo.GetActiveConsentByTenant(ctx, tenantID)
-	if err != nil {
-		if errors.Is(err, domain.ErrVerificationNotFound) {
-			return "", ErrNoActiveConsent
-		}
-		return "", fmt.Errorf("kyc service: get consent: %w", err)
-	}
-	if !consent.IsActive() {
-		return "", ErrNoActiveConsent
-	}
-
-	leaseToken, locked, err := s.acquireLease(ctx, tenantID, 60*time.Second)
-	if err != nil {
-		return "", fmt.Errorf("kyc service: acquire in-flight lock: %w", err)
-	}
-	if !locked {
-		return "", domain.ErrVerificationInProgress
-	}
-	defer func() {
-		s.releaseLease(ctx, tenantID, leaseToken)
-	}()
-
-	if s.cashfree == nil {
-		return "", ErrCashfreeUnavailable
-	}
-
-	// KYC-1: Under the distributed lock, pre-check active verification status before
-	// issuing a billed UIDAI OTP request. The 60s in-flight lock alone is a concurrent-request
-	// guard; this check is the sequential-request guard. Without it, a tenant who is already
-	// verified (or has a pending OTP from >60s ago once the lock expires) can re-trigger
-	// a new billed UIDAI call repeatedly. Mirrors the identical guard in VerifyAadhaarDocument.
-	active, err := s.repo.GetActiveVerificationByTenant(ctx, tenantID)
-	if err != nil && !errors.Is(err, domain.ErrVerificationNotFound) {
-		return "", fmt.Errorf("kyc service: check active verification: %w", err)
-	}
-	if active != nil {
-		if active.Status == domain.KYCStatusVerified {
-			if active.ExpiresAt == nil || time.Now().UTC().Before(*active.ExpiresAt) {
-				return "", domain.ErrAlreadyVerified
-			}
-		} else if active.Status == domain.KYCStatusPending ||
-			active.Status == domain.KYCStatusPendingManualReview ||
-			active.Status == domain.KYCStatusRequestUnknown {
-			return "", domain.ErrVerificationInProgress
-		}
-	}
-
-	// Gate on daily OTP attempt limit before making the billed UIDAI call.
-	_, err = s.repo.CountAndRecordOTPAttemptTx(ctx, tenantID, domain.MaxDailyAadhaarOTPRequests, 24*time.Hour)
-	if err != nil {
-		if errors.Is(err, domain.ErrDailyOTPLimitExceeded) {
-			return "", err
-		}
-		return "", fmt.Errorf("kyc service: check daily otp quota: %w", err)
-	}
-
-	// Create durable pending verification record BEFORE dispatching billable UIDAI call to Cashfree.
-	// This prevents orphaning a billed OTP if a local DB failure occurs after provider success.
-	intentRefID := fmt.Sprintf("intent_aadhaar_otp_%s", uuid.New().String())
-	var pending *domain.KYCVerification
-	for attempt := 0; attempt < 3; attempt++ {
-		pending, err = s.repo.InitiateVerificationTx(ctx,
-			tenantID, consent.ID,
-			domain.KYCMethodAadhaarOTP,
-			"cashfree_aadhaar_otp", intentRefID, actor,
-		)
-		if err == nil {
-			break
-		}
-		time.Sleep(time.Duration(50*(attempt+1)) * time.Millisecond)
-	}
-	if err != nil {
-		_ = s.repo.RefundOTPAttemptTx(ctx, tenantID)
-		return "", fmt.Errorf("kyc service: create durable pending verification: %w", err)
-	}
-
-	res, err := s.cashfree.RequestAadhaarOTP(ctx, cleanedNum)
-	if err != nil {
-		var httpStatus int
-		var msg string
-		var apiErr *cashfree.APIError
-		if errors.As(err, &apiErr) {
-			httpStatus = apiErr.StatusCode
-			msg = apiErr.Body
-		} else {
-			msg = err.Error()
-		}
-
-		if isAmbiguousKYCError(err) || httpStatus >= 500 {
-			slog.ErrorContext(ctx, "kyc service: ambiguous provider outcome during aadhaar otp initiation; preserving request_unknown",
-				"tenant_id", tenantID,
-				"verification_id", pending.ID,
-				"http_status", httpStatus,
-				"err", err,
-			)
-			_ = s.repo.RefundOTPAttemptTx(ctx, tenantID)
-			_ = s.repo.MarkRequestUnknownTx(ctx, pending.ID, "AMBIGUOUS_PROVIDER_OUTCOME: "+msg, actor)
-			pending.Status = domain.KYCStatusRequestUnknown
-			return "", &AadhaarVerifyFailure{
-				ReasonCode:        "REQUEST_UNKNOWN",
-				Class:             cashfree.FailureSystemFault,
-				Retryable:         false,
-				AttemptsRemaining: 0,
-				Underlying:        err,
-			}
-		}
-
-		fail := s.classifyAndRecordAadhaarFailure(ctx, tenantID, &pending.ID, httpStatus, msg, actor, err)
-		if fail.Class == cashfree.FailureSystemFault {
-			_ = s.repo.RefundOTPAttemptTx(ctx, tenantID)
-		}
-		_ = s.repo.FailVerificationTx(ctx, pending.ID, fail.ReasonCode, actor, leaseToken)
-		return "", fail
-	}
-
-	// Validate Cashfree response: require status SUCCESS and a non-empty ref_id.
-	// Cashfree documents a 200 response whose message says the Aadhaar is not linked to a mobile
-	// number. No OTP is sent in that case, so never open an OTP-entry session for it.
-	isSuccess := res != nil &&
-		strings.EqualFold(res.Status, "SUCCESS") &&
-		strings.TrimSpace(res.RefID) != "" &&
-		!strings.Contains(strings.ToLower(res.Message), "not linked")
-
-	if !isSuccess {
-		statusStr := "UNKNOWN"
-		msg := ""
-		if res != nil {
-			statusStr = res.Status
-			msg = res.Message
-			if msg == "" {
-				msg = res.Status
-			}
-		}
-		underlying := fmt.Errorf("aadhaar otp request failed: status=%s, message=%s", statusStr, msg)
-		fail := s.classifyAndRecordAadhaarFailure(ctx, tenantID, &pending.ID, 200, msg, actor, underlying)
-		if fail.Class == cashfree.FailureSystemFault {
-			_ = s.repo.RefundOTPAttemptTx(ctx, tenantID)
-		}
-		_ = s.repo.FailVerificationTx(ctx, pending.ID, fail.ReasonCode, actor, leaseToken)
-		return "", fail
-	}
-
-	vendorRefID := fmt.Sprintf("cf_aadhaar_otp_%s", res.RefID)
-
-	var updateErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		updateErr = s.repo.UpdateVendorRefIDTx(ctx, pending.ID, vendorRefID)
-		if updateErr == nil {
-			break
-		}
-		slog.Warn("kyc: UpdateVendorRefIDTx failed, retrying",
-			"tenant_id", tenantID,
-			"vendor_ref_id", vendorRefID,
-			"attempt", attempt+1,
-			"err", updateErr,
-		)
-		time.Sleep(time.Duration(50*(attempt+1)) * time.Millisecond)
-	}
-	if updateErr != nil {
-		slog.Error("CRITICAL: failed to update vendor reference id after Cashfree success; preserving request_unknown",
-			"tenant_id", tenantID,
-			"ref_id", res.RefID,
-			"vendor_ref_id", vendorRefID,
-			"err", updateErr,
-		)
-		_ = s.repo.MarkRequestUnknownTx(ctx, pending.ID, "VENDOR_REF_PERSISTENCE_FAILED: "+updateErr.Error(), actor)
-		pending.Status = domain.KYCStatusRequestUnknown
-		return "", fmt.Errorf("kyc service: update vendor ref id: %w", updateErr)
-	}
-
-	return res.RefID, nil
-}
-
-func (s *Service) classifyAndRecordAadhaarFailure(
-	ctx context.Context,
-	tenantID uuid.UUID,
-	verificationID *uuid.UUID,
-	httpStatus int,
-	msg string,
-	actor string,
-	underlying error,
-) *AadhaarVerifyFailure {
-	code, class := cashfree.ClassifyAadhaarError(httpStatus, msg)
-	var count int
-	if code != "COOLDOWN_ACTIVE" {
-		c, logErr := s.repo.RecordFailureAndCount(ctx, tenantID, domain.KYCMethodAadhaarOTP, code, 10)
-		if logErr != nil {
-			slog.Error("kyc: failure log write failed", "err", logErr)
-		} else {
-			count = c
-		}
-	}
-	if code == "INVALID_AADHAAR" && count >= 2 {
-		class = cashfree.FailureTerminal
-	}
-
-	attemptsRemaining := domain.AadhaarOTPMaxAttempts - count
-	if attemptsRemaining < 0 {
-		attemptsRemaining = 0
-	}
-	if class == cashfree.FailureTerminal || class == cashfree.FailureSystemFault {
-		attemptsRemaining = 0
-	}
-
-	retryable := class == cashfree.FailureRecoverable && attemptsRemaining > 0
-	if class == cashfree.FailureCooldown {
-		retryable = true
-	}
-
-	if verificationID != nil && (class == cashfree.FailureTerminal || (!retryable && attemptsRemaining == 0)) {
-		_ = s.repo.FailVerificationTx(ctx, *verificationID, underlying.Error(), actor)
-	}
-
-	return &AadhaarVerifyFailure{
-		ReasonCode:        code,
-		Class:             class,
-		Retryable:         retryable,
-		CooldownSeconds:   cashfree.CooldownSecondsFor(class, code),
-		AttemptsRemaining: attemptsRemaining,
-		Underlying:        underlying,
-	}
+	return "", ErrAadhaarOTPDisabled
 }
 
 // CompleteAadhaarOTP verifies the submitted OTP with UIDAI and auto-verifies the tenant.

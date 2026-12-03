@@ -105,12 +105,6 @@ func (m *mockReconcilerCashfree) UploadDocument(_ context.Context, _ io.Reader, 
 func (m *mockReconcilerCashfree) UploadAadhaarDocument(_ context.Context, _ io.Reader, _ string) (*cashfree.SmartOCRResponse, error) {
 	return nil, nil
 }
-func (m *mockReconcilerCashfree) RequestAadhaarOTP(_ context.Context, _ string) (*cashfree.AadhaarOTPInitResult, error) {
-	return nil, nil
-}
-func (m *mockReconcilerCashfree) VerifyAadhaarOTP(_ context.Context, _, _ string) (*cashfree.AadhaarOTPVerifyResult, error) {
-	return nil, nil
-}
 func (m *mockReconcilerCashfree) CreateDigiLockerURL(_ context.Context, _ cashfree.CreateDigiLockerURLInput) (*cashfree.DigiLockerSession, error) {
 	return nil, nil
 }

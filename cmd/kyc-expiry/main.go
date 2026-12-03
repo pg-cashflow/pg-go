@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"flag"
+	"fmt"
 	"log"
 	"log/slog"
-	"os"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -21,12 +21,18 @@ import (
 func main() {
 	flag.Parse()
 	_ = godotenv.Load()
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("kyc-expiry: config load: %v", err)
+		return err
 	}
 	if err := cfg.ValidateForRealDeployment(); err != nil {
-		log.Fatalf("kyc-expiry: validation: %v", err)
+		return err
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -34,21 +40,21 @@ func main() {
 
 	pool, err := postgres.NewPool(ctx, cfg.DatabaseWorkerURL)
 	if err != nil {
-		log.Fatalf("kyc-expiry: postgres connection: %v", err)
+		return err
 	}
 	defer pool.Close()
 	if err := postgres.ValidateWorkerRole(ctx, pool, cfg.AppEnv); err != nil {
-		log.Fatalf("kyc-expiry: worker role validation: %v", err)
+		return err
 	}
 
 	// Overlap guard: acquire distributed resource lease to prevent concurrent executions
 	release, acquired, err := jobs.AcquireJobLock(ctx, pool, "kyc_expiry")
 	if err != nil {
-		log.Fatalf("kyc-expiry: acquire job lock: %v", err)
+		return err
 	}
 	if !acquired {
 		slog.Info("kyc-expiry: another instance is already running; skipping sweep")
-		return
+		return nil
 	}
 	defer func() {
 		_ = release(context.Background())
@@ -58,7 +64,7 @@ func main() {
 	if hex64 := cfg.KYCDocCryptoKey; hex64 != "" {
 		decoded, decErr := hex.DecodeString(hex64)
 		if decErr != nil || len(decoded) != 32 {
-			log.Fatalf("kyc-expiry: KYC_DOC_CRYPTO_KEY is set but invalid (must be 64 hex chars / 32 bytes): %v", decErr)
+			return fmt.Errorf("kyc-expiry: KYC_DOC_CRYPTO_KEY is set but invalid (must be 64 hex chars / 32 bytes): %w", decErr)
 		}
 		kycDocKey = decoded
 	}
@@ -101,7 +107,7 @@ func main() {
 
 	if err := job.Run(ctx, now, pendingTTL); err != nil {
 		slog.Error("kyc-expiry job failed", "err", err)
-		os.Exit(1)
+		return err
 	}
 
 	refreshRepo := postgres.NewRefreshTokenRepo(pool)
@@ -124,4 +130,5 @@ func main() {
 	}
 
 	slog.Info("kyc-expiry job finished successfully")
+	return nil
 }

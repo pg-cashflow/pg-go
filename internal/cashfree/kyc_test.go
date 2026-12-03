@@ -27,10 +27,10 @@ func newKYCTestClient(server *httptest.Server) *Client {
 
 func TestCashfreeKYCClient_NotConfigured(t *testing.T) {
 	c := &Client{cfg: Config{}, http: http.DefaultClient}
-	if _, err := c.RequestAadhaarOTP(context.Background(), "123412341234"); err == nil {
+	if _, err := c.UploadAadhaarDocument(context.Background(), strings.NewReader("x"), "a.jpg"); err == nil {
 		t.Error("expected error when not configured")
 	}
-	if _, err := c.VerifyAadhaarOTP(context.Background(), "ref-1", "123456"); err == nil {
+	if _, err := c.CreateDigiLockerURL(context.Background(), CreateDigiLockerURLInput{VerificationID: "v1"}); err == nil {
 		t.Error("expected error when not configured")
 	}
 }
@@ -229,9 +229,12 @@ func TestKYCSignature_RSAOAEP_SHA1(t *testing.T) {
 		capturedClientID = r.Header.Get("x-client-id")
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ref_id":  "cf_ref_123",
-			"status":  "SUCCESS",
-			"message": "OTP sent",
+			"reference_id": "cf_ref_123",
+			"status":       "VALID",
+			"ocr_data": map[string]any{
+				"name": "Aadhaar Holder",
+				"uid":  "123456789012",
+			},
 		})
 	}))
 	defer srv.Close()
@@ -249,12 +252,12 @@ func TestKYCSignature_RSAOAEP_SHA1(t *testing.T) {
 		baseOverride: srv.URL,
 	}
 
-	res, err := client.RequestAadhaarOTP(context.Background(), "999988887777")
+	res, err := client.UploadAadhaarDocument(context.Background(), strings.NewReader("fake"), "aadhaar.jpg")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if res.RefID != "cf_ref_123" {
-		t.Errorf("expected ref_id cf_ref_123, got %s", res.RefID)
+	if res.ReferenceID != "cf_ref_123" {
+		t.Errorf("expected reference_id cf_ref_123, got %s", res.ReferenceID)
 	}
 	if capturedClientID != clientID {
 		t.Errorf("expected x-client-id %s, got %s", clientID, capturedClientID)
@@ -297,79 +300,12 @@ func TestKYCSignature_FailClosedWhenSigningFails(t *testing.T) {
 		baseOverride: srv.URL,
 	}
 
-	_, err := client.RequestAadhaarOTP(context.Background(), "999988887777")
+	_, err := client.UploadAadhaarDocument(context.Background(), strings.NewReader("fake"), "aadhaar.jpg")
 	if err == nil {
 		t.Fatal("expected error when kyc public key is nil in signature mode, got nil")
 	}
 	if serverReached {
 		t.Fatal("expected request NOT to be dispatched when signature generation fails")
-	}
-}
-
-func TestVerifyAadhaarOTP_PhotoLinkSupport(t *testing.T) {
-	rawPhoto := []byte("fake-photo-binary-data")
-	encodedPhoto := base64.StdEncoding.EncodeToString(rawPhoto)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ref_id":     "ref_abc_1",
-			"status":     "VALID",
-			"name":       "Ananya Sharma",
-			"dob":        "2000-01-01",
-			"gender":     "F",
-			"uid":        "XXXXXXXX1234",
-			"photo_link": "data:image/jpeg;base64," + encodedPhoto,
-		})
-	}))
-	defer srv.Close()
-
-	client := newKYCTestClient(srv)
-	res, err := client.VerifyAadhaarOTP(context.Background(), "ref_abc_1", "123456")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if res.Name != "Ananya Sharma" {
-		t.Errorf("expected name Ananya Sharma, got %s", res.Name)
-	}
-	if string(res.PhotoBytes) != string(rawPhoto) {
-		t.Errorf("expected photo bytes decoded from photo_link, got %s", string(res.PhotoBytes))
-	}
-	if !strings.Contains(res.PhotoLink, encodedPhoto) {
-		t.Errorf("expected PhotoLink to be preserved, got %s", res.PhotoLink)
-	}
-}
-
-func TestAadhaarOTP_NumericRefID(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/offline-aadhaar/otp":
-			// Numeric ref_id exceeding 1e7 (would format as 1.2345678e+07 with float64 %v)
-			_, _ = w.Write([]byte(`{"ref_id": 12345678, "status": "SUCCESS", "message": "OTP sent"}`))
-		case "/offline-aadhaar/verify":
-			_, _ = w.Write([]byte(`{"ref_id": 98765432101234, "status": "VALID", "name": "Rahul Verma", "uid": "1234"}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	client := newKYCTestClient(srv)
-	reqRes, err := client.RequestAadhaarOTP(context.Background(), "999988887777")
-	if err != nil {
-		t.Fatalf("unexpected RequestAadhaarOTP error: %v", err)
-	}
-	if reqRes.RefID != "12345678" {
-		t.Fatalf("expected ref_id '12345678', got %q (possible scientific notation bug)", reqRes.RefID)
-	}
-
-	verRes, err := client.VerifyAadhaarOTP(context.Background(), reqRes.RefID, "123456")
-	if err != nil {
-		t.Fatalf("unexpected VerifyAadhaarOTP error: %v", err)
-	}
-	if verRes.RefID != "98765432101234" {
-		t.Fatalf("expected ref_id '98765432101234', got %q", verRes.RefID)
 	}
 }
 
@@ -401,9 +337,12 @@ func TestSignKYC_DedicatedKYCCredentials(t *testing.T) {
 		capturedSecret = r.Header.Get("x-client-secret")
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ref_id":  "cf_ref_xyz",
-			"status":  "SUCCESS",
-			"message": "OTP sent",
+			"reference_id": "cf_ref_xyz",
+			"status":       "VALID",
+			"ocr_data": map[string]any{
+				"name": "Aadhaar Holder",
+				"uid":  "123456789012",
+			},
 		})
 	}))
 	defer srv.Close()
@@ -420,9 +359,9 @@ func TestSignKYC_DedicatedKYCCredentials(t *testing.T) {
 		baseOverride: srv.URL,
 	}
 
-	_, err := client.RequestAadhaarOTP(context.Background(), "999988887777")
+	_, err := client.UploadAadhaarDocument(context.Background(), strings.NewReader("fake"), "aadhaar.jpg")
 	if err != nil {
-		t.Fatalf("unexpected RequestAadhaarOTP error: %v", err)
+		t.Fatalf("unexpected UploadAadhaarDocument error: %v", err)
 	}
 	if capturedID != "KYC_APP_ID" {
 		t.Errorf("expected x-client-id 'KYC_APP_ID', got %q", capturedID)

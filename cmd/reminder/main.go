@@ -5,7 +5,6 @@ import (
 	"flag"
 	"log"
 	"log/slog"
-	"os"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -21,23 +20,29 @@ import (
 func main() {
 	flag.Parse()
 	_ = godotenv.Load()
-	cfg, err := config.Load()
-	if err != nil {
+	if err := run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
 	if err := cfg.ValidateForRealDeployment(); err != nil {
-		log.Fatal(err)
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
 	pool, err := postgres.NewPool(ctx, cfg.DatabaseWorkerURL)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer pool.Close()
 	if err := postgres.ValidateWorkerRole(ctx, pool, cfg.AppEnv); err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	tenantRepo := postgres.NewTenantRepo(pool)
@@ -82,16 +87,15 @@ func main() {
 
 	release, acquired, err := jobs.AcquireJobLock(ctx, pool, "rent_reminders")
 	if err != nil {
-		log.Fatalf("failed to acquire job lock: %v", err)
+		return err
 	}
 	if !acquired {
 		slog.Info("another rent reminder job is currently running, exiting gracefully")
-		os.Exit(0)
+		return nil
 	}
-	defer release(context.Background())
+	defer func() {
+		_ = release(context.Background())
+	}()
 
-	if err := job.Run(ctx); err != nil {
-		log.Fatal(err)
-	}
-	os.Exit(0)
+	return job.Run(ctx)
 }

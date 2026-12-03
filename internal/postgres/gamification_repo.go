@@ -382,6 +382,37 @@ func (r *GamificationRepo) GetRuleMonthPoints(ctx context.Context, tenantID uuid
 	return sum, err
 }
 
+func (r *GamificationRepo) GetRuleMonthPointsBatch(ctx context.Context, tenantIDs []uuid.UUID, ruleCode string, monthYear string) (map[uuid.UUID]int, error) {
+	out := make(map[uuid.UUID]int, len(tenantIDs))
+	if len(tenantIDs) == 0 {
+		return out, nil
+	}
+	from, to, err := istMonthBounds(monthYear)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT tenant_id, COALESCE(SUM(delta), 0)
+		FROM points_ledger
+		WHERE tenant_id = ANY($1) AND rule_code=$2 AND delta > 0 AND created_at >= $3 AND created_at < $4
+		GROUP BY tenant_id`,
+		tenantIDs, ruleCode, from, to,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var tid uuid.UUID
+		var sum int
+		if err := rows.Scan(&tid, &sum); err != nil {
+			return nil, err
+		}
+		out[tid] = sum
+	}
+	return out, rows.Err()
+}
+
 func (r *GamificationRepo) InsertLedgerEntry(ctx context.Context, entry *domain.PointsLedgerEntry) error {
 	// Negative deltas must never have expires_at
 	if entry.Delta < 0 {
