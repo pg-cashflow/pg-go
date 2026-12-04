@@ -892,6 +892,7 @@ func TestDeployEnvExample_HasAllProductionRequiredKeys(t *testing.T) {
 		"JWT_SECRET",
 		"OTP_HMAC_SECRET",
 		"MAGIC_LINK_HMAC_SECRET",
+		"AUTH_AUDIT_HMAC_SECRET",
 		"PUBLIC_APP_URL",
 		"AUTH_API_REPLICA_COUNT",
 		"AUTH_CACHE_MODE",
@@ -916,6 +917,7 @@ func TestDeployEnvExample_HasAllProductionRequiredKeys(t *testing.T) {
 	t.Setenv("JWT_SECRET", "test-jwt-secret-at-least-32-chars-long")
 	t.Setenv("OTP_HMAC_SECRET", "test-otp-hmac-secret-at-least-32-chars")
 	t.Setenv("MAGIC_LINK_HMAC_SECRET", "test-magic-link-secret-at-least-32-ch")
+	t.Setenv("AUTH_AUDIT_HMAC_SECRET", "test-auth-audit-hmac-secret-32-chars")
 	t.Setenv("METRICS_SECRET", "test-metrics-secret-16c")
 	t.Setenv("ADMIN_EMAIL", "ops@example.com")
 	t.Setenv("PAYOUT_ENCRYPTION_SECRET", "test-payout-encryption-secret-32-ch")

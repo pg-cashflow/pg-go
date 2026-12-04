@@ -114,6 +114,7 @@ func TestLoad_ProductionRequiresPayoutEncryptionSecret(t *testing.T) {
 	_ = os.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
 	_ = os.Setenv("APP_ENV", "production")
 	_ = os.Setenv("FIREBASE_PROJECT_ID", "firebase-project-id")
 	_ = os.Setenv("PAYOUT_CHECKSUM_SECRET", "checksum-secret-min-32-chars-long-abc")
@@ -162,6 +163,7 @@ func TestLoad_ProductionRequiresSMTPHost(t *testing.T) {
 	_ = os.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
 	_ = os.Setenv("APP_ENV", "production")
 	_ = os.Setenv("FIREBASE_PROJECT_ID", "firebase-project-id")
 	_ = os.Setenv("PAYOUT_CHECKSUM_SECRET", "checksum-secret-min-32-chars-long-abc")
@@ -209,6 +211,7 @@ func TestLoad_CashfreePGBaseURL(t *testing.T) {
 	_ = os.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
 	_ = os.Setenv("APP_ENV", "development")
 
 	// Case 1: Unset default returns empty string and succeeds
@@ -298,6 +301,7 @@ func TestLoad_CashfreePGBaseURL_ProductionGuard(t *testing.T) {
 		_ = os.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
 		_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 		_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+		_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
 		_ = os.Setenv("FIREBASE_PROJECT_ID", "firebase-project-id")
 		_ = os.Setenv("PAYOUT_ENCRYPTION_SECRET", "payout-secret-min-32-chars-long-abc")
 		_ = os.Setenv("PAYOUT_CHECKSUM_SECRET", "checksum-secret-min-32-chars-long-abc")
@@ -408,6 +412,7 @@ func TestLoadRejectsNonPositiveWebhookTimestampTolerance(t *testing.T) {
 	_ = os.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
 	_ = os.Setenv("FIREBASE_PROJECT_ID", "firebase-project-id")
 	_ = os.Setenv("PAYOUT_ENCRYPTION_SECRET", "payout-secret-min-32-chars-long-abc")
 
@@ -556,6 +561,7 @@ func TestLoad_PublicAppURL(t *testing.T) {
 	_ = os.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
 
 	// 1. FRONTEND_URL alone
 	_ = os.Setenv("FRONTEND_URL", "https://frontend.example.com")
@@ -785,6 +791,7 @@ func TestLoad_KYCIdentitySecrets_Wiring(t *testing.T) {
 	_ = os.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
 
 	// Case 1: KYC_IDENTITY_SECRETS unset → field is nil, not an empty map
 	cfg, err := Load()
@@ -846,6 +853,7 @@ func TestLoad_AppEnvNormalization(t *testing.T) {
 	_ = os.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
 
 	// Test 1: Mixed case and whitespace for development
 	_ = os.Setenv("APP_ENV", "  DeVeLoPmEnT  ")
@@ -889,6 +897,7 @@ func TestLoad_RefundWindowDays(t *testing.T) {
 	_ = os.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
 
 	// 1. Default should be 120
 	_ = os.Unsetenv("REFUND_WINDOW_DAYS")
@@ -930,6 +939,7 @@ func TestWebhookAPIVersion_DefaultIs2026_01_01(t *testing.T) {
 	_ = os.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
 	_ = os.Unsetenv("CASHFREE_API_VERSION")
 
 	cfg, err := Load()
@@ -976,6 +986,7 @@ func TestLoad_StrictVersionedApprovalKeysAndStagingDispatch(t *testing.T) {
 	_ = os.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
 
 	// 1. Malformed PAYOUT_APPROVAL_KEYS (missing colon) must fail
 	_ = os.Setenv("PAYOUT_APPROVAL_KEYS", "v1_without_colon")
@@ -1037,6 +1048,7 @@ func TestLoad_ProductionRequiresHTTPSFrontendURLWhenPGEnabled(t *testing.T) {
 	_ = os.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
 	_ = os.Setenv("APP_ENV", "production")
 	_ = os.Setenv("FIREBASE_PROJECT_ID", "firebase-project-id")
 	_ = os.Setenv("PAYOUT_ENCRYPTION_SECRET", "payout-enc-secret-32-chars-long!!")
@@ -1069,5 +1081,37 @@ func TestLoad_ProductionRequiresHTTPSFrontendURLWhenPGEnabled(t *testing.T) {
 	_ = os.Setenv("PUBLIC_APP_URL", "https://app.example.com")
 	if _, err := Load(); err != nil {
 		t.Fatalf("expected valid https PUBLIC_APP_URL to succeed, got: %v", err)
+	}
+}
+
+func TestLoad_ProductionRequiresIndependentAuthAuditHMACSecret(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	t.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
+	t.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
+	t.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("FIREBASE_PROJECT_ID", "proj-1")
+	t.Setenv("PAYOUT_ENCRYPTION_SECRET", "enc-secret-min-32-chars-long-abc")
+	t.Setenv("PAYOUT_CHECKSUM_SECRET", "chk-secret-min-32-chars-long-abc")
+	t.Setenv("PAYOUT_APPROVAL_SECRET", "app-secret-min-32-chars-long-abc")
+	t.Setenv("SMTP_HOST", "smtp.example.com")
+	t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
+
+	// Missing AUTH_AUDIT_HMAC_SECRET must fail.
+	t.Setenv("AUTH_AUDIT_HMAC_SECRET", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error when AUTH_AUDIT_HMAC_SECRET is empty in production")
+	}
+
+	// Reusing JWT_SECRET must fail.
+	t.Setenv("AUTH_AUDIT_HMAC_SECRET", "jwt-secret-min-32-chars-long-abc")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected error when AUTH_AUDIT_HMAC_SECRET reuses JWT_SECRET")
+	}
+
+	// Independent >=32-byte secret succeeds.
+	t.Setenv("AUTH_AUDIT_HMAC_SECRET", "independent-audit-hmac-secret-32c")
+	if _, err := Load(); err != nil {
+		t.Fatalf("expected independent AUTH_AUDIT_HMAC_SECRET to succeed, got: %v", err)
 	}
 }
