@@ -90,3 +90,7 @@ func (r *AuthIdentityRepo) IncrementTokenVersion(ctx context.Context, id uuid.UU
 func (r *AuthIdentityRepo) IsFamilyActive(ctx context.Context, familyID uuid.UUID) (bool, error) {
 	return r.users.IsFamilyActive(ctx, familyID)
 }
+
+func (r *AuthIdentityRepo) SetPropertyID(ctx context.Context, userID, propertyID uuid.UUID) error {
+	return r.users.SetPropertyID(ctx, userID, propertyID)
+}
