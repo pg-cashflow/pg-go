@@ -201,6 +201,9 @@ func (c *Config) ValidateForRealDeployment() error {
 			errs = append(errs, "METRICS_SECRET is required in production")
 		}
 	}
+	if (c.AppEnv == "production" || c.AppEnv == "staging") && strings.EqualFold(strings.TrimSpace(os.Getenv("METRICS_ALLOW_OPEN")), "true") {
+		errs = append(errs, fmt.Sprintf("METRICS_ALLOW_OPEN=true is forbidden in %s", c.AppEnv))
+	}
 
 	// --- Frontend / Public App URL validation (Finding 5) ---
 	frontendURL := strings.TrimSpace(c.FrontendURL)

@@ -301,5 +301,25 @@ func TestManagerCapabilityNegativeMatrixAndRatchet(t *testing.T) {
 				t.Fatalf("expected 503 on capability store error for %s, got %d (%s)", routeKey, w.Code, w.Body.String())
 			}
 		})
+
+		for _, capName := range reqCaps {
+			capName := capName
+			t.Run(routeKey+"/positive_grant_"+capName, func(t *testing.T) {
+				grants := map[string]bool{
+					f.propA.String() + "|" + f.managerUser.ID.String() + "|" + capName: true,
+				}
+				r := newManagerCapTestRouter(f, &scopedCapStore{grants: grants})
+				req := httptest.NewRequest(method, fillPath(rawPath, f.propA), nil)
+				req.Header.Set("Authorization", "Bearer "+mgrToken)
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, req)
+				if w.Code == http.StatusUnauthorized {
+					t.Fatalf("expected positive grant %q to pass auth guard on %s, got 401 (%s)", capName, routeKey, w.Body.String())
+				}
+				if w.Code == http.StatusForbidden && (strings.Contains(w.Body.String(), "insufficient capability") || strings.Contains(w.Body.String(), `"auth.forbidden"`)) {
+					t.Fatalf("expected positive grant %q to pass capability guard on %s, got 403 (%s)", capName, routeKey, w.Body.String())
+				}
+			})
+		}
 	}
 }

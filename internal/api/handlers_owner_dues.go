@@ -97,6 +97,8 @@ func (h *Handlers) WaiveDue(c *gin.Context) {
 		StepUpAuthInput
 	}
 	_ = c.ShouldBindJSON(&body)
+	body.StepUpAuthInput.Purpose = "waive_due:" + id.String()
+	body.StepUpAuthInput.BatchID = nil
 	if _, ok := h.verifyDualControlOrStepUp(c, pid, uid, nil, body.StepUpAuthInput); !ok {
 		return
 	}

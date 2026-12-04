@@ -612,6 +612,8 @@ func (h *Handlers) ReopenFinanceTieOut(c *gin.Context) {
 	}
 
 	// Enforce cryptographic step-up OTP / dual control before an owner can reopen a closed period
+	req.StepUpAuthInput.Purpose = fmt.Sprintf("reopen_tie_out:%s", req.Period)
+	req.StepUpAuthInput.BatchID = nil
 	if _, ok := h.verifyDualControlOrStepUp(c, pid, uid, nil, req.StepUpAuthInput); !ok {
 		return
 	}

@@ -54,13 +54,13 @@ var matrixCallers = []matrixCaller{callerAnon, callerOwner, callerManager, calle
 type routeClass struct {
 	allowed map[matrixCaller]bool
 	// anonOK marks public routes: anonymous callers must not be rejected for auth.
-	anonOK bool
+	anonOK      bool
+	secretGated bool
 }
 
 var exactPublicPaths = map[string]bool{
 	"/healthz":                       true,
 	"/healthz/workers":               true,
-	"/metrics":                       true,
 	"/p/:token":                      true,
 	"/p/:token/push/subscribe":       true,
 	"/webhooks/cashfree":             true,
@@ -69,7 +69,6 @@ var exactPublicPaths = map[string]bool{
 	"/webhooks/cashfree/settlements": true,
 	"/api/healthz":                   true,
 	"/api/healthz/workers":           true,
-	"/api/metrics":                   true,
 	"/api/push/vapid-public-key":     true,
 	"/api/join/invite/:code":         true,
 	"/api/owner/calendar.ics":        true,
@@ -99,6 +98,8 @@ func classifyRoute(path string) (routeClass, bool) {
 	case path == "/api/join/me", path == "/api/join",
 		path == "/api/join/waitlist", path == "/api/join/waitlist/accept":
 		return routeClass{allowed: allow(callerPendingJoin)}, true
+	case path == "/metrics", path == "/api/metrics":
+		return routeClass{secretGated: true}, true
 	case exactPublicPaths[path]:
 		// Exact reviewed public routes. Prefix matching prohibited to prevent unreviewed open routes.
 		return routeClass{anonOK: true}, true
@@ -186,6 +187,7 @@ func (f *matrixFixture) newRouter() *gin.Engine {
 	}}
 	return NewRouter(Deps{
 		JWTSecret:       f.secret,
+		MetricsSecret:   "matrix-metrics-secret",
 		MagicLink:       &stubRouterMagicLink{},
 		PropertyStore:   propertyStore,
 		UserStore:       userStore,
@@ -321,6 +323,27 @@ func TestRouteRoleAuthorizationMatrix(t *testing.T) {
 		path := fillPath(rt.Path, f.propA)
 		name := rt.Method + " " + rt.Path
 		t.Run(name, func(t *testing.T) {
+			if class.secretGated {
+				resAnon := f.do(t, f.newRouter(), rt.Method, path, callerAnon, nil)
+				cases++
+				if resAnon.status != http.StatusUnauthorized {
+					t.Errorf("secret-gated route %s anonymous: got %d, want 401", name, resAnon.status)
+				}
+				resJWT := f.do(t, f.newRouter(), rt.Method, path, callerOwner, nil)
+				cases++
+				if resJWT.status != http.StatusUnauthorized {
+					t.Errorf("secret-gated route %s JWT-only: got %d, want 401", name, resJWT.status)
+				}
+				req := httptest.NewRequest(rt.Method, path, nil)
+				req.Header.Set("X-Metrics-Token", "matrix-metrics-secret")
+				w := httptest.NewRecorder()
+				f.newRouter().ServeHTTP(w, req)
+				cases++
+				if w.Code != http.StatusOK {
+					t.Errorf("secret-gated route %s with X-Metrics-Token: got %d, want 200", name, w.Code)
+				}
+				return
+			}
 			// Public routes: an anonymous caller must not be told to authenticate.
 			if class.anonOK {
 				res := f.do(t, f.newRouter(), rt.Method, path, callerAnon, nil)

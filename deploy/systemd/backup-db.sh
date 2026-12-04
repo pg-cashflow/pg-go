@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 # Nightly PostgreSQL backup to Cloudflare R2 (custom archive + manifest).
 # Required environment variables:
@@ -12,6 +13,16 @@ set -euo pipefail
 
 : "${BACKUP_DATABASE_URL:?BACKUP_DATABASE_URL must be set}"
 : "${BACKUP_R2_BUCKET:?BACKUP_R2_BUCKET must be set}"
+
+APP_ENV="${APP_ENV:-production}"
+case "$APP_ENV" in
+  development|dev|test|local)
+    ;;
+  *)
+    : "${BACKUP_AGE_RECIPIENT:?BACKUP_AGE_RECIPIENT must be set in ${APP_ENV}}"
+    command -v age >/dev/null 2>&1 || { echo "age executable is required for encrypted backups" >&2; exit 1; }
+    ;;
+esac
 
 UPLOAD_TOOL="${BACKUP_UPLOAD_TOOL:-rclone}"
 STAMP_UTC="$(date -u +%Y%m%dT%H%M%SZ)"

@@ -116,7 +116,7 @@ func (h *Handlers) verifyDualControlOrStepUp(
 				respondErr(c, clientErrWithCode(http.StatusUnauthorized, "payout approval code locked due to too many failed attempts; please request a new code", apierr.CodeAuthOtpLocked))
 				return "", false
 			}
-			slog.Error("verifyDualControlOrStepUp: step-up authentication failed", "err", err, "user_id", uid, "phone", phone)
+			slog.Error("verifyDualControlOrStepUp: step-up authentication failed", "err", err, "user_id", uid, "purpose", purpose)
 			respondErr(c, clientErr(http.StatusServiceUnavailable, "step-up authentication service temporarily unavailable"))
 			return "", false
 		}

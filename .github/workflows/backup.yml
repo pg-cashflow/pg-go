@@ -14,12 +14,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install pg_dump and rclone
+      - name: Install pg_dump, age, and rclone
         run: |
           sudo apt-get update
-          sudo apt-get install -y postgresql-client rclone gzip
+          sudo apt-get install -y postgresql-client rclone gzip age
 
-      - name: Dump, gzip, upload to R2
+      - name: Dump, gzip, encrypt, and upload to R2
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
@@ -27,4 +27,5 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           RCLONE_CONFIG_R2_TYPE: ${{ secrets.RCLONE_CONFIG_R2_TYPE }}
+          BACKUP_AGE_RECIPIENT: ${{ secrets.BACKUP_AGE_RECIPIENT }}
         run: bash scripts/backup-r2.sh

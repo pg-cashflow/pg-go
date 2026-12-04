@@ -23,6 +23,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: pg-go
+          persist-credentials: false
 
       - name: Checkout pg-react
         uses: actions/checkout@v4
@@ -30,6 +31,7 @@ jobs:
           repository: pg-cashflow/pg-react
           path: pg-react
           token: ${{ secrets.GH_PAT }}
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -44,6 +46,7 @@ jobs:
           PG_GO_ERROR_CODES: ${{ github.workspace }}/pg-go/internal/apierr/error-codes.json
         run: |
           npm ci
+          npm audit --audit-level=high
           npm run lint
           npm run check:error-codes
           npm run test

@@ -32,12 +32,21 @@ func (h *Handlers) isProduction() bool {
 }
 
 // refreshCookieSecure reports whether the refresh cookie must carry the Secure flag.
-// Production always sets it. Otherwise it is set whenever the request arrived over HTTPS,
-// directly or through a reverse proxy. Setting Secure can only restrict the cookie, so a
-// spoofed X-Forwarded-Proto cannot weaken it.
+// Production always sets it. Staging with an HTTPS public URL always sets it.
+// Staging (and any environment with TrustedProxies configured) only trusts
+// X-Forwarded-Proto: https from a trusted proxy peer.
 func (h *Handlers) refreshCookieSecure(c *gin.Context) bool {
 	if h.isProduction() || c.Request.TLS != nil {
 		return true
+	}
+	isStaging := strings.EqualFold(strings.TrimSpace(h.AppEnv), "staging")
+	if isStaging && strings.HasPrefix(strings.ToLower(strings.TrimSpace(h.FrontendURL)), "https://") {
+		return true
+	}
+	if isStaging || len(h.TrustedProxies) > 0 {
+		trustedPeer := c.GetBool("proxy.trusted_peer") ||
+			(c.Request != nil && isTrustedProxyPeer(c.Request.RemoteAddr, h.TrustedProxies))
+		return trustedPeer && strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
 	}
 	return strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
 }

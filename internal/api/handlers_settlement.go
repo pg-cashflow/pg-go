@@ -149,6 +149,8 @@ func (h *Handlers) OwnerResolveSettlementDiscrepancy(c *gin.Context) {
 	}
 
 	// Cryptographic step-up / dual-control enforcement
+	body.StepUpAuthInput.Purpose = fmt.Sprintf("resolve_settlement:%s", id.String())
+	body.StepUpAuthInput.BatchID = nil
 	if _, ok := h.verifyDualControlOrStepUp(c, pid, uid, nil, body.StepUpAuthInput); !ok {
 		return
 	}

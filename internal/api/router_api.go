@@ -11,7 +11,7 @@ func registerAPIRoutes(r *gin.Engine, d Deps, h *Handlers, health gin.HandlerFun
 	api := r.Group("/api", NoStoreAPI())
 	api.GET("/healthz", health)
 	api.GET("/healthz/workers", workerHealthHandler(d.WorkerHealth))
-	api.GET("/metrics", metricsAuth(d.JWTSecret, d.MetricsSecret), h.Metrics)
+	api.GET("/metrics", metricsAuthForEnv(d.AppEnv, d.JWTSecret, d.MetricsSecret), h.Metrics)
 	api.GET("/push/vapid-public-key", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"public_key": d.VAPIDPublicKey})
 	})
@@ -62,7 +62,7 @@ func registerAPIRoutes(r *gin.Engine, d Deps, h *Handlers, health gin.HandlerFun
 	registerTenantRoutes(tenant, tenantAuth, h)
 
 	platform := api.Group("/platform", auth.RequireAuthoritativeAuth(), auth.RequirePlatformOps(d.JWTSecret, d.AuthUserRepo))
-	registerPlatformRoutes(platform, h)
+	registerPlatformRoutes(platform, d, h)
 
 	api.GET("/search", auth.RequireAuthenticatedRole(d.JWTSecret, d.AuthUserRepo), auth.RequireTenantLinkedIfTenant(), auth.RequireActiveTenantIfTenant(d.AuthTenantRepo), userOrIPRateLimit(120.0/60, 20), h.Search)
 	api.GET("/locales", h.ListLocales)
@@ -83,7 +83,8 @@ func registerAPIRoutes(r *gin.Engine, d Deps, h *Handlers, health gin.HandlerFun
 
 }
 
-func registerPlatformRoutes(platform *gin.RouterGroup, h *Handlers) {
+func registerPlatformRoutes(platform *gin.RouterGroup, d Deps, h *Handlers) {
+	platform.GET("/workers/health", platformWorkerHealthHandler(d.WorkerHealth))
 	payouts := platform.Group("/payouts")
 	{
 		payouts.GET("/exceptions", h.PlatformListPayoutExceptions)

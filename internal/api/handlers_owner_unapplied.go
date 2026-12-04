@@ -168,9 +168,8 @@ func (h *Handlers) OwnerApplyUnappliedReceiptCredit(c *gin.Context) {
 	}
 
 	// 2. Cryptographic Step-Up Authentication / Dual Control Verification
-	if req.StepUpAuth.Purpose == "" {
-		req.StepUpAuth.Purpose = "unapplied_receipt_resolution"
-	}
+	req.StepUpAuth.Purpose = fmt.Sprintf("unapplied_receipt_credit:%s", receiptID.String())
+	req.StepUpAuth.BatchID = nil
 	if _, ok := h.verifyDualControlOrStepUp(c, pid, uid, nil, req.StepUpAuth); !ok {
 		return
 	}

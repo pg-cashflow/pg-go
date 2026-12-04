@@ -50,9 +50,15 @@ func redactLogPath(rawPath string) string {
 
 // metricsAuth is the only gate for GET /metrics and GET /api/metrics.
 func metricsAuth(jwtSecret, metricsSecret string) gin.HandlerFunc {
+	return metricsAuthForEnv(os.Getenv("APP_ENV"), jwtSecret, metricsSecret)
+}
+
+func metricsAuthForEnv(appEnv, jwtSecret, metricsSecret string) gin.HandlerFunc {
 	_ = jwtSecret
+	isRestrictedEnv := strings.EqualFold(strings.TrimSpace(appEnv), "production") ||
+		strings.EqualFold(strings.TrimSpace(appEnv), "staging")
 	return func(c *gin.Context) {
-		allowOpen := strings.EqualFold(os.Getenv("METRICS_ALLOW_OPEN"), "true")
+		allowOpen := !isRestrictedEnv && strings.EqualFold(os.Getenv("METRICS_ALLOW_OPEN"), "true")
 		if metricsSecret != "" {
 			tok := c.GetHeader("X-Metrics-Token")
 			if subtle.ConstantTimeCompare([]byte(tok), []byte(metricsSecret)) == 1 {
@@ -115,8 +121,12 @@ func legacyAppShellEnabled(d Deps) bool {
 // from forging client IP addresses and bypassing rate limits or audit logs.
 func CloudflareRealIP(trustedProxies []string) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		trusted := isTrustedProxyPeer(c.Request.RemoteAddr, trustedProxies)
+		if trusted {
+			c.Set("proxy.trusted_peer", true)
+		}
 		cfIP := strings.TrimSpace(c.GetHeader("CF-Connecting-IP"))
-		if cfIP != "" && isTrustedProxyPeer(c.Request.RemoteAddr, trustedProxies) {
+		if cfIP != "" && trusted {
 			// Preserve the existing port so that net.SplitHostPort works on RemoteAddr.
 			c.Request.RemoteAddr = cfIP + ":0"
 		}

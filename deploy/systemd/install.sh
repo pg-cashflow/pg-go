@@ -24,6 +24,7 @@ JOBS=(
     "pg-slot-invite-expiry"
     "pg-waitlist-offer-expiry"
     "pg-join-pending-expiry"
+    "pg-backup"
 )
 
 for job in "${JOBS[@]}"; do
@@ -45,4 +46,4 @@ done
 echo "==> Timer status summary:"
 systemctl list-timers --all | grep pg- || true
 
-echo "==> All 12 background job timers installed and activated successfully!"
+echo "==> All ${#JOBS[@]} background job timers installed and activated successfully!"
