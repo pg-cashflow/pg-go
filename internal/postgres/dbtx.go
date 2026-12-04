@@ -76,9 +76,10 @@ func WithinTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if propID, ok := requestscope.PropertyIDFromContext(ctx); ok && propID != uuid.Nil {
-		if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.current_property_id', $1, true)", propID.String()); err != nil {
-			return fmt.Errorf("set local app.current_property_id: %w", err)
+	userGuc, propGuc := scopeGUCs(ctx)
+	if userGuc != "" || propGuc != "" {
+		if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.current_user_id', $1, true), set_config('app.current_property_id', $2, true)", userGuc, propGuc); err != nil {
+			return fmt.Errorf("set local request scope: %w", err)
 		}
 	}
 
@@ -106,7 +107,7 @@ func WithinPropertyTx(ctx context.Context, pool *pgxpool.Pool, propID uuid.UUID,
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.current_property_id', $1, true)", propID.String()); err != nil {
+	if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.current_user_id', '', true), set_config('app.current_property_id', $1, true)", propID.String()); err != nil {
 		return fmt.Errorf("set property scope: %w", err)
 	}
 	if err := fn(tx); err != nil {
@@ -131,7 +132,7 @@ func WithinPlatformOpsTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_platform_ops', true), set_config('app.current_property_id', '', true)"); err != nil {
+	if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_platform_ops', true), set_config('app.current_user_id', '', true), set_config('app.current_property_id', '', true)"); err != nil {
 		return fmt.Errorf("set platform_ops role: %w", err)
 	}
 	var currentRole string

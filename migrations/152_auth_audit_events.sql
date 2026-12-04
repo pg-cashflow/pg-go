@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS auth_audit_events (
     request_id            UUID,
     identity_fingerprint  TEXT,
     client_ip_fingerprint TEXT,
+    fingerprint_key_version SMALLINT  NOT NULL DEFAULT 1,
     metadata              JSONB       NOT NULL DEFAULT '{}'::jsonb,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -58,9 +59,9 @@ CREATE TRIGGER trg_auth_audit_events_append_only
 
 -- Least-privilege grants and forced RLS.
 REVOKE ALL ON auth_audit_events FROM PUBLIC;
-REVOKE UPDATE, DELETE, TRUNCATE ON auth_audit_events FROM pgapp_app, pgapp_maint, pgapp_worker, pgapp_platform_ops;
+REVOKE SELECT, UPDATE, DELETE, TRUNCATE ON auth_audit_events FROM pgapp_app, pgapp_maint, pgapp_worker, pgapp_platform_ops;
 
-GRANT INSERT, SELECT ON auth_audit_events TO pgapp_app;
+GRANT INSERT ON auth_audit_events TO pgapp_app, pgapp_maint;
 GRANT SELECT ON auth_audit_events TO pgapp_maint, pgapp_platform_ops;
 
 ALTER TABLE auth_audit_events ENABLE ROW LEVEL SECURITY;
@@ -70,15 +71,10 @@ DROP POLICY IF EXISTS auth_audit_app_insert_only ON auth_audit_events;
 CREATE POLICY auth_audit_app_insert_only
     ON auth_audit_events
     FOR INSERT
-    TO pgapp_app
+    TO pgapp_app, pgapp_maint
     WITH CHECK (true);
 
 DROP POLICY IF EXISTS auth_audit_app_select ON auth_audit_events;
-CREATE POLICY auth_audit_app_select
-    ON auth_audit_events
-    FOR SELECT
-    TO pgapp_app
-    USING (true);
 
 DROP POLICY IF EXISTS auth_audit_maint_select ON auth_audit_events;
 CREATE POLICY auth_audit_maint_select

@@ -19,6 +19,7 @@ type Config struct {
 	JWTSecret                    string
 	OTPHMACSecret                string
 	MagicLinkHMACSecret          string
+	AuthAuditHMACSecret          string
 	MagicLinkBaseURL             string
 	SMTPHost                     string
 	SMTPPort                     string
@@ -134,6 +135,7 @@ func Load() (*Config, error) {
 		JWTSecret:                         os.Getenv("JWT_SECRET"),
 		OTPHMACSecret:                     os.Getenv("OTP_HMAC_SECRET"),
 		MagicLinkHMACSecret:               os.Getenv("MAGIC_LINK_HMAC_SECRET"),
+		AuthAuditHMACSecret:               os.Getenv("AUTH_AUDIT_HMAC_SECRET"),
 		MagicLinkBaseURL:                  os.Getenv("MAGIC_LINK_BASE_URL"),
 		SMTPHost:                          os.Getenv("SMTP_HOST"),
 		SMTPPort:                          envOr("SMTP_PORT", "587"),
@@ -299,6 +301,22 @@ func Load() (*Config, error) {
 		// and recording 127.0.0.1 in every audit and consent log.
 		if len(cfg.TrustedProxies) == 0 {
 			return nil, fmt.Errorf("TRUSTED_PROXIES must be set in production (set to the cloudflared/load-balancer IP or CIDR, e.g. '127.0.0.1')")
+		}
+	}
+	requireAuditHMAC := cfg.AppEnv == "production" || cfg.AppEnv == "staging"
+	if requireAuditHMAC {
+		auditSec := strings.TrimSpace(cfg.AuthAuditHMACSecret)
+		if len(auditSec) < 32 {
+			return nil, fmt.Errorf("AUTH_AUDIT_HMAC_SECRET is required in %s and must be at least 32 bytes", cfg.AppEnv)
+		}
+		lowerAudit := strings.ToLower(auditSec)
+		for _, placeholder := range []string{"changeme", "placeholder", "replace-me", "dev-secret", "test-secret"} {
+			if strings.Contains(lowerAudit, placeholder) {
+				return nil, fmt.Errorf("AUTH_AUDIT_HMAC_SECRET must not be a placeholder value in %s", cfg.AppEnv)
+			}
+		}
+		if auditSec == cfg.JWTSecret || auditSec == cfg.OTPHMACSecret || auditSec == cfg.MagicLinkHMACSecret {
+			return nil, fmt.Errorf("AUTH_AUDIT_HMAC_SECRET must be independent and must not reuse JWT_SECRET, OTP_HMAC_SECRET, or MAGIC_LINK_HMAC_SECRET")
 		}
 	}
 	requireApprovalKeys := cfg.AppEnv == "production" ||

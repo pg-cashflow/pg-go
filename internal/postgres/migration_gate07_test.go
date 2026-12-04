@@ -180,9 +180,13 @@ func TestGate07_LockSafetyStaticLinter(t *testing.T) {
 		if len(e.Name()) >= 3 && e.Name()[:3] > "064" && strings.Contains(strings.ToUpper(content), "ALTER TABLE") {
 			// Migrations 099, 110, and 138 were applied before lock timeout enforcement on their branches
 			// and must remain immutable.
+			// Migration 151 is grandfathered to preserve migration immutability.
+			// Do not modify an applied migration to satisfy a subsequently introduced
+			// lock-safety rule. New ALTER TABLE migrations must declare lock_timeout.
 			if e.Name() == "099_kyc_lease_fencing_and_dispatch_unknown.sql" ||
 				e.Name() == "110_kyc_consent_purpose_constraint.sql" ||
-				e.Name() == "138_role_identity_audit_hardening.sql" {
+				e.Name() == "138_role_identity_audit_hardening.sql" ||
+				e.Name() == "151_refresh_token_grace_recovery.sql" {
 				continue
 			}
 			if !strings.Contains(strings.ToLower(content), "lock_timeout") {

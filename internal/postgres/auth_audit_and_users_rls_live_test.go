@@ -10,7 +10,18 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
+
+func TestAuthAuditRepoNilFailsClosed(t *testing.T) {
+	var nilRepo *AuthAuditRepo
+	if err := nilRepo.Record(context.Background(), AuthAuditEvent{EventType: "auth.login", Outcome: "failure"}); err == nil {
+		t.Fatal("expected nil AuthAuditRepo.Record to return error")
+	}
+	if err := NewAuthAuditRepo(nil).Record(context.Background(), AuthAuditEvent{EventType: "auth.login", Outcome: "failure"}); err == nil {
+		t.Fatal("expected uninitialized AuthAuditRepo.Record to return error")
+	}
+}
 
 func TestAuthAuditEventsAppInsertOnlyAndAppendOnly(t *testing.T) {
 	pool, _ := setupLiveTestPool(t, 60*time.Second)
@@ -70,6 +81,22 @@ func TestAuthAuditEventsAppInsertOnlyAndAppendOnly(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("delete guard check failed: %v", err)
+	}
+
+	// Verify pgapp_app cannot SELECT from auth_audit_events (INSERT-only).
+	err = WithinTx(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_app"); err != nil {
+			return err
+		}
+		var cnt int
+		selErr := tx.QueryRow(ctx, `SELECT COUNT(*) FROM auth_audit_events`).Scan(&cnt)
+		if selErr == nil {
+			return fmt.Errorf("expected SELECT on auth_audit_events to be denied for pgapp_app")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("select denial check failed: %v", err)
 	}
 }
 
@@ -185,12 +212,13 @@ func TestLiveUsers_ForceRLSAndAuthLookupIsolation(t *testing.T) {
 		t.Fatalf("self-user pgapp_app check failed: %v", err)
 	}
 
-	// 4. SECURITY DEFINER AuthIdentityRepo lookups work as pgapp_app without property/user GUC.
+	// 4. SECURITY DEFINER AuthIdentityRepo lookups work as pgapp_app without property/user GUC,
+	//    and GetByID uses requestscope.WithUserID self-scope RLS.
 	err = WithinTx(ctx, pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_app"); err != nil {
 			return err
 		}
-		repo := NewAuthIdentityRepo(tx, NewUserRepo(tx))
+		repo := NewAuthIdentityRepo(tx, tx)
 		u, err := repo.GetByPhone(ctx, phoneA)
 		if err != nil || u.ID != userA {
 			return fmt.Errorf("GetByPhone failed: u=%v err=%v", u, err)
@@ -209,6 +237,35 @@ func TestLiveUsers_ForceRLSAndAuthLookupIsolation(t *testing.T) {
 		t.Fatalf("SECURITY DEFINER auth lookup check failed: %v", err)
 	}
 
+	// 4b. ScopedDB + requestscope.WithUserID self-scope allows own row and denies other user.
+	scoped := NewScopedDB(pool)
+	selfCtx := requestscope.WithUserID(ctx, userA)
+	selfRepo := NewAuthIdentityRepo(scoped, pool)
+	if u, err := selfRepo.GetByID(selfCtx, userA); err != nil || u.ID != userA {
+		t.Fatalf("ScopedDB self-scope GetByID(userA) failed: u=%v err=%v", u, err)
+	}
+	if _, err := selfRepo.GetByID(selfCtx, userB); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("expected pgx.ErrNoRows for self-scope GetByID(userB), got %v", err)
+	}
+
+	// 4c. pgapp_maint without property context fails closed (0 rows).
+	err = WithinTx(ctx, pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_maint"); err != nil {
+			return err
+		}
+		var count int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE id IN ($1, $2)`, userA, userB).Scan(&count); err != nil {
+			return err
+		}
+		if count != 0 {
+			return fmt.Errorf("expected pgapp_maint without property context to see 0 users, got %d", count)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("pgapp_maint fail-closed check failed: %v", err)
+	}
+
 	// 5. Revoked user_identities row must return pgx.ErrNoRows (no legacy fallback).
 	_, err = pool.Exec(ctx, `
 		INSERT INTO user_identities (user_id, firebase_project_id, firebase_uid, provider, status, link_method)
@@ -225,7 +282,7 @@ func TestLiveUsers_ForceRLSAndAuthLookupIsolation(t *testing.T) {
 		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_app"); err != nil {
 			return err
 		}
-		repo := NewAuthIdentityRepo(tx, NewUserRepo(tx))
+		repo := NewAuthIdentityRepo(tx, tx)
 		_, err := repo.GetByFirebaseUID(ctx, fbA)
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("expected pgx.ErrNoRows for revoked identity, got %v", err)

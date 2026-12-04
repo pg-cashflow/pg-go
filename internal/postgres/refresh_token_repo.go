@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"time"
 
@@ -37,6 +38,20 @@ func (r *RefreshTokenRepo) WithTx(tx pgx.Tx) *RefreshTokenRepo {
 }
 
 func (r *RefreshTokenRepo) StoreRefreshToken(ctx context.Context, rt *domain.RefreshToken) error {
+	return r.storeRefreshToken(ctx, r.db, rt)
+}
+
+func (r *RefreshTokenRepo) StoreRefreshTokenWithAudit(ctx context.Context, rt *domain.RefreshToken, ev AuthAuditEvent) error {
+	return ExecuteInTx(ctx, r.db, func(tx pgx.Tx) error {
+		if err := r.storeRefreshToken(ctx, tx, rt); err != nil {
+			return err
+		}
+		ev.SessionFamilyID = &rt.FamilyID
+		return NewAuthAuditRepo(tx).Record(ctx, ev)
+	})
+}
+
+func (r *RefreshTokenRepo) storeRefreshToken(ctx context.Context, db DBTX, rt *domain.RefreshToken) error {
 	if rt.ID == uuid.Nil {
 		rt.ID = uuid.New()
 	}
@@ -49,7 +64,7 @@ func (r *RefreshTokenRepo) StoreRefreshToken(ctx context.Context, rt *domain.Ref
 	if rt.LastUsedAt.IsZero() {
 		rt.LastUsedAt = rt.CreatedAt
 	}
-	_, err := r.db.Exec(ctx, `
+	_, err := db.Exec(ctx, `
 		INSERT INTO refresh_tokens (id, user_id, family_id, token_hash, expires_at, revoked, revoked_at, family_started_at, user_agent, ip_address, last_used_at, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
 		rt.ID, rt.UserID, rt.FamilyID, rt.TokenHash, rt.ExpiresAt, rt.Revoked, rt.RevokedAt, rt.FamilyStartedAt, rt.UserAgent, rt.IPAddress, rt.LastUsedAt, rt.CreatedAt,
@@ -91,8 +106,36 @@ func (r *RefreshTokenRepo) RevokeFamily(ctx context.Context, familyID uuid.UUID)
 	return err
 }
 
+func (r *RefreshTokenRepo) RevokeFamilyWithAudit(ctx context.Context, familyID uuid.UUID, ev AuthAuditEvent) error {
+	return ExecuteInTx(ctx, r.db, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			UPDATE refresh_tokens
+			SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL
+			WHERE family_id = $1`, familyID,
+		); err != nil {
+			return err
+		}
+		ev.SessionFamilyID = &familyID
+		return NewAuthAuditRepo(tx).Record(ctx, ev)
+	})
+}
+
 func (r *RefreshTokenRepo) RevokeFamilyByUser(ctx context.Context, userID, familyID uuid.UUID) error {
-	tag, err := r.db.Exec(ctx, `
+	return r.revokeFamilyByUser(ctx, r.db, userID, familyID)
+}
+
+func (r *RefreshTokenRepo) RevokeFamilyByUserWithAudit(ctx context.Context, userID, familyID uuid.UUID, ev AuthAuditEvent) error {
+	return ExecuteInTx(ctx, r.db, func(tx pgx.Tx) error {
+		if err := r.revokeFamilyByUser(ctx, tx, userID, familyID); err != nil {
+			return err
+		}
+		ev.SessionFamilyID = &familyID
+		return NewAuthAuditRepo(tx).Record(ctx, ev)
+	})
+}
+
+func (r *RefreshTokenRepo) revokeFamilyByUser(ctx context.Context, db DBTX, userID, familyID uuid.UUID) error {
+	tag, err := db.Exec(ctx, `
 		UPDATE refresh_tokens
 		SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL
 		WHERE user_id = $1 AND family_id = $2 AND revoked = FALSE`, userID, familyID,
@@ -107,7 +150,28 @@ func (r *RefreshTokenRepo) RevokeFamilyByUser(ctx context.Context, userID, famil
 }
 
 func (r *RefreshTokenRepo) RevokeAllExceptFamily(ctx context.Context, userID, exceptFamilyID uuid.UUID) ([]uuid.UUID, error) {
-	rows, err := r.db.Query(ctx, `
+	return r.revokeAllExceptFamily(ctx, r.db, userID, exceptFamilyID)
+}
+
+func (r *RefreshTokenRepo) RevokeAllExceptFamilyWithAudit(ctx context.Context, userID, exceptFamilyID uuid.UUID, ev AuthAuditEvent) ([]uuid.UUID, error) {
+	var familyIDs []uuid.UUID
+	err := ExecuteInTx(ctx, r.db, func(tx pgx.Tx) error {
+		var err error
+		familyIDs, err = r.revokeAllExceptFamily(ctx, tx, userID, exceptFamilyID)
+		if err != nil {
+			return err
+		}
+		ev.SessionFamilyID = &exceptFamilyID
+		return NewAuthAuditRepo(tx).Record(ctx, ev)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return familyIDs, nil
+}
+
+func (r *RefreshTokenRepo) revokeAllExceptFamily(ctx context.Context, db DBTX, userID, exceptFamilyID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := db.Query(ctx, `
 		WITH revoked AS (
 			UPDATE refresh_tokens
 			SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL
@@ -183,13 +247,19 @@ func (r *RefreshTokenRepo) ListActiveSessions(ctx context.Context, userID uuid.U
 }
 
 // RotateTokenTx atomically validates, revokes, and rotates a refresh token inside a single transaction.
-// Row-level locking (FOR UPDATE) eliminates race conditions, and a short grace window (domain.RefreshGraceWindow, 30s) protects against network retransmits.
-//
-// Grace-window idempotency invariant: within RefreshGraceWindow of consuming token T, every
-// duplicate use of T must receive the same active successor without minting a new token.
-// Returns (leafToken, domain.ErrGraceWindow) so the caller can issue a fresh access token
-// without updating the refresh cookie — the client's existing cookie is already the valid successor.
 func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken) (*domain.RefreshToken, error) {
+	return r.rotateTokenTx(ctx, oldHash, newRT, nil, nil)
+}
+
+// RotateTokenWithAuditTx atomically rotates the refresh token and persists the
+// corresponding audit event in the same transaction. On replay detection, the
+// family revocation always commits; the replay audit event is attempted inside a
+// SAVEPOINT so an audit write failure never prevents revoking a compromised family.
+func (r *RefreshTokenRepo) RotateTokenWithAuditTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *AuthAuditEvent) (*domain.RefreshToken, error) {
+	return r.rotateTokenTx(ctx, oldHash, newRT, successEv, replayEv)
+}
+
+func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *AuthAuditEvent) (*domain.RefreshToken, error) {
 	var tx pgx.Tx
 	var err error
 
@@ -330,6 +400,20 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 		if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL WHERE family_id = $1`, current.FamilyID); err != nil {
 			return nil, fmt.Errorf("revoke compromised token family: %w", err)
 		}
+		if replayEv != nil {
+			ev := *replayEv
+			ev.ActorID = &current.UserID
+			ev.SubjectUserID = &current.UserID
+			ev.SessionFamilyID = &current.FamilyID
+			if auditErr := RecordBestEffortInSavepoint(ctx, tx, ev); auditErr != nil {
+				slog.Error("security.auth.replay_audit_write_failed",
+					"event", "auth.refresh_replay",
+					"session_family_id", current.FamilyID,
+					"actor_user_id", current.UserID,
+					"err", auditErr,
+				)
+			}
+		}
 		if r.pool != nil {
 			if err := tx.Commit(ctx); err != nil {
 				return nil, fmt.Errorf("commit revoke family tx: %w", err)
@@ -382,6 +466,16 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 	// 5. Mark current token revoked with timestamp, pointer to successor token, and scrub any grace recovery material.
 	if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = $1, replaced_by = $2, grace_ciphertext = NULL, grace_expires_at = NULL WHERE id = $3`, now, newRT.ID, current.ID); err != nil {
 		return nil, fmt.Errorf("revoke current token: %w", err)
+	}
+
+	if successEv != nil {
+		ev := *successEv
+		ev.ActorID = &newRT.UserID
+		ev.SubjectUserID = &newRT.UserID
+		ev.SessionFamilyID = &newRT.FamilyID
+		if err := NewAuthAuditRepo(tx).Record(ctx, ev); err != nil {
+			return nil, fmt.Errorf("record refresh audit event: %w", err)
+		}
 	}
 
 	if r.pool != nil {

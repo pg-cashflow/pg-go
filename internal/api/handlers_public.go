@@ -374,6 +374,10 @@ func authAuditReason(err error) string {
 // for administrative account freezes / deactivations.
 func (h *Handlers) recordAuthAudit(c *gin.Context, ev postgres.AuthAuditEvent) {
 	if h.AuthAudit == nil {
+		slog.Error("security.auth.audit_repo_missing",
+			"event", ev.EventType,
+			"outcome", ev.Outcome,
+		)
 		return
 	}
 	if ev.ClientIPFingerprint == "" && h.AuthAuditHMAC != "" && c != nil {
@@ -385,12 +389,17 @@ func (h *Handlers) recordAuthAudit(c *gin.Context, ev postgres.AuthAuditEvent) {
 		}
 	}
 	if err := h.AuthAudit.Record(c.Request.Context(), ev); err != nil {
-		slog.Warn("security.auth.audit_write_failed",
+		slog.Error("security.auth.audit_write_failed",
 			"event", ev.EventType,
 			"outcome", ev.Outcome,
 			"err", err,
 		)
 	}
+}
+
+func (h *Handlers) authServiceOwnsAudit() bool {
+	_, ok := h.Auth.(*auth.Service)
+	return ok
 }
 
 func (h *Handlers) userIdentityFingerprint(user *domain.User) string {
@@ -448,14 +457,16 @@ func (h *Handlers) RevokeSessions(c *gin.Context) {
 		"outcome", "success",
 		"actor_user_id", claims.UserID,
 	)
-	h.recordAuthAudit(c, postgres.AuthAuditEvent{
-		EventType:       "auth.sessions.revoke_others",
-		Outcome:         "success",
-		ActorID:         &claims.UserID,
-		SubjectUserID:   &claims.UserID,
-		PropertyID:      claims.PropertyID,
-		SessionFamilyID: claims.FamilyID,
-	})
+	if !h.authServiceOwnsAudit() {
+		h.recordAuthAudit(c, postgres.AuthAuditEvent{
+			EventType:       "auth.sessions.revoke_others",
+			Outcome:         "success",
+			ActorID:         &claims.UserID,
+			SubjectUserID:   &claims.UserID,
+			PropertyID:      claims.PropertyID,
+			SessionFamilyID: claims.FamilyID,
+		})
+	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -618,16 +629,18 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 		"user_id", user.ID,
 		"role", user.Role,
 	)
-	h.recordAuthAudit(c, postgres.AuthAuditEvent{
-		EventType:           "auth.login",
-		Outcome:             "success",
-		ActorID:             &user.ID,
-		SubjectUserID:       &user.ID,
-		PropertyID:          user.PropertyID,
-		AuthMethod:          "firebase",
-		IdentityFingerprint: h.userIdentityFingerprint(user),
-		Metadata:            map[string]any{"role": string(user.Role)},
-	})
+	if !h.authServiceOwnsAudit() {
+		h.recordAuthAudit(c, postgres.AuthAuditEvent{
+			EventType:           "auth.login",
+			Outcome:             "success",
+			ActorID:             &user.ID,
+			SubjectUserID:       &user.ID,
+			PropertyID:          user.PropertyID,
+			AuthMethod:          "firebase",
+			IdentityFingerprint: h.userIdentityFingerprint(user),
+			Metadata:            map[string]any{"role": string(user.Role)},
+		})
+	}
 	c.JSON(http.StatusOK, gin.H{"token": accToken, "user": user})
 }
 
@@ -650,12 +663,14 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 				"event", "auth.refresh_replay_detected",
 				"outcome", "blocked",
 			)
-			h.recordAuthAudit(c, postgres.AuthAuditEvent{
-				EventType:  "auth.refresh_replay",
-				Outcome:    "blocked",
-				ReasonCode: "replay_detected",
-				AuthMethod: "refresh",
-			})
+			if !h.authServiceOwnsAudit() {
+				h.recordAuthAudit(c, postgres.AuthAuditEvent{
+					EventType:  "auth.refresh_replay",
+					Outcome:    "blocked",
+					ReasonCode: "replay_detected",
+					AuthMethod: "refresh",
+				})
+			}
 		} else {
 			h.recordAuthAudit(c, postgres.AuthAuditEvent{
 				EventType:  "auth.refresh",
@@ -719,15 +734,17 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 				"user_id", user.ID,
 				"role", user.Role,
 			)
-			h.recordAuthAudit(c, postgres.AuthAuditEvent{
-				EventType:     "auth.refresh",
-				Outcome:       "success",
-				ActorID:       &user.ID,
-				SubjectUserID: &user.ID,
-				PropertyID:    user.PropertyID,
-				AuthMethod:    "refresh",
-				Metadata:      map[string]any{"role": string(user.Role)},
-			})
+			if !h.authServiceOwnsAudit() {
+				h.recordAuthAudit(c, postgres.AuthAuditEvent{
+					EventType:     "auth.refresh",
+					Outcome:       "success",
+					ActorID:       &user.ID,
+					SubjectUserID: &user.ID,
+					PropertyID:    user.PropertyID,
+					AuthMethod:    "refresh",
+					Metadata:      map[string]any{"role": string(user.Role)},
+				})
+			}
 		}
 	}
 	h.attachUserLocale(c.Request.Context(), c.Request, user)
@@ -795,16 +812,18 @@ func (h *Handlers) AuthLogout(c *gin.Context) {
 	} else if revoked == nil {
 		reasonCode = "unknown_or_already_revoked"
 	}
-	h.recordAuthAudit(c, postgres.AuthAuditEvent{
-		EventType:       "auth.logout",
-		Outcome:         "success",
-		ReasonCode:      reasonCode,
-		ActorID:         actorID,
-		SubjectUserID:   actorID,
-		SessionFamilyID: familyID,
-		AuthMethod:      "refresh",
-		Metadata:        map[string]any{"refresh_cookie_present": cookiePresent},
-	})
+	if !h.authServiceOwnsAudit() || revoked == nil {
+		h.recordAuthAudit(c, postgres.AuthAuditEvent{
+			EventType:       "auth.logout",
+			Outcome:         "success",
+			ReasonCode:      reasonCode,
+			ActorID:         actorID,
+			SubjectUserID:   actorID,
+			SessionFamilyID: familyID,
+			AuthMethod:      "refresh",
+			Metadata:        map[string]any{"refresh_cookie_present": cookiePresent},
+		})
+	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -889,14 +908,16 @@ func (h *Handlers) DeleteSession(c *gin.Context) {
 		"actor_user_id", claims.UserID,
 		"target_family_id", sessionID,
 	)
-	h.recordAuthAudit(c, postgres.AuthAuditEvent{
-		EventType:       "auth.session.revoke",
-		Outcome:         "success",
-		ActorID:         &claims.UserID,
-		SubjectUserID:   &claims.UserID,
-		PropertyID:      claims.PropertyID,
-		SessionFamilyID: &sessionID,
-	})
+	if !h.authServiceOwnsAudit() {
+		h.recordAuthAudit(c, postgres.AuthAuditEvent{
+			EventType:       "auth.session.revoke",
+			Outcome:         "success",
+			ActorID:         &claims.UserID,
+			SubjectUserID:   &claims.UserID,
+			PropertyID:      claims.PropertyID,
+			SessionFamilyID: &sessionID,
+		})
+	}
 	// If the user revoked their currently active session, clear the refresh cookie
 	if claims.FamilyID != nil && *claims.FamilyID == sessionID {
 		h.clearRefreshCookie(c)

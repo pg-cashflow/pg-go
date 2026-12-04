@@ -15,6 +15,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/invite"
 	"github.com/pg-cashflow/pg-go/internal/mailer"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 	"github.com/pg-cashflow/pg-go/internal/sms"
 )
 
@@ -92,6 +93,7 @@ type Service struct {
 	phoneLimiter   PhoneLimiter
 	otpSecret      string
 	jwtSecret      string
+	auditHMACKey   string
 	cooldownWindow time.Duration
 }
 
@@ -133,6 +135,39 @@ func (s *Service) SetMailer(m mailer.Mailer) {
 // SetRefreshTokenRepo enables refresh token family rotation and persistence.
 func (s *Service) SetRefreshTokenRepo(r RefreshTokenRepository) {
 	s.refreshRepo = r
+}
+
+// SetAuditHMACKey sets the independent HMAC key used for durable auth audit fingerprints.
+func (s *Service) SetAuditHMACKey(key string) {
+	s.auditHMACKey = strings.TrimSpace(key)
+}
+
+type auditedRefreshRepo interface {
+	StoreRefreshTokenWithAudit(ctx context.Context, rt *domain.RefreshToken, ev postgres.AuthAuditEvent) error
+	RotateTokenWithAuditTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *postgres.AuthAuditEvent) (*domain.RefreshToken, error)
+	RevokeFamilyWithAudit(ctx context.Context, familyID uuid.UUID, ev postgres.AuthAuditEvent) error
+	RevokeFamilyByUserWithAudit(ctx context.Context, userID, familyID uuid.UUID, ev postgres.AuthAuditEvent) error
+	RevokeAllExceptFamilyWithAudit(ctx context.Context, userID, exceptFamilyID uuid.UUID, ev postgres.AuthAuditEvent) ([]uuid.UUID, error)
+}
+
+func (s *Service) auditIdentityFingerprint(user *domain.User) string {
+	if user == nil || s.auditHMACKey == "" {
+		return ""
+	}
+	if strings.TrimSpace(user.Phone) != "" {
+		return postgres.AuthAuditFingerprint(s.auditHMACKey, "phone", user.Phone)
+	}
+	if strings.TrimSpace(user.Email) != "" {
+		return postgres.AuthAuditFingerprint(s.auditHMACKey, "email", user.Email)
+	}
+	return ""
+}
+
+func (s *Service) auditIPFingerprint(ip string) string {
+	if s.auditHMACKey == "" {
+		return ""
+	}
+	return postgres.AuthAuditFingerprint(s.auditHMACKey, "client_ip", ip)
 }
 
 // SetFirebaseVerifier enables POST /auth/firebase token exchange.
@@ -860,7 +895,22 @@ func (s *Service) IssueSessionWithClient(ctx context.Context, user *domain.User,
 		LastUsedAt:      now,
 		CreatedAt:       now,
 	}
-	if err := s.refreshRepo.StoreRefreshToken(ctx, rt); err != nil {
+	if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {
+		ev := postgres.AuthAuditEvent{
+			EventType:           "auth.login",
+			Outcome:             "success",
+			ActorID:             &user.ID,
+			SubjectUserID:       &user.ID,
+			PropertyID:          user.PropertyID,
+			AuthMethod:          "firebase",
+			IdentityFingerprint: s.auditIdentityFingerprint(user),
+			ClientIPFingerprint: s.auditIPFingerprint(ipAddress),
+			Metadata:            map[string]any{"role": string(user.Role)},
+		}
+		if err := audited.StoreRefreshTokenWithAudit(ctx, rt, ev); err != nil {
+			return "", "", fmt.Errorf("store refresh token with audit: %w", err)
+		}
+	} else if err := s.refreshRepo.StoreRefreshToken(ctx, rt); err != nil {
 		return "", "", fmt.Errorf("store refresh token: %w", err)
 	}
 	return accessToken, plaintext, nil
@@ -941,6 +991,7 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 		return "", "", nil, fmt.Errorf("preflight refresh token: %w", err)
 	}
 	if existingRT != nil {
+		ctx = requestscope.WithUserID(ctx, existingRT.UserID)
 		u, uerr := s.users.GetByID(ctx, existingRT.UserID)
 		if uerr != nil {
 			if errors.Is(uerr, pgx.ErrNoRows) || errors.Is(uerr, domain.ErrNotFound) {
@@ -979,7 +1030,38 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 		preStatusVerified = true
 	}
 
-	rotatedRT, err := s.refreshRepo.RotateTokenTx(ctx, oldHash, newRT)
+	var rotatedRT *domain.RefreshToken
+	if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {
+		var propID *uuid.UUID
+		var identFP string
+		var meta map[string]any
+		if preUser != nil {
+			propID = preUser.PropertyID
+			identFP = s.auditIdentityFingerprint(preUser)
+			meta = map[string]any{"role": string(preUser.Role)}
+		}
+		successEv := &postgres.AuthAuditEvent{
+			EventType:           "auth.refresh",
+			Outcome:             "success",
+			PropertyID:          propID,
+			AuthMethod:          "refresh",
+			IdentityFingerprint: identFP,
+			ClientIPFingerprint: s.auditIPFingerprint(ipAddress),
+			Metadata:            meta,
+		}
+		replayEv := &postgres.AuthAuditEvent{
+			EventType:           "auth.refresh_replay",
+			Outcome:             "blocked",
+			ReasonCode:          "replay_detected",
+			PropertyID:          propID,
+			AuthMethod:          "refresh",
+			IdentityFingerprint: identFP,
+			ClientIPFingerprint: s.auditIPFingerprint(ipAddress),
+		}
+		rotatedRT, err = audited.RotateTokenWithAuditTx(ctx, oldHash, newRT, successEv, replayEv)
+	} else {
+		rotatedRT, err = s.refreshRepo.RotateTokenTx(ctx, oldHash, newRT)
+	}
 	if err != nil {
 		if errors.Is(err, domain.ErrRefreshTokenNotFound) {
 			return "", "", nil, ErrInvalidToken
@@ -1000,6 +1082,7 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 				user = preUser
 			} else {
 				var uerr error
+				ctx = requestscope.WithUserID(ctx, rotatedRT.UserID)
 				user, uerr = s.users.GetByID(ctx, rotatedRT.UserID)
 				if uerr != nil {
 					return "", "", nil, fmt.Errorf("grace-window load user: %w", uerr)
@@ -1143,7 +1226,19 @@ func (s *Service) RevokeSessionWithDetails(ctx context.Context, plaintextToken s
 		return nil, fmt.Errorf("auth: revoke session lookup: %w", err) // infrastructure failure — propagate
 	}
 	InvalidateFamily(rt.FamilyID)
-	if err := s.refreshRepo.RevokeFamily(ctx, rt.FamilyID); err != nil {
+	if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {
+		ev := postgres.AuthAuditEvent{
+			EventType:     "auth.logout",
+			Outcome:       "success",
+			ActorID:       &rt.UserID,
+			SubjectUserID: &rt.UserID,
+			AuthMethod:    "refresh",
+			Metadata:      map[string]any{"refresh_cookie_present": true},
+		}
+		if err := audited.RevokeFamilyWithAudit(ctx, rt.FamilyID, ev); err != nil {
+			return nil, err
+		}
+	} else if err := s.refreshRepo.RevokeFamily(ctx, rt.FamilyID); err != nil {
 		return nil, err
 	}
 	return &RevokedSession{UserID: rt.UserID, FamilyID: rt.FamilyID}, nil
@@ -1182,7 +1277,20 @@ func (s *Service) ListSessions(ctx context.Context, userID uuid.UUID, currentFam
 // Ownership is verified in the durable store before invalidating the local family cache.
 func (s *Service) RevokeDeviceSession(ctx context.Context, userID, familyID uuid.UUID) error {
 	if s.refreshRepo != nil {
-		if err := s.refreshRepo.RevokeFamilyByUser(ctx, userID, familyID); err != nil {
+		if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {
+			ev := postgres.AuthAuditEvent{
+				EventType:     "auth.session.revoke",
+				Outcome:       "success",
+				ActorID:       &userID,
+				SubjectUserID: &userID,
+			}
+			if err := audited.RevokeFamilyByUserWithAudit(ctx, userID, familyID, ev); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return ErrSessionNotFound
+				}
+				return err
+			}
+		} else if err := s.refreshRepo.RevokeFamilyByUser(ctx, userID, familyID); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrSessionNotFound
 			}
@@ -1210,7 +1318,19 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, userID uuid.UUID, cur
 	if activeFamily == uuid.Nil {
 		return ErrNoCurrentSession
 	}
-	familyIDs, err := s.refreshRepo.RevokeAllExceptFamily(ctx, userID, activeFamily)
+	var familyIDs []uuid.UUID
+	var err error
+	if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {
+		ev := postgres.AuthAuditEvent{
+			EventType:     "auth.sessions.revoke_others",
+			Outcome:       "success",
+			ActorID:       &userID,
+			SubjectUserID: &userID,
+		}
+		familyIDs, err = audited.RevokeAllExceptFamilyWithAudit(ctx, userID, activeFamily, ev)
+	} else {
+		familyIDs, err = s.refreshRepo.RevokeAllExceptFamily(ctx, userID, activeFamily)
+	}
 	if err != nil {
 		return err
 	}

@@ -28,21 +28,28 @@ func (s *ScopedDB) Pool() *pgxpool.Pool {
 	return s.pool
 }
 
+// scopeGUCs returns transaction-local PostgreSQL GUC strings for user and property scope.
+func scopeGUCs(ctx context.Context) (userGUC, propGUC string) {
+	if userID, ok := requestscope.UserIDFromContext(ctx); ok && userID != uuid.Nil {
+		userGUC = userID.String()
+	}
+	if propID, ok := requestscope.PropertyIDFromContext(ctx); ok && propID != uuid.Nil {
+		propGUC = propID.String()
+	}
+	return userGUC, propGUC
+}
+
 // Exec executes a statement. It runs within an atomic pipelined transaction block with
-// transaction-local app.current_property_id.
+// transaction-local app.current_user_id and app.current_property_id.
 func (s *ScopedDB) Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error) {
 	if tx, ok := TxFromContext(ctx); ok {
 		return tx.Exec(ctx, sql, arguments...)
 	}
-	propID, hasProp := requestscope.PropertyIDFromContext(ctx)
+	userGuc, propGuc := scopeGUCs(ctx)
 
 	batch := &pgx.Batch{}
 	batch.Queue("BEGIN")
-	propGuc := ""
-	if hasProp && propID != uuid.Nil {
-		propGuc = propID.String()
-	}
-	batch.Queue("SELECT set_config('role', 'pgapp_app', true), set_config('app.current_property_id', $1, true)", propGuc)
+	batch.Queue("SELECT set_config('role', 'pgapp_app', true), set_config('app.current_user_id', $1, true), set_config('app.current_property_id', $2, true)", userGuc, propGuc)
 	batch.Queue(sql, arguments...)
 	batch.Queue("COMMIT")
 
@@ -72,15 +79,11 @@ func (s *ScopedDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows
 	if tx, ok := TxFromContext(ctx); ok {
 		return tx.Query(ctx, sql, args...)
 	}
-	propID, hasProp := requestscope.PropertyIDFromContext(ctx)
+	userGuc, propGuc := scopeGUCs(ctx)
 
 	batch := &pgx.Batch{}
 	batch.Queue("BEGIN")
-	propGuc := ""
-	if hasProp && propID != uuid.Nil {
-		propGuc = propID.String()
-	}
-	batch.Queue("SELECT set_config('role', 'pgapp_app', true), set_config('app.current_property_id', $1, true)", propGuc)
+	batch.Queue("SELECT set_config('role', 'pgapp_app', true), set_config('app.current_user_id', $1, true), set_config('app.current_property_id', $2, true)", userGuc, propGuc)
 	batch.Queue(sql, args...)
 	batch.Queue("COMMIT")
 
@@ -157,15 +160,11 @@ func (s *ScopedDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Ro
 	if tx, ok := TxFromContext(ctx); ok {
 		return tx.QueryRow(ctx, sql, args...)
 	}
-	propID, hasProp := requestscope.PropertyIDFromContext(ctx)
+	userGuc, propGuc := scopeGUCs(ctx)
 
 	batch := &pgx.Batch{}
 	batch.Queue("BEGIN")
-	propGuc := ""
-	if hasProp && propID != uuid.Nil {
-		propGuc = propID.String()
-	}
-	batch.Queue("SELECT set_config('role', 'pgapp_app', true), set_config('app.current_property_id', $1, true)", propGuc)
+	batch.Queue("SELECT set_config('role', 'pgapp_app', true), set_config('app.current_user_id', $1, true), set_config('app.current_property_id', $2, true)", userGuc, propGuc)
 	batch.Queue(sql, args...)
 	batch.Queue("COMMIT")
 

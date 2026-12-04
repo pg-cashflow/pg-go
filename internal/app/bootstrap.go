@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"crypto/rsa"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -118,8 +117,8 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	dueRepo := postgres.NewDueRepo(scopedDB)
 	paymentRepo := postgres.NewPaymentRepo(scopedDB)
 	eventRepo := postgres.NewEventRepo(scopedDB)
-	userRepo := postgres.NewUserRepo(maintPool)
-	authIdentityRepo := postgres.NewAuthIdentityRepo(appPool, userRepo)
+	userRepo := postgres.NewUserRepo(scopedDB)
+	authIdentityRepo := postgres.NewAuthIdentityRepo(scopedDB, maintPool)
 	otpRepo := postgres.NewOTPRepo(maintPool)
 	tokenRepo := postgres.NewTokenRepo(maintPool)
 	pushRepo := postgres.NewPushRepo(maintPool)
@@ -157,6 +156,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	authSvc := auth.NewService(otpRepo, authIdentityRepo, tenantRepo, propertyRepo, gateway, cfg.OTPHMACSecret, cfg.JWTSecret)
 	authSvc.SetMailer(mail)
 	authSvc.SetRefreshTokenRepo(refreshRepo)
+	authSvc.SetAuditHMACKey(cfg.AuthAuditHMACSecret)
 	authSvc.SetPhoneLimiter(api.NewFirebasePhoneLimiter(maintPool, cfg.OTPHMACSecret))
 	if cfg.FirebaseProjectID != "" {
 		if cfg.FirebaseCredentials != "" {
@@ -553,11 +553,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	workerHealth := newWorkerHealthRegistry()
 
 	authAuditRepo := postgres.NewAuthAuditRepo(appPool)
-	authAuditHMACKey := strings.TrimSpace(os.Getenv("AUTH_AUDIT_HMAC_SECRET"))
-	if authAuditHMACKey == "" && cfg.JWTSecret != "" {
-		sum := sha256.Sum256([]byte("pg-cashflow:auth-audit-hmac-v1:" + cfg.JWTSecret))
-		authAuditHMACKey = hex.EncodeToString(sum[:])
-	}
+	authAuditHMACKey := strings.TrimSpace(cfg.AuthAuditHMACSecret)
 
 	router := api.NewRouter(api.Deps{
 		JWTSecret:                       cfg.JWTSecret,

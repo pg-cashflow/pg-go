@@ -34,6 +34,14 @@ func ClaimsFromContext(c *gin.Context) (*Claims, bool) {
 	return claims, ok
 }
 
+// AttachRequestUserScope binds the verified user ID from JWT claims into the request context.
+func AttachRequestUserScope(c *gin.Context, claims *Claims) {
+	if claims == nil || c == nil || c.Request == nil || claims.UserID == uuid.Nil {
+		return
+	}
+	c.Request = c.Request.WithContext(requestscope.WithUserID(c.Request.Context(), claims.UserID))
+}
+
 // AttachRequestPropertyScope binds the property ID from the verified token claims
 // into the request context.
 //
@@ -301,10 +309,11 @@ func authenticate(c *gin.Context, jwtSecret string, users UserLookup) (*Claims, 
 		apierr.Abort(c, http.StatusUnauthorized, "invalid token", apierr.CodeAuthInvalidToken)
 		return nil, false
 	}
+	AttachRequestUserScope(c, claims)
+	AttachRequestPropertyScope(c, claims)
 	if !sessionStillValid(c, users, claims) {
 		return nil, false
 	}
-	AttachRequestPropertyScope(c, claims)
 	return claims, true
 }
 
