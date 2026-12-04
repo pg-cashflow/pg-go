@@ -15,6 +15,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/api"
 	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
 type authAuditTestService struct {
@@ -246,5 +247,98 @@ func TestAuthAuditLogReasonDoesNotExposeErrorText(t *testing.T) {
 	r.ServeHTTP(w, req)
 	if strings.Contains(logs.String(), "sensitive provider detail") {
 		t.Fatalf("audit log must not expose raw auth error details: %q", logs.String())
+	}
+}
+
+type memoryAuthAuditStore struct {
+	events []postgres.AuthAuditEvent
+}
+
+func (m *memoryAuthAuditStore) Record(_ context.Context, ev postgres.AuthAuditEvent) error {
+	m.events = append(m.events, ev)
+	return nil
+}
+
+type logoutDetailStub struct {
+	fakeAuthRefreshService
+	revoked *auth.RevokedSession
+	err     error
+}
+
+func (s *logoutDetailStub) RevokeSessionWithDetails(_ context.Context, _ string) (*auth.RevokedSession, error) {
+	return s.revoked, s.err
+}
+
+func TestAuthLogoutDurableAuditRecordsActorAndFamily(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logs := captureSecurityAuditLog(t)
+	userID := uuid.New()
+	familyID := uuid.New()
+	store := &memoryAuthAuditStore{}
+	h := &api.Handlers{Deps: api.Deps{
+		Auth:          &logoutDetailStub{revoked: &auth.RevokedSession{UserID: userID, FamilyID: familyID}},
+		AuthAudit:     store,
+		AuthAuditHMAC: "test-audit-hmac-secret",
+	}}
+	r := gin.New()
+	r.POST("/auth/logout", h.AuthLogout)
+
+	req := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
+	req.AddCookie(&http.Cookie{Name: api.RefreshCookieName, Value: "raw-refresh-secret-value"})
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for logout, got %d body=%s", w.Code, w.Body.String())
+	}
+	if len(store.events) != 1 {
+		t.Fatalf("expected 1 durable audit event, got %d", len(store.events))
+	}
+	ev := store.events[0]
+	if ev.EventType != "auth.logout" || ev.Outcome != "success" {
+		t.Fatalf("unexpected event/outcome: %+v", ev)
+	}
+	if ev.ActorID == nil || *ev.ActorID != userID {
+		t.Fatalf("expected ActorID %s, got %v", userID, ev.ActorID)
+	}
+	if ev.SessionFamilyID == nil || *ev.SessionFamilyID != familyID {
+		t.Fatalf("expected SessionFamilyID %s, got %v", familyID, ev.SessionFamilyID)
+	}
+	if !strings.Contains(logs.String(), "actor_user_id="+userID.String()) {
+		t.Fatalf("expected logout slog to include actor_user_id, got %q", logs.String())
+	}
+	if strings.Contains(logs.String(), "raw-refresh-secret-value") || ev.ClientIPFingerprint == "192.0.2.1" {
+		t.Fatalf("audit record must not leak raw cookie or raw IP")
+	}
+}
+
+func TestFirebaseAuthFailureDurableAuditRecordsSafeEvent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := &memoryAuthAuditStore{}
+	h := &api.Handlers{Deps: api.Deps{
+		Auth:          &authAuditTestService{verifyErr: auth.ErrNoAccount},
+		AuthAudit:     store,
+		AuthAuditHMAC: "test-audit-hmac-secret",
+	}}
+	r := gin.New()
+	r.POST("/auth/firebase", h.FirebaseAuth)
+
+	req := httptest.NewRequest(http.MethodPost, "/auth/firebase", strings.NewReader(`{"id_token":"secret-firebase-id-token"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404, got %d", w.Code)
+	}
+	if len(store.events) != 1 {
+		t.Fatalf("expected 1 durable audit event, got %d", len(store.events))
+	}
+	ev := store.events[0]
+	if ev.EventType != "auth.login" || ev.Outcome != "failure" || ev.ReasonCode != "account_not_found" {
+		t.Fatalf("unexpected audit event: %+v", ev)
+	}
+	if ev.ActorID != nil || ev.PropertyID != nil {
+		t.Fatalf("unauthenticated failure must have nil ActorID and PropertyID: %+v", ev)
 	}
 }

@@ -88,6 +88,8 @@ type Deps struct {
 
 	AuthTenantRepo auth.TenantRepository // for RequireTenant live check
 	AuthUserRepo   auth.SessionStore     // for token_version session checks + revoke
+	AuthAudit      AuthAuditStore        // durable append-only auth_audit_events ledger
+	AuthAuditHMAC  string                // keyed HMAC secret for IP/identity fingerprints
 
 	OutboxEvents    OutboxStore         // notification outbox (best-effort from handlers)
 	NotificationSvc NotificationService // in-app notification read-side

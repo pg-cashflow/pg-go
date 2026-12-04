@@ -1112,25 +1112,41 @@ func (s *Service) RevokeUserSessions(ctx context.Context, userID uuid.UUID) erro
 	return nil
 }
 
+// RevokedSession identifies the user and session family revoked on logout.
+type RevokedSession struct {
+	UserID   uuid.UUID
+	FamilyID uuid.UUID
+}
+
 // RevokeSession revokes the presented refresh token and its family.
 func (s *Service) RevokeSession(ctx context.Context, plaintextToken string) error {
+	_, err := s.RevokeSessionWithDetails(ctx, plaintextToken)
+	return err
+}
+
+// RevokeSessionWithDetails revokes the presented refresh token family and returns
+// the resolved user and family IDs when the token existed in the store.
+func (s *Service) RevokeSessionWithDetails(ctx context.Context, plaintextToken string) (*RevokedSession, error) {
 	if s.refreshRepo == nil {
-		return nil
+		return nil, nil
 	}
 	trimmed := strings.TrimSpace(plaintextToken)
 	if trimmed == "" {
-		return nil
+		return nil, nil
 	}
 	hash := HashRefreshToken(trimmed)
 	rt, err := s.refreshRepo.GetRefreshTokenByHash(ctx, hash)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, domain.ErrRefreshTokenNotFound) {
-			return nil // token genuinely unknown — already revoked or never issued
+			return nil, nil // token genuinely unknown — already revoked or never issued
 		}
-		return fmt.Errorf("auth: revoke session lookup: %w", err) // infrastructure failure — propagate
+		return nil, fmt.Errorf("auth: revoke session lookup: %w", err) // infrastructure failure — propagate
 	}
 	InvalidateFamily(rt.FamilyID)
-	return s.refreshRepo.RevokeFamily(ctx, rt.FamilyID)
+	if err := s.refreshRepo.RevokeFamily(ctx, rt.FamilyID); err != nil {
+		return nil, err
+	}
+	return &RevokedSession{UserID: rt.UserID, FamilyID: rt.FamilyID}, nil
 }
 
 // ListSessions returns active sessions for a user, marking the current session.

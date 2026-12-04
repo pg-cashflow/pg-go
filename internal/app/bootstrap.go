@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -118,6 +119,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	paymentRepo := postgres.NewPaymentRepo(scopedDB)
 	eventRepo := postgres.NewEventRepo(scopedDB)
 	userRepo := postgres.NewUserRepo(maintPool)
+	authIdentityRepo := postgres.NewAuthIdentityRepo(appPool, userRepo)
 	otpRepo := postgres.NewOTPRepo(maintPool)
 	tokenRepo := postgres.NewTokenRepo(maintPool)
 	pushRepo := postgres.NewPushRepo(maintPool)
@@ -152,7 +154,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	refreshRepo := postgres.NewRefreshTokenRepo(maintPool)
 	auth.SetPositiveAuthCachesDisabled(strings.EqualFold(cfg.AuthCacheMode, "disabled") || cfg.AuthAPIReplicaCount > 1)
-	authSvc := auth.NewService(otpRepo, userRepo, tenantRepo, propertyRepo, gateway, cfg.OTPHMACSecret, cfg.JWTSecret)
+	authSvc := auth.NewService(otpRepo, authIdentityRepo, tenantRepo, propertyRepo, gateway, cfg.OTPHMACSecret, cfg.JWTSecret)
 	authSvc.SetMailer(mail)
 	authSvc.SetRefreshTokenRepo(refreshRepo)
 	authSvc.SetPhoneLimiter(api.NewFirebasePhoneLimiter(maintPool, cfg.OTPHMACSecret))
@@ -550,6 +552,13 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	)
 	workerHealth := newWorkerHealthRegistry()
 
+	authAuditRepo := postgres.NewAuthAuditRepo(appPool)
+	authAuditHMACKey := strings.TrimSpace(os.Getenv("AUTH_AUDIT_HMAC_SECRET"))
+	if authAuditHMACKey == "" && cfg.JWTSecret != "" {
+		sum := sha256.Sum256([]byte("pg-cashflow:auth-audit-hmac-v1:" + cfg.JWTSecret))
+		authAuditHMACKey = hex.EncodeToString(sum[:])
+	}
+
 	router := api.NewRouter(api.Deps{
 		JWTSecret:                       cfg.JWTSecret,
 		Auth:                            authSvc,
@@ -603,7 +612,9 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		CashfreeClient:                  cfCashfreeClient,
 		BankVerifier:                    cfBankVerifier,
 		AuthTenantRepo:                  tenantRepo,
-		AuthUserRepo:                    userRepo,
+		AuthUserRepo:                    authIdentityRepo,
+		AuthAudit:                       authAuditRepo,
+		AuthAuditHMAC:                   authAuditHMACKey,
 		OutboxEvents:                    outboxRepo,
 		NotificationSvc:                 notifSvc,
 		Events:                          pub,

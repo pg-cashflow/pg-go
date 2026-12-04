@@ -372,6 +372,40 @@ func authAuditReason(err error) string {
 // Note: We deliberately do not bump users.token_version here, as that would invalidate
 // the caller's own access token immediately. Global token_version bumps are reserved
 // for administrative account freezes / deactivations.
+func (h *Handlers) recordAuthAudit(c *gin.Context, ev postgres.AuthAuditEvent) {
+	if h.AuthAudit == nil {
+		return
+	}
+	if ev.ClientIPFingerprint == "" && h.AuthAuditHMAC != "" && c != nil {
+		ev.ClientIPFingerprint = postgres.AuthAuditFingerprint(h.AuthAuditHMAC, "client_ip", c.ClientIP())
+	}
+	if ev.RequestID == nil && c != nil {
+		if rid, err := uuid.Parse(strings.TrimSpace(c.GetHeader("X-Request-ID"))); err == nil {
+			ev.RequestID = &rid
+		}
+	}
+	if err := h.AuthAudit.Record(c.Request.Context(), ev); err != nil {
+		slog.Warn("security.auth.audit_write_failed",
+			"event", ev.EventType,
+			"outcome", ev.Outcome,
+			"err", err,
+		)
+	}
+}
+
+func (h *Handlers) userIdentityFingerprint(user *domain.User) string {
+	if user == nil || h.AuthAuditHMAC == "" {
+		return ""
+	}
+	if strings.TrimSpace(user.Phone) != "" {
+		return postgres.AuthAuditFingerprint(h.AuthAuditHMAC, "phone", user.Phone)
+	}
+	if strings.TrimSpace(user.Email) != "" {
+		return postgres.AuthAuditFingerprint(h.AuthAuditHMAC, "email", user.Email)
+	}
+	return ""
+}
+
 func (h *Handlers) RevokeSessions(c *gin.Context) {
 	claims, ok := auth.ClaimsFromContext(c)
 	if !ok {
@@ -393,6 +427,15 @@ func (h *Handlers) RevokeSessions(c *gin.Context) {
 			"reason", reason,
 			"actor_user_id", claims.UserID,
 		)
+		h.recordAuthAudit(c, postgres.AuthAuditEvent{
+			EventType:       "auth.sessions.revoke_others",
+			Outcome:         "failure",
+			ReasonCode:      reason,
+			ActorID:         &claims.UserID,
+			SubjectUserID:   &claims.UserID,
+			PropertyID:      claims.PropertyID,
+			SessionFamilyID: claims.FamilyID,
+		})
 		if errors.Is(err, auth.ErrNoCurrentSession) {
 			apierr.RespondClientErr(c, http.StatusBadRequest, "cannot identify current session", apierr.CodeRequestInvalidBody)
 			return
@@ -405,6 +448,14 @@ func (h *Handlers) RevokeSessions(c *gin.Context) {
 		"outcome", "success",
 		"actor_user_id", claims.UserID,
 	)
+	h.recordAuthAudit(c, postgres.AuthAuditEvent{
+		EventType:       "auth.sessions.revoke_others",
+		Outcome:         "success",
+		ActorID:         &claims.UserID,
+		SubjectUserID:   &claims.UserID,
+		PropertyID:      claims.PropertyID,
+		SessionFamilyID: claims.FamilyID,
+	})
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -422,12 +473,19 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 	}
 	_, user, err := h.Auth.VerifyFirebaseAndIssueToken(c.Request.Context(), body.IDToken, body.InviteCode)
 	if err != nil {
+		reason := authAuditReason(err)
 		slog.Warn("security.auth.login",
 			"event", "auth.login",
 			"outcome", "failure",
 			"method", "firebase",
-			"reason", authAuditReason(err),
+			"reason", reason,
 		)
+		h.recordAuthAudit(c, postgres.AuthAuditEvent{
+			EventType:  "auth.login",
+			Outcome:    "failure",
+			ReasonCode: reason,
+			AuthMethod: "firebase",
+		})
 		status := http.StatusUnauthorized
 		msg := "authentication failed"
 		code := apierr.CodeAuthInvalidFirebaseToken
@@ -489,6 +547,16 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 						"reason", "invite_phone_mismatch",
 						"user_id", user.ID,
 					)
+					h.recordAuthAudit(c, postgres.AuthAuditEvent{
+						EventType:           "auth.login",
+						Outcome:             "failure",
+						ReasonCode:          "invite_phone_mismatch",
+						ActorID:             &user.ID,
+						SubjectUserID:       &user.ID,
+						PropertyID:          user.PropertyID,
+						AuthMethod:          "firebase",
+						IdentityFingerprint: h.userIdentityFingerprint(user),
+					})
 					respondErr(c, clientErrWithCode(http.StatusNotFound, "get the PG invite code from your owner", apierr.CodeAuthInvalidInvite))
 					return
 				}
@@ -503,6 +571,16 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 				"reason", "join_initialization_failed",
 				"user_id", user.ID,
 			)
+			h.recordAuthAudit(c, postgres.AuthAuditEvent{
+				EventType:           "auth.login",
+				Outcome:             "failure",
+				ReasonCode:          "join_initialization_failed",
+				ActorID:             &user.ID,
+				SubjectUserID:       &user.ID,
+				PropertyID:          user.PropertyID,
+				AuthMethod:          "firebase",
+				IdentityFingerprint: h.userIdentityFingerprint(user),
+			})
 			c.JSON(http.StatusInternalServerError, apierr.ErrorEnvelope{Error: "join queue failed"})
 			return
 		}
@@ -517,6 +595,16 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 			"reason", "session_creation_failed",
 			"user_id", user.ID,
 		)
+		h.recordAuthAudit(c, postgres.AuthAuditEvent{
+			EventType:           "auth.login",
+			Outcome:             "failure",
+			ReasonCode:          "session_creation_failed",
+			ActorID:             &user.ID,
+			SubjectUserID:       &user.ID,
+			PropertyID:          user.PropertyID,
+			AuthMethod:          "firebase",
+			IdentityFingerprint: h.userIdentityFingerprint(user),
+		})
 		c.JSON(http.StatusInternalServerError, apierr.ErrorEnvelope{
 			Error: "session creation failed",
 		})
@@ -530,6 +618,16 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 		"user_id", user.ID,
 		"role", user.Role,
 	)
+	h.recordAuthAudit(c, postgres.AuthAuditEvent{
+		EventType:           "auth.login",
+		Outcome:             "success",
+		ActorID:             &user.ID,
+		SubjectUserID:       &user.ID,
+		PropertyID:          user.PropertyID,
+		AuthMethod:          "firebase",
+		IdentityFingerprint: h.userIdentityFingerprint(user),
+		Metadata:            map[string]any{"role": string(user.Role)},
+	})
 	c.JSON(http.StatusOK, gin.H{"token": accToken, "user": user})
 }
 
@@ -552,6 +650,19 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 				"event", "auth.refresh_replay_detected",
 				"outcome", "blocked",
 			)
+			h.recordAuthAudit(c, postgres.AuthAuditEvent{
+				EventType:  "auth.refresh_replay",
+				Outcome:    "blocked",
+				ReasonCode: "replay_detected",
+				AuthMethod: "refresh",
+			})
+		} else {
+			h.recordAuthAudit(c, postgres.AuthAuditEvent{
+				EventType:  "auth.refresh",
+				Outcome:    "failure",
+				ReasonCode: authAuditReason(err),
+				AuthMethod: "refresh",
+			})
 		}
 		// Only clear the session cookie for definitive, permanent auth failures.
 		// Transient errors (DB timeouts, network blips) must not destroy the session.
@@ -608,6 +719,15 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 				"user_id", user.ID,
 				"role", user.Role,
 			)
+			h.recordAuthAudit(c, postgres.AuthAuditEvent{
+				EventType:     "auth.refresh",
+				Outcome:       "success",
+				ActorID:       &user.ID,
+				SubjectUserID: &user.ID,
+				PropertyID:    user.PropertyID,
+				AuthMethod:    "refresh",
+				Metadata:      map[string]any{"role": string(user.Role)},
+			})
 		}
 	}
 	h.attachUserLocale(c.Request.Context(), c.Request, user)
@@ -618,16 +738,27 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 // Revokes the presented refresh token family and clears the cookie.
 func (h *Handlers) AuthLogout(c *gin.Context) {
 	var revokeErr error
+	var revoked *auth.RevokedSession
 	cookiePresent := false
 	if cookie, err := c.Cookie(RefreshCookieName); err == nil && strings.TrimSpace(cookie) != "" {
 		cookiePresent = true
-		if err := h.Auth.RevokeSession(c.Request.Context(), cookie); err != nil {
-			revokeErr = err
+		if detailed, ok := h.Auth.(AuthLogoutDetailService); ok {
+			revoked, revokeErr = detailed.RevokeSessionWithDetails(c.Request.Context(), cookie)
+		} else {
+			revokeErr = h.Auth.RevokeSession(c.Request.Context(), cookie)
+		}
+		if revokeErr != nil {
 			slog.Error("security.auth.logout",
 				"event", "auth.logout",
 				"outcome", "failure",
 				"reason", "session_revocation_failed",
 			)
+			h.recordAuthAudit(c, postgres.AuthAuditEvent{
+				EventType:  "auth.logout",
+				Outcome:    "failure",
+				ReasonCode: "session_revocation_failed",
+				AuthMethod: "refresh",
+			})
 		}
 	}
 	if revokeErr != nil {
@@ -639,11 +770,41 @@ func (h *Handlers) AuthLogout(c *gin.Context) {
 		return
 	}
 	h.clearRefreshCookie(c)
-	slog.Info("security.auth.logout",
-		"event", "auth.logout",
-		"outcome", "success",
-		"refresh_cookie_present", cookiePresent,
-	)
+	var actorID *uuid.UUID
+	var familyID *uuid.UUID
+	if revoked != nil {
+		actorID = &revoked.UserID
+		familyID = &revoked.FamilyID
+		slog.Info("security.auth.logout",
+			"event", "auth.logout",
+			"outcome", "success",
+			"refresh_cookie_present", cookiePresent,
+			"actor_user_id", revoked.UserID,
+			"session_family_id", revoked.FamilyID,
+		)
+	} else {
+		slog.Info("security.auth.logout",
+			"event", "auth.logout",
+			"outcome", "success",
+			"refresh_cookie_present", cookiePresent,
+		)
+	}
+	reasonCode := ""
+	if !cookiePresent {
+		reasonCode = "no_refresh_cookie"
+	} else if revoked == nil {
+		reasonCode = "unknown_or_already_revoked"
+	}
+	h.recordAuthAudit(c, postgres.AuthAuditEvent{
+		EventType:       "auth.logout",
+		Outcome:         "success",
+		ReasonCode:      reasonCode,
+		ActorID:         actorID,
+		SubjectUserID:   actorID,
+		SessionFamilyID: familyID,
+		AuthMethod:      "refresh",
+		Metadata:        map[string]any{"refresh_cookie_present": cookiePresent},
+	})
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -691,6 +852,15 @@ func (h *Handlers) DeleteSession(c *gin.Context) {
 				"actor_user_id", claims.UserID,
 				"target_family_id", sessionID,
 			)
+			h.recordAuthAudit(c, postgres.AuthAuditEvent{
+				EventType:       "auth.session.revoke",
+				Outcome:         "not_found",
+				ReasonCode:      "session_not_found",
+				ActorID:         &claims.UserID,
+				SubjectUserID:   &claims.UserID,
+				PropertyID:      claims.PropertyID,
+				SessionFamilyID: &sessionID,
+			})
 			apierr.RespondClientErr(c, http.StatusNotFound, "session not found", apierr.CodeRequestNotFound)
 			return
 		}
@@ -701,6 +871,15 @@ func (h *Handlers) DeleteSession(c *gin.Context) {
 			"actor_user_id", claims.UserID,
 			"target_family_id", sessionID,
 		)
+		h.recordAuthAudit(c, postgres.AuthAuditEvent{
+			EventType:       "auth.session.revoke",
+			Outcome:         "failure",
+			ReasonCode:      "service_error",
+			ActorID:         &claims.UserID,
+			SubjectUserID:   &claims.UserID,
+			PropertyID:      claims.PropertyID,
+			SessionFamilyID: &sessionID,
+		})
 		respondErr(c, err)
 		return
 	}
@@ -710,6 +889,14 @@ func (h *Handlers) DeleteSession(c *gin.Context) {
 		"actor_user_id", claims.UserID,
 		"target_family_id", sessionID,
 	)
+	h.recordAuthAudit(c, postgres.AuthAuditEvent{
+		EventType:       "auth.session.revoke",
+		Outcome:         "success",
+		ActorID:         &claims.UserID,
+		SubjectUserID:   &claims.UserID,
+		PropertyID:      claims.PropertyID,
+		SessionFamilyID: &sessionID,
+	})
 	// If the user revoked their currently active session, clear the refresh cookie
 	if claims.FamilyID != nil && *claims.FamilyID == sessionID {
 		h.clearRefreshCookie(c)

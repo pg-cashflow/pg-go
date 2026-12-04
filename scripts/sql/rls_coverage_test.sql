@@ -78,15 +78,12 @@ END $$;
 
 -- 3. RLS Ratchet: Verify No Unregistered Property-Scoped Tables Lack RLS
 -- Note: 42 tables previously in this register have RLS + FORCE RLS declared in
--- migrations 094, 127, and 128, and the 11 property-scoped tables in migration 149.
--- Only 'users' (mixed/global user scope with optional property_id) remains below:
+-- migrations 094, 127, and 128, the 11 property-scoped tables in migration 149,
+-- and users in migration 153.
 DO $$
 DECLARE
     r RECORD;
-    debt_register text[] := ARRAY[
-        -- Identity table (mixed/global user scope with property_id):
-        'users'
-    ];
+    debt_register text[] := ARRAY[]::text[];
     violation_count integer := 0;
     unregistered text := '';
 BEGIN

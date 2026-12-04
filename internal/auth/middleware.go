@@ -136,6 +136,24 @@ func RequireAuthenticatedRole(jwtSecret string, users UserLookup) gin.HandlerFun
 	}
 }
 
+// RequireTenantLinkedIfTenant rejects pending-join tenants (role=tenant with nil/zero
+// TenantID) on shared application routes that require an onboarded tenant profile.
+// Non-tenant roles and linked tenants pass through.
+func RequireTenantLinkedIfTenant() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claims, ok := ClaimsFromContext(c)
+		if !ok || claims.Role != domain.RoleTenant {
+			c.Next()
+			return
+		}
+		if claims.TenantID == nil || *claims.TenantID == uuid.Nil {
+			apierr.Abort(c, http.StatusForbidden, "complete your profile to continue", apierr.CodeAuthProfileIncomplete)
+			return
+		}
+		c.Next()
+	}
+}
+
 // RequireActiveTenantIfTenant enforces live tenant.CanSignIn() on shared
 // owner/manager/tenant routes when the caller is a tenant, ensuring vacated
 // tenants cannot access /api/search, /api/notifications, /api/me/preferences,

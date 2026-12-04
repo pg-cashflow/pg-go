@@ -64,7 +64,7 @@ func registerAPIRoutes(r *gin.Engine, d Deps, h *Handlers, health gin.HandlerFun
 	platform := api.Group("/platform", auth.RequireAuthoritativeAuth(), auth.RequirePlatformOps(d.JWTSecret, d.AuthUserRepo))
 	registerPlatformRoutes(platform, h)
 
-	api.GET("/search", auth.RequireAuthenticatedRole(d.JWTSecret, d.AuthUserRepo), auth.RequireActiveTenantIfTenant(d.AuthTenantRepo), userOrIPRateLimit(120.0/60, 20), h.Search)
+	api.GET("/search", auth.RequireAuthenticatedRole(d.JWTSecret, d.AuthUserRepo), auth.RequireTenantLinkedIfTenant(), auth.RequireActiveTenantIfTenant(d.AuthTenantRepo), userOrIPRateLimit(120.0/60, 20), h.Search)
 	api.GET("/locales", h.ListLocales)
 
 	prefs := api.Group("/me/preferences", auth.RequireAuthenticatedRole(d.JWTSecret, d.AuthUserRepo), auth.RequireActiveTenantIfTenant(d.AuthTenantRepo))
@@ -74,7 +74,7 @@ func registerAPIRoutes(r *gin.Engine, d Deps, h *Handlers, health gin.HandlerFun
 	}
 	api.GET("/me/onboarding", auth.RequireTenant(d.JWTSecret, d.AuthTenantRepo, d.AuthUserRepo), h.MeOnboarding)
 
-	notifs := api.Group("/notifications", auth.RequireAuthenticatedRole(d.JWTSecret, d.AuthUserRepo), auth.RequireActiveTenantIfTenant(d.AuthTenantRepo))
+	notifs := api.Group("/notifications", auth.RequireAuthenticatedRole(d.JWTSecret, d.AuthUserRepo), auth.RequireTenantLinkedIfTenant(), auth.RequireActiveTenantIfTenant(d.AuthTenantRepo))
 	{
 		notifs.GET("", h.ListNotifications)
 		notifs.PATCH("/:id/read", h.MarkNotificationRead)

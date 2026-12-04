@@ -67,6 +67,17 @@ type AuthService interface {
 	RevokeOtherSessions(ctx context.Context, userID uuid.UUID, currentFamilyID *uuid.UUID, currentRefreshToken string) error
 }
 
+// AuthLogoutDetailService is an optional extension of AuthService that returns
+// the resolved user and session family on logout for durable audit attribution.
+type AuthLogoutDetailService interface {
+	RevokeSessionWithDetails(ctx context.Context, plaintextToken string) (*auth.RevokedSession, error)
+}
+
+// AuthAuditStore persists append-only authentication security events.
+type AuthAuditStore interface {
+	Record(ctx context.Context, ev postgres.AuthAuditEvent) error
+}
+
 // MagicLinkService resolves and creates payment tokens.
 type MagicLinkService interface {
 	CreatePaymentToken(ctx context.Context, dueID uuid.UUID) (string, error)

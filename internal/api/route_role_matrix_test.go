@@ -113,9 +113,10 @@ func classifyRoute(path string) (routeClass, bool) {
 		return routeClass{allowed: allow(callerPlatformOps)}, true
 	case path == "/api/me/onboarding":
 		return routeClass{allowed: allow(callerTenant)}, true
-	case path == "/api/search", path == "/api/notifications",
-		strings.HasPrefix(path, "/api/notifications/"), strings.HasPrefix(path, "/api/me/preferences"):
+	case strings.HasPrefix(path, "/api/me/preferences"):
 		return routeClass{allowed: allow(callerOwner, callerManager, callerTenant, callerPendingJoin, callerPlatformOps)}, true
+	case path == "/api/search", path == "/api/notifications", strings.HasPrefix(path, "/api/notifications/"):
+		return routeClass{allowed: allow(callerOwner, callerManager, callerTenant, callerPlatformOps)}, true
 	}
 	return routeClass{}, false
 }
