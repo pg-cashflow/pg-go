@@ -374,6 +374,7 @@ func authAuditReason(err error) string {
 // for administrative account freezes / deactivations.
 func (h *Handlers) recordAuthAudit(c *gin.Context, ev postgres.AuthAuditEvent) {
 	if h.AuthAudit == nil {
+		RecordAuthAuditWriteFailure()
 		slog.Error("security.auth.audit_repo_missing",
 			"event", ev.EventType,
 			"outcome", ev.Outcome,
@@ -389,6 +390,7 @@ func (h *Handlers) recordAuthAudit(c *gin.Context, ev postgres.AuthAuditEvent) {
 		}
 	}
 	if err := h.AuthAudit.Record(c.Request.Context(), ev); err != nil {
+		RecordAuthAuditWriteFailure()
 		slog.Error("security.auth.audit_write_failed",
 			"event", ev.EventType,
 			"outcome", ev.Outcome,

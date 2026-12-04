@@ -14,13 +14,10 @@ import (
 )
 
 // redactingLogFormatter is a gin log formatter that replaces /p/<token> paths
-// with /p/[REDACTED] to prevent 72-hour magic-link credentials appearing in
-// server logs or any downstream log aggregator. (ADR-2, M3)
+// with /p/[REDACTED] and redacts sensitive query parameters (such as ?token=...)
+// to prevent credentials appearing in server logs or downstream log aggregators. (ADR-2, M3)
 var redactingLogFormatter = func(p gin.LogFormatterParams) string {
-	path := p.Path
-	if len(path) > 3 && path[:3] == "/p/" {
-		path = "/p/[REDACTED]"
-	}
+	path := redactLogPath(p.Path)
 	return fmt.Sprintf("[GIN] %s | %3d | %13v | %-7s %s\n",
 		p.TimeStamp.Format("2006/01/02 - 15:04:05"),
 		p.StatusCode,
@@ -28,6 +25,27 @@ var redactingLogFormatter = func(p gin.LogFormatterParams) string {
 		p.Method,
 		path,
 	)
+}
+
+func redactLogPath(rawPath string) string {
+	basePath, rawQuery, hasQuery := strings.Cut(rawPath, "?")
+	if len(basePath) > 3 && basePath[:3] == "/p/" {
+		basePath = "/p/[REDACTED]"
+	}
+	if !hasQuery || rawQuery == "" {
+		return basePath
+	}
+	vals, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return basePath + "?[REDACTED]"
+	}
+	for k := range vals {
+		switch strings.ToLower(k) {
+		case "token", "code", "secret", "key", "access_token", "refresh_token", "id_token":
+			vals.Set(k, "[REDACTED]")
+		}
+	}
+	return basePath + "?" + vals.Encode()
 }
 
 // metricsAuth is the only gate for GET /metrics and GET /api/metrics.

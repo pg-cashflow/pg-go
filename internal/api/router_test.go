@@ -62,6 +62,23 @@ func TestRedactingLogFormatter(t *testing.T) {
 	if !strings.Contains(logOutput, "/p/[REDACTED]") {
 		t.Fatalf("expected log output to contain /p/[REDACTED], got: %s", logOutput)
 	}
+
+	buf.Reset()
+	r.GET("/api/owner/calendar.ics", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+	calSecret := "calendar-feed-secret-token-98765"
+	reqCal := httptest.NewRequest(http.MethodGet, "/api/owner/calendar.ics?token="+calSecret+"&view=full", nil)
+	wCal := httptest.NewRecorder()
+	r.ServeHTTP(wCal, reqCal)
+
+	calLog := buf.String()
+	if strings.Contains(calLog, calSecret) {
+		t.Fatalf("security violation: log output leaked calendar query token %q: %s", calSecret, calLog)
+	}
+	if !strings.Contains(calLog, "/api/owner/calendar.ics?") || !strings.Contains(calLog, "view=full") {
+		t.Fatalf("expected non-sensitive query params to remain intact, got: %s", calLog)
+	}
 }
 
 func TestRouterVerificationSuite(t *testing.T) {

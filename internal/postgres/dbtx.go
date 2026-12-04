@@ -75,9 +75,9 @@ func WithinTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	userGuc, propGuc := scopeGUCs(ctx)
-	if userGuc != "" || propGuc != "" {
-		if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.current_user_id', $1, true), set_config('app.current_property_id', $2, true)", userGuc, propGuc); err != nil {
+	userGuc, propGuc, tenantGuc, roleGuc := scopeGUCs(ctx)
+	if userGuc != "" || propGuc != "" || tenantGuc != "" || roleGuc != "" {
+		if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.current_user_id', $1, true), set_config('app.current_property_id', $2, true), set_config('app.current_tenant_id', $3, true), set_config('app.current_role', $4, true)", userGuc, propGuc, tenantGuc, roleGuc); err != nil {
 			return fmt.Errorf("set local request scope: %w", err)
 		}
 	}

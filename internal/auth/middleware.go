@@ -61,6 +61,22 @@ func AttachRequestPropertyScope(c *gin.Context, claims *Claims) {
 	c.Request = c.Request.WithContext(requestscope.WithPropertyID(c.Request.Context(), *claims.PropertyID))
 }
 
+// AttachRequestTenantAndRoleScope binds the verified role and tenant ID (when present)
+// from JWT claims into the request context for transaction-local PostgreSQL RLS scoping.
+func AttachRequestTenantAndRoleScope(c *gin.Context, claims *Claims) {
+	if claims == nil || c == nil || c.Request == nil {
+		return
+	}
+	ctx := c.Request.Context()
+	if claims.Role != "" {
+		ctx = requestscope.WithRole(ctx, string(claims.Role))
+	}
+	if claims.TenantID != nil && *claims.TenantID != uuid.Nil {
+		ctx = requestscope.WithTenantID(ctx, *claims.TenantID)
+	}
+	c.Request = c.Request.WithContext(ctx)
+}
+
 // RequireOwner validates the Bearer JWT and requires role=owner.
 func RequireOwner(jwtSecret string, users UserLookup) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -311,6 +327,7 @@ func authenticate(c *gin.Context, jwtSecret string, users UserLookup) (*Claims, 
 	}
 	AttachRequestUserScope(c, claims)
 	AttachRequestPropertyScope(c, claims)
+	AttachRequestTenantAndRoleScope(c, claims)
 	if !sessionStillValid(c, users, claims) {
 		return nil, false
 	}

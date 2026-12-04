@@ -53,3 +53,25 @@ func TestWithPropertyID_ParentContextNotMutated(t *testing.T) {
 		t.Fatal("child context missing propertyID")
 	}
 }
+
+func TestWithTenantID_And_Role_RoundTrip(t *testing.T) {
+	tid := uuid.New()
+	ctx := WithTenantID(context.Background(), tid)
+	ctx = WithRole(ctx, "tenant")
+
+	gotTID, ok := TenantIDFromContext(ctx)
+	if !ok || gotTID != tid {
+		t.Fatalf("expected tenantID %v, got %v (ok=%v)", tid, gotTID, ok)
+	}
+	gotRole, ok := RoleFromContext(ctx)
+	if !ok || gotRole != "tenant" {
+		t.Fatalf("expected role tenant, got %q (ok=%v)", gotRole, ok)
+	}
+
+	if _, ok := TenantIDFromContext(WithTenantID(context.Background(), uuid.Nil)); ok {
+		t.Fatal("expected nil tenantID to be rejected")
+	}
+	if _, ok := RoleFromContext(WithRole(context.Background(), "")); ok {
+		t.Fatal("expected empty role to be rejected")
+	}
+}

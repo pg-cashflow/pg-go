@@ -8,11 +8,20 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 )
 
-var metricsTokenWarnOnce sync.Once
+var (
+	metricsTokenWarnOnce   sync.Once
+	authAuditWriteFailures atomic.Uint64
+)
+
+// RecordAuthAuditWriteFailure increments the counter for failed auth audit writes.
+func RecordAuthAuditWriteFailure() {
+	authAuditWriteFailures.Add(1)
+}
 
 func slogMetricsTokenOnce() {
 	metricsTokenWarnOnce.Do(func() {
@@ -25,8 +34,9 @@ type MetricsResponse struct {
 	Status    string           `json:"status"`
 	Runtime   RuntimeMetrics   `json:"runtime"`
 	Database  DatabaseMetrics  `json:"database"`
-	QueryPerf QueryPerfSummary `json:"query_performance"`
-	Outbox    *OutboxMetrics   `json:"outbox,omitempty"`
+	QueryPerf              QueryPerfSummary `json:"query_performance"`
+	Outbox                 *OutboxMetrics   `json:"outbox,omitempty"`
+	AuthAuditWriteFailures uint64           `json:"auth_audit_write_failures_total"`
 }
 
 type OutboxMetrics struct {
@@ -165,6 +175,10 @@ pg_query_duration_p95_ms %.3f
 # HELP pg_query_duration_p99_ms 99th percentile query latency in milliseconds.
 # TYPE pg_query_duration_p99_ms gauge
 pg_query_duration_p99_ms %.3f
+
+# HELP auth_audit_write_failures_total Total failed authentication audit log writes.
+# TYPE auth_audit_write_failures_total counter
+auth_audit_write_failures_total %d
 `,
 			rtMetrics.NumGoroutine,
 			rtMetrics.AllocBytes,
@@ -176,6 +190,7 @@ pg_query_duration_p99_ms %.3f
 			perfSummary.P50DurationMs,
 			perfSummary.P95DurationMs,
 			perfSummary.P99DurationMs,
+			authAuditWriteFailures.Load(),
 		)
 
 		if outboxMetrics != nil {
@@ -208,10 +223,11 @@ ledger_outbox_oldest_age_seconds %.3f
 	}
 
 	c.JSON(http.StatusOK, MetricsResponse{
-		Status:    "ok",
-		Runtime:   rtMetrics,
-		Database:  dbMetrics,
-		QueryPerf: perfSummary,
-		Outbox:    outboxMetrics,
+		Status:                 "ok",
+		Runtime:                rtMetrics,
+		Database:               dbMetrics,
+		QueryPerf:              perfSummary,
+		Outbox:                 outboxMetrics,
+		AuthAuditWriteFailures: authAuditWriteFailures.Load(),
 	})
 }
