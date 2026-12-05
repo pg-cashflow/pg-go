@@ -132,9 +132,10 @@ func TestGate07_LockSafetyStaticLinter(t *testing.T) {
 	// Legacy migrations (001-064) were grandfathered before lock-safety gate ratification.
 	// Any migration >= 065 MUST explicitly configure lock_timeout if modifying existing tables.
 	legacyAlterColumnExceptions := map[string]string{
-		"046_remediate_p0_invariants.sql":                   "P0 remediation expanded integer IDs to bigint before gate enforcement",
-		"067_widen_phone_and_calendar_token_revocation.sql": "Metadata-only VARCHAR width expansion to 16 for international E.164 phone numbers",
-		"123_payment_intent_quarantine_worker.sql":          "Paise domain alignment to BIGINT for payment_intent_quarantine and payment_intents",
+		"046_remediate_p0_invariants.sql":                        "P0 remediation expanded integer IDs to bigint before gate enforcement",
+		"067_widen_phone_and_calendar_token_revocation.sql":      "Metadata-only VARCHAR width expansion to 16 for international E.164 phone numbers",
+		"123_payment_intent_quarantine_worker.sql":               "Paise domain alignment to BIGINT for payment_intent_quarantine and payment_intents",
+		"156_convert_remaining_paise_columns_to_bigint.sql":      "Widens remaining 4 INT paise columns (property_gamification_settings, vendor_inspections) to BIGINT under lock_timeout",
 	}
 
 	for _, e := range entries {
@@ -192,6 +193,50 @@ func TestGate07_LockSafetyStaticLinter(t *testing.T) {
 			if !strings.Contains(strings.ToLower(content), "lock_timeout") {
 				t.Errorf("migration %s introduces ALTER TABLE without SET lock_timeout", e.Name())
 			}
+		}
+	}
+}
+
+// TestBatch3_C601_NoNestedTransactionCommands ensures no migration (other than grandfathered 143)
+// contains top-level BEGIN/COMMIT/ROLLBACK/START TRANSACTION commands that would break Migrate()'s outer tx.
+func TestBatch3_C601_NoNestedTransactionCommands(t *testing.T) {
+	// Negative cases: linter MUST reject top-level transaction control in new migrations.
+	badCases := []struct {
+		name string
+		sql  string
+	}{
+		{"155_bad_begin.sql", "SET lock_timeout = '5s';\nBEGIN;\nSELECT 1;\nCOMMIT;"},
+		{"155_bad_start_tx.sql", "START TRANSACTION;\nSELECT 1;\nCOMMIT;"},
+		{"155_bad_rollback.sql", "SELECT 1;\nROLLBACK;"},
+	}
+	for _, tc := range badCases {
+		if err := validateMigrationTransactionBoundaries(tc.name, tc.sql); err == nil {
+			t.Fatalf("expected %s to be rejected for nested transaction command, got nil", tc.name)
+		}
+	}
+
+	// Positive case: PL/pgSQL DO $$ BEGIN ... END $$; is allowed.
+	goodPLSQL := "DO $$\nBEGIN\n  IF NOT EXISTS (SELECT 1) THEN NULL; END IF;\nEND $$;"
+	if err := validateMigrationTransactionBoundaries("155_good_do.sql", goodPLSQL); err != nil {
+		t.Fatalf("expected DO $$ BEGIN ... END $$ to be allowed, got: %v", err)
+	}
+
+	// Audit all actual migrations on disk.
+	migrationsDir := filepath.Join("..", "..", "migrations")
+	entries, err := os.ReadDir(migrationsDir)
+	if err != nil {
+		t.Fatalf("read migrations dir failed: %v", err)
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sql") {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(migrationsDir, e.Name()))
+		if err != nil {
+			t.Fatalf("read %s: %v", e.Name(), err)
+		}
+		if err := validateMigrationTransactionBoundaries(e.Name(), string(body)); err != nil {
+			t.Errorf("migration %s failed transaction boundary lint: %v", e.Name(), err)
 		}
 	}
 }

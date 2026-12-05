@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -295,7 +296,12 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 			return err
 		}
 
-		if _, err := tx.Exec(ctx, string(body)); err != nil {
+		if err := validateMigrationTransactionBoundaries(name, string(body)); err != nil {
+			_ = tx.Rollback(ctx)
+			return err
+		}
+		execSQL := stripGrandfatheredTopLevelTx(name, string(body))
+		if _, err := tx.Exec(ctx, execSQL); err != nil {
 			_ = tx.Rollback(ctx)
 			return fmt.Errorf("apply %s: %w", name, err)
 		}
@@ -308,4 +314,105 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 		}
 	}
 	return nil
+}
+
+var (
+	// legacyNestedTxMigrations are already-applied migrations that included top-level BEGIN/COMMIT
+	// before transaction-boundary linting was enforced. They must remain immutable on disk.
+	legacyNestedTxMigrations = map[string]bool{
+		"143_platform_refund_requeue_limit_and_payout_case_events.sql": true,
+	}
+	topLevelTxStmtRe = regexp.MustCompile(`(?im)(^|;)\s*(BEGIN(\s+TRANSACTION|\s+WORK)?|START\s+TRANSACTION|COMMIT(\s+TRANSACTION|\s+WORK)?|ROLLBACK(\s+TRANSACTION|\s+WORK)?)\s*;`)
+	dollarTagRe      = regexp.MustCompile(`^\$[A-Za-z0-9_]*\$`)
+)
+
+// stripSQLNonTopLevel replaces SQL line comments (--), block comments (/* */),
+// single-quoted strings ('...'), and dollar-quoted blocks ($$...$$ or $tag$...$tag$)
+// with spaces so top-level transaction control statements can be detected accurately.
+func stripSQLNonTopLevel(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	i := 0
+	n := len(sql)
+	for i < n {
+		// Line comment
+		if i+1 < n && sql[i] == '-' && sql[i+1] == '-' {
+			for i < n && sql[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		// Block comment
+		if i+1 < n && sql[i] == '/' && sql[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(sql[i] == '*' && sql[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			} else {
+				i = n
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		// Single-quoted string
+		if sql[i] == '\'' {
+			i++
+			for i < n {
+				if sql[i] == '\'' {
+					if i+1 < n && sql[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		// Dollar-quoted block ($$...$$ or $tag$...$tag$)
+		if sql[i] == '$' {
+			if tag := dollarTagRe.FindString(sql[i:]); tag != "" {
+				i += len(tag)
+				if end := strings.Index(sql[i:], tag); end >= 0 {
+					i += end + len(tag)
+				} else {
+					i = n
+				}
+				b.WriteByte(' ')
+				continue
+			}
+		}
+		b.WriteByte(sql[i])
+		i++
+	}
+	return b.String()
+}
+
+// validateMigrationTransactionBoundaries rejects top-level BEGIN/COMMIT/ROLLBACK/START TRANSACTION
+// commands in migration files (other than grandfathered legacy migrations) because Migrate() already
+// wraps each migration in an advisory-locked transaction.
+func validateMigrationTransactionBoundaries(name, sql string) error {
+	if legacyNestedTxMigrations[name] {
+		return nil
+	}
+	topLevel := stripSQLNonTopLevel(sql)
+	if m := topLevelTxStmtRe.FindString(topLevel); m != "" {
+		return fmt.Errorf("migration %s contains forbidden top-level transaction control (%q); Migrate() manages the transaction boundary", name, strings.TrimSpace(m))
+	}
+	return nil
+}
+
+// stripGrandfatheredTopLevelTx removes top-level BEGIN;/COMMIT; from grandfathered migration 143
+// at execution time so it runs atomically inside Migrate()'s outer advisory-locked transaction
+// without modifying the migration file or its checksum on disk.
+func stripGrandfatheredTopLevelTx(name, sql string) string {
+	if !legacyNestedTxMigrations[name] {
+		return sql
+	}
+	lineTxRe := regexp.MustCompile(`(?im)^\s*(BEGIN|COMMIT)\s*;\s*$`)
+	return lineTxRe.ReplaceAllString(sql, "")
 }

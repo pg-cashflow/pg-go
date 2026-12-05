@@ -248,3 +248,65 @@ func TestNewClusterFromEnv_LiveDB(t *testing.T) {
 		t.Fatalf("expected positive PrimaryTotalConns, got %d", stats.PrimaryTotalConns)
 	}
 }
+
+func TestBatch3_C605_NeonPoolerAndPgBouncerNoSessionSet(t *testing.T) {
+	pooledURLs := []struct {
+		name string
+		url  string
+		opt  PoolOptions
+	}{
+		{
+			name: "neon_pooler_host",
+			url:  "postgres://user:pass@ep-cool-123-pooler.ap-southeast-1.aws.neon.tech:5432/neondb?sslmode=require",
+			opt:  PoolOptions{},
+		},
+		{
+			name: "pgbouncer_port_6432",
+			url:  "postgres://user:pass@localhost:6432/pg_dev",
+			opt:  PoolOptions{},
+		},
+		{
+			name: "explicit_pgbouncer_flag",
+			url:  "postgres://user:pass@localhost:5432/pg_dev",
+			opt:  PoolOptions{PgBouncer: true},
+		},
+	}
+
+	for _, tc := range pooledURLs {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := pgxpool.ParseConfig(tc.url)
+			if err != nil {
+				t.Fatalf("parse err: %v", err)
+			}
+			ConfigurePoolConfig(cfg, tc.opt)
+
+			if cfg.ConnConfig.DefaultQueryExecMode != pgx.QueryExecModeSimpleProtocol {
+				t.Errorf("expected SimpleProtocol for pooled URL, got %v", cfg.ConnConfig.DefaultQueryExecMode)
+			}
+			if cfg.ConnConfig.StatementCacheCapacity != 0 {
+				t.Errorf("expected StatementCacheCapacity=0 for pooled URL, got %d", cfg.ConnConfig.StatementCacheCapacity)
+			}
+			if cfg.ConnConfig.DescriptionCacheCapacity != 0 {
+				t.Errorf("expected DescriptionCacheCapacity=0 for pooled URL, got %d", cfg.ConnConfig.DescriptionCacheCapacity)
+			}
+			if cfg.AfterConnect != nil {
+				t.Errorf("C6-05: pooled connection must not install AfterConnect session-level SET hook")
+			}
+		})
+	}
+
+	t.Run("neon_direct_host", func(t *testing.T) {
+		cfg, err := pgxpool.ParseConfig("postgres://user:pass@ep-cool-123.ap-southeast-1.aws.neon.tech:5432/neondb?sslmode=require")
+		if err != nil {
+			t.Fatalf("parse err: %v", err)
+		}
+		ConfigurePoolConfig(cfg, PoolOptions{})
+
+		if cfg.ConnConfig.StatementCacheCapacity != 512 {
+			t.Errorf("expected StatementCacheCapacity=512 for direct URL, got %d", cfg.ConnConfig.StatementCacheCapacity)
+		}
+		if cfg.AfterConnect == nil {
+			t.Errorf("expected AfterConnect hook for direct connection")
+		}
+	})
+}

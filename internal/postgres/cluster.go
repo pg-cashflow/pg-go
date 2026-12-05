@@ -126,9 +126,24 @@ func RedactURL(rawURL string) string {
 	return fmt.Sprintf("postgres://%s:%d/%s", host, port, dbName)
 }
 
+// isPooledConnConfig detects PgBouncer / Neon transaction-mode pooler endpoints
+// (standard PgBouncer port 6432 or Neon "-pooler." hostnames).
+func isPooledConnConfig(cfg *pgxpool.Config) bool {
+	if cfg == nil || cfg.ConnConfig == nil {
+		return false
+	}
+	if cfg.ConnConfig.Port == 6432 {
+		return true
+	}
+	return strings.Contains(strings.ToLower(cfg.ConnConfig.Host), "-pooler.")
+}
+
 // ConfigurePoolConfig applies socket-level keep-alives, connection timeouts, PgBouncer compatibility
 // modes, and statement cache tuning to a pgxpool.Config.
 func ConfigurePoolConfig(cfg *pgxpool.Config, opt PoolOptions) {
+	if isPooledConnConfig(cfg) {
+		opt.PgBouncer = true
+	}
 	if opt.MaxConns <= 0 || opt.MaxConns > 10000 {
 		opt.MaxConns = 25
 	}
@@ -200,27 +215,28 @@ func ConfigurePoolConfig(cfg *pgxpool.Config, opt PoolOptions) {
 	cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = strconv.FormatInt(idleInTxTimeout.Milliseconds(), 10)
 	cfg.ConnConfig.RuntimeParams["lock_timeout"] = strconv.FormatInt(lockTimeout.Milliseconds(), 10)
 
-	prevAfterConnect := cfg.AfterConnect
-	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		if prevAfterConnect != nil {
-			if err := prevAfterConnect(ctx, conn); err != nil {
-				return err
-			}
-		}
-		setSQL := fmt.Sprintf("SET statement_timeout = '%dms'; SET idle_in_transaction_session_timeout = '%dms'; SET lock_timeout = '%dms';",
-			statementTimeout.Milliseconds(), idleInTxTimeout.Milliseconds(), lockTimeout.Milliseconds())
-		_, err := conn.Exec(ctx, setSQL)
-		return err
-	}
-
-	// PgBouncer transaction-pooling compatibility:
-	// In PgBouncer transaction mode, prepared statements cannot be cached across transactions.
-	// Setting QueryExecModeSimpleProtocol and zeroing cache capacity guarantees zero prepared-statement collision errors.
+	// PgBouncer / Neon transaction-pooling compatibility:
+	// - Do NOT run session-level SET commands in AfterConnect on pooled connections;
+	//   session-level SET leaks across pooled clients or breaks transaction-mode pooling.
+	// - Disable prepared statement caching and use QueryExecModeSimpleProtocol to avoid
+	//   prepared-statement collisions across backend connections.
 	if opt.PgBouncer {
 		cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
 		cfg.ConnConfig.StatementCacheCapacity = 0
 		cfg.ConnConfig.DescriptionCacheCapacity = 0
 	} else {
+		prevAfterConnect := cfg.AfterConnect
+		cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+			if prevAfterConnect != nil {
+				if err := prevAfterConnect(ctx, conn); err != nil {
+					return err
+				}
+			}
+			setSQL := fmt.Sprintf("SET statement_timeout = '%dms'; SET idle_in_transaction_session_timeout = '%dms'; SET lock_timeout = '%dms';",
+				statementTimeout.Milliseconds(), idleInTxTimeout.Milliseconds(), lockTimeout.Milliseconds())
+			_, err := conn.Exec(ctx, setSQL)
+			return err
+		}
 		// Direct connection: statement cache gives ultra-low latency query planning.
 		cfg.ConnConfig.StatementCacheCapacity = 512
 		cfg.ConnConfig.DescriptionCacheCapacity = 512
