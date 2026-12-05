@@ -20,9 +20,10 @@ import (
 
 var (
 	ErrInvalidDueDay = errors.New("tenant: due_day must be between 1 and 28")
-	ErrInvalidPhone  = errors.New("tenant: phone is required")
-	ErrPhoneFormat   = errors.New("tenant: invalid phone format")
-	ErrNotFound      = errors.New("tenant: not found")
+	ErrInvalidPhone             = errors.New("tenant: phone is required")
+	ErrPhoneFormat              = errors.New("tenant: invalid phone format")
+	ErrNotFound                 = errors.New("tenant: not found")
+	ErrGuardianApprovalRequired = errors.New("tenant: verified guardian approval required for minor tenant")
 )
 
 // Service manages tenant lifecycle.
@@ -458,6 +459,9 @@ func (s *Service) AssignTerms(ctx context.Context, tenantID uuid.UUID, room *str
 		if t.Status != domain.TenantStatusPendingAllocation {
 			return nil, fmt.Errorf("tenant: not awaiting room/rent assignment")
 		}
+		if t.AgeStatus(at) == domain.AgeStateMinor && t.GuardianConsentVerifiedAt == nil {
+			return nil, ErrGuardianApprovalRequired
+		}
 		t.RoomNumber = room
 		t.RentAmount = rentAmount
 		t.DueDay = &dueDay
@@ -533,6 +537,9 @@ func (s *Service) AssignTermsTx(ctx context.Context, tx pgx.Tx, tenantID uuid.UU
 	}
 	if t.Status != domain.TenantStatusPendingAllocation {
 		return nil, fmt.Errorf("tenant: not awaiting room/rent assignment")
+	}
+	if t.AgeStatus(s.now()) == domain.AgeStateMinor && t.GuardianConsentVerifiedAt == nil {
+		return nil, ErrGuardianApprovalRequired
 	}
 	t.RoomNumber = room
 	t.RentAmount = rentAmount

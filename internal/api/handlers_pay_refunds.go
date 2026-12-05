@@ -340,6 +340,13 @@ func (r *postgresRefundTxRunner) CleanupFailedRefund(ctx context.Context, rfRow 
 			}
 		}
 
+		// Lock unmatched_gateway_receipts before gateway_refunds to match ReconcileRefundTransition
+		// and prevent deadlock cycles under concurrent webhook/poller reconciliation.
+		var dummyReceiptID uuid.UUID
+		if err := tx.QueryRow(ctx, `SELECT id FROM unmatched_gateway_receipts WHERE resolution_refund_id = $1 FOR UPDATE`, rfRow.ID).Scan(&dummyReceiptID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("lock unmatched receipt for cleanup: %w", err)
+		}
+
 		var curStatus string
 		err := tx.QueryRow(ctx, `SELECT status FROM gateway_refunds WHERE id = $1 FOR UPDATE`, rfRow.ID).Scan(&curStatus)
 		if err == nil && domain.NormalizeRefundStatus(curStatus) == domain.RefundStatusSucceeded {

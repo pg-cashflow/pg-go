@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -38,6 +39,7 @@ var (
 	ErrInvalidAadhaarNumber  = errors.New("kyc: invalid aadhaar number — must be 12 digits and satisfy Verhoeff checksum")
 	ErrInvalidConsentPurpose = errors.New("kyc: invalid or unsupported consent purpose")
 	ErrAadhaarOTPDisabled    = errors.New("kyc: aadhaar otp is disabled under ADR-005")
+	ErrProviderUnavailable   = errors.New("kyc: verification provider temporarily unavailable")
 )
 
 // PermanentError is an interface implemented by errors that represent an
@@ -460,12 +462,20 @@ func (s *Service) VerifyDocument(
 	if s.cashfree != nil {
 		resp, err = s.cashfree.UploadDocument(ctx, bytes.NewReader(fileBytes), filename, normDocType, correlationID)
 		if err != nil {
+			if isProviderOperationalError(err) {
+				if expRepo, ok := s.repo.(interface {
+					ExpireVerificationTx(ctx context.Context, verificationID uuid.UUID, reason, actor string, leaseToken ...uuid.UUID) error
+				}); ok {
+					_ = expRepo.ExpireVerificationTx(ctx, pending.ID, "provider_operational_error", actor, leaseToken)
+				}
+				return nil, fmt.Errorf("%w: %v", ErrProviderUnavailable, err)
+			}
 			if isAmbiguousKYCError(err) {
-				_ = s.repo.MarkRequestUnknownTx(ctx, pending.ID, err.Error(), actor)
+				_ = s.repo.MarkRequestUnknownTx(ctx, pending.ID, err.Error(), actor, leaseToken)
 				pending.Status = domain.KYCStatusRequestUnknown
 				return pending, fmt.Errorf("kyc service: upload document ambiguous state: %w", err)
 			}
-			_ = s.repo.FailVerificationTx(ctx, pending.ID, "OCR_UPLOAD_FAILED", actor)
+			_ = s.repo.FailVerificationTx(ctx, pending.ID, "OCR_UPLOAD_FAILED", actor, leaseToken)
 			return nil, fmt.Errorf("kyc service: upload document: %w", err)
 		}
 	}
@@ -832,6 +842,14 @@ func (s *Service) InitiateDigiLockerVerification(ctx context.Context, tenantID u
 		UserFlow:       userFlow,
 	})
 	if err != nil {
+		if isProviderOperationalError(err) {
+			if expRepo, ok := s.repo.(interface {
+				ExpireVerificationTx(ctx context.Context, verificationID uuid.UUID, reason, actor string, leaseToken ...uuid.UUID) error
+			}); ok {
+				_ = expRepo.ExpireVerificationTx(ctx, pending.ID, "provider_operational_error", actor, leaseToken)
+			}
+			return nil, "", fmt.Errorf("%w: %v", ErrProviderUnavailable, err)
+		}
 		if isAmbiguousKYCError(err) {
 			_ = s.repo.MarkRequestUnknownTx(ctx, pending.ID, err.Error(), actor, leaseToken)
 			pending.Status = domain.KYCStatusRequestUnknown
@@ -865,6 +883,19 @@ func isAmbiguousTransportError(err error) bool {
 		strings.Contains(msg, "connection reset") ||
 		strings.Contains(msg, "broken pipe") ||
 		strings.Contains(msg, "eof")
+}
+
+func isProviderOperationalError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *cashfree.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusUnauthorized ||
+			apiErr.StatusCode == http.StatusForbidden ||
+			apiErr.StatusCode == http.StatusTooManyRequests
+	}
+	return false
 }
 
 func isAmbiguousKYCError(err error) bool {

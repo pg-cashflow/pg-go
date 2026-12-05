@@ -85,6 +85,10 @@ type RefundResubmitter interface {
 	CreateRefund(ctx context.Context, orderID, refundID string, amountPaise int64, reason, idempotencyKey string) (*cashfree.RefundDetails, error)
 }
 
+type UnmatchedReceiptRecorder interface {
+	RecordUnmatchedReceipt(ctx context.Context, orderID, cfPaymentID string, matchedPaymentID *uuid.UUID, amountPaise int64, reason string, rawPayload []byte) error
+}
+
 // RefundOperationLocker abstracts mutual exclusion for refund operations.
 type RefundOperationLocker interface {
 	TryLockRefundOperation(ctx context.Context, refundID uuid.UUID) (acquired bool, unlock func(), err error)
@@ -112,8 +116,9 @@ type CashfreePollJob struct {
 	RefundLocker     RefundOperationLocker
 	Referrals        ReferralClawback
 	RefundAlerter    RefundStuckAlerter
-	SettlementSyncer OrderSettlementSyncer
-	StaleAfter       time.Duration
+	SettlementSyncer  OrderSettlementSyncer
+	UnmatchedReceipts UnmatchedReceiptRecorder
+	StaleAfter        time.Duration
 	RefundStaleAfter time.Duration
 	Now              func() time.Time
 	Log              *slog.Logger
@@ -181,6 +186,12 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 		cfID, bankRef, amount, ok, err := j.Client.FetchSuccessfulPayment(ctx, intent.ProviderOrderID)
 		if err != nil {
 			log.Error("cashfree poll fetch", "order", intent.ProviderOrderID, "err", err)
+			switch {
+			case errors.Is(err, cashfree.ErrAmbiguousMultiCapture):
+				j.recordUnmatched(ctx, log, intent.ProviderOrderID, "", intent.AmountPaise, "poll_multiple_successful_captures")
+			case errors.Is(err, cashfree.ErrNonINRCurrency):
+				j.recordUnmatched(ctx, log, intent.ProviderOrderID, "", intent.AmountPaise, "poll_non_inr_currency")
+			}
 			continue
 		}
 		if !ok {
@@ -214,6 +225,7 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 		}
 		if amount != intent.AmountPaise {
 			log.Error("cashfree poll amount mismatch", "order", intent.ProviderOrderID, "got", amount, "want", intent.AmountPaise)
+			j.recordUnmatched(ctx, log, intent.ProviderOrderID, cfID, amount, "poll_amount_mismatch")
 			if tErr := j.Intents.Touch(ctx, intent.ID); tErr != nil {
 				log.Error("cashfree poll touch intent", "order", intent.ProviderOrderID, "err", tErr)
 			}
@@ -229,6 +241,28 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (j *CashfreePollJob) recordUnmatched(ctx context.Context, log *slog.Logger, orderID, cfPaymentID string, amountPaise int64, reason string) {
+	rec := j.UnmatchedReceipts
+	if rec == nil {
+		if r, ok := j.Refunds.(UnmatchedReceiptRecorder); ok {
+			rec = r
+		}
+	}
+	if rec == nil {
+		return
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"source":        "cashfree_poll",
+		"order_id":      orderID,
+		"cf_payment_id": cfPaymentID,
+		"amount_paise":  amountPaise,
+		"reason":        reason,
+	})
+	if err := rec.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, nil, amountPaise, reason, raw); err != nil {
+		log.Error("cashfree poll record unmatched receipt failed", "order", orderID, "reason", reason, "err", err)
+	}
 }
 
 var errPollRateLimited = errors.New("cashfree poll rate limited")

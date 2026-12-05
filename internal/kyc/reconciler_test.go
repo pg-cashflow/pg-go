@@ -232,14 +232,16 @@ func TestKYCReconciler_DocumentUpload_EscalatesToManualReviewAfter2Hours(t *test
 	verifIDOld := uuid.New()
 	verifIDRecent := uuid.New()
 	now := time.Now()
+	docURL := "r2://kyc/doc-123.jpg"
 
 	store := newMockReconcilerStore()
 	store.items = []*domain.KYCVerification{
 		{
-			ID:        verifIDOld,
-			Method:    domain.KYCMethodOCR,
-			Status:    domain.KYCStatusRequestUnknown,
-			CreatedAt: now.Add(-3 * time.Hour),
+			ID:          verifIDOld,
+			Method:      domain.KYCMethodOCR,
+			Status:      domain.KYCStatusRequestUnknown,
+			DocumentURL: &docURL,
+			CreatedAt:   now.Add(-3 * time.Hour),
 		},
 		{
 			ID:        verifIDRecent,
@@ -265,6 +267,38 @@ func TestKYCReconciler_DocumentUpload_EscalatesToManualReviewAfter2Hours(t *test
 	}
 	if _, ok := store.manualReviews[verifIDRecent]; ok {
 		t.Errorf("recent OCR request should NOT be escalated to manual review yet")
+	}
+}
+
+func TestKYCReconciler_DocumentUpload_ExpiresWithoutDocumentEvidenceAfter2Hours(t *testing.T) {
+	verifIDNoEvidence := uuid.New()
+	now := time.Now()
+
+	store := newMockReconcilerStore()
+	store.items = []*domain.KYCVerification{
+		{
+			ID:        verifIDNoEvidence,
+			Method:    domain.KYCMethodOCR,
+			Status:    domain.KYCStatusRequestUnknown,
+			CreatedAt: now.Add(-3 * time.Hour),
+		},
+	}
+
+	reconciler := NewKYCReconciler(store, nil, nil)
+	reconciler.nowFn = func() time.Time { return now }
+
+	n, err := reconciler.ReconcileBatch(context.Background(), 10)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("expected 1 item processed, got %d", n)
+	}
+	if _, ok := store.expiredVerifications[verifIDNoEvidence]; !ok {
+		t.Errorf("C3-01: expected ambiguous OCR request without document evidence to expire, was not")
+	}
+	if _, ok := store.manualReviews[verifIDNoEvidence]; ok {
+		t.Errorf("C3-01: expected ambiguous OCR request without document evidence NOT to escalate to manual review")
 	}
 }
 

@@ -208,10 +208,13 @@ func (r *KYCReconciler) reconcileAadhaarOTP(ctx context.Context, v *domain.KYCVe
 }
 
 func (r *KYCReconciler) reconcileDocumentUpload(ctx context.Context, v *domain.KYCVerification, now time.Time, actor string, leaseToken uuid.UUID) error {
-	// If an OCR request is in request_unknown and no webhook callback has arrived within 2 hours,
-	// escalate to pending_manual_review so the property owner/operator can review the document directly
-	// without stranding the tenant indefinitely.
+	// If an OCR request is in request_unknown and no webhook callback has arrived within 2 hours:
+	// - If no document evidence was persisted before the ambiguous failure, expire so the tenant can safely resubmit.
+	// - If document evidence exists, escalate to pending_manual_review for owner inspection.
 	if now.Sub(v.CreatedAt) >= 2*time.Hour {
+		if v.DocumentURL == nil || *v.DocumentURL == "" {
+			return r.repo.ExpireVerificationTx(ctx, v.ID, "ocr upload ambiguous and no document evidence retained; safe resubmission required", actor, leaseToken)
+		}
 		maskedUID := "XXXX"
 		if v.MaskedUID != nil && *v.MaskedUID != "" {
 			maskedUID = *v.MaskedUID

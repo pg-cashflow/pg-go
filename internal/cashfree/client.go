@@ -249,12 +249,18 @@ func (c *Client) CreatePaymentOrder(ctx context.Context, orderID string, amountP
 	return out.PaymentSessionID, &exp, nil
 }
 
+var (
+	ErrNonINRCurrency        = errors.New("cashfree: non-INR payment currency rejected")
+	ErrAmbiguousMultiCapture = errors.New("cashfree: multiple successful captures on order")
+)
+
 type rawPaymentItem struct {
-	CFPaymentID   json.Number `json:"cf_payment_id"`
-	PaymentStatus string      `json:"payment_status"`
-	PaymentAmount json.Number `json:"payment_amount"`
-	BankReference string      `json:"bank_reference"`
-	PaymentTime   string      `json:"payment_time"`
+	CFPaymentID     json.Number `json:"cf_payment_id"`
+	PaymentStatus   string      `json:"payment_status"`
+	PaymentAmount   json.Number `json:"payment_amount"`
+	PaymentCurrency string      `json:"payment_currency"`
+	BankReference   string      `json:"bank_reference"`
+	PaymentTime     string      `json:"payment_time"`
 }
 
 type fetchPaymentsResp struct {
@@ -266,6 +272,7 @@ type PaymentAttempt struct {
 	CFPaymentID   string
 	PaymentStatus string
 	AmountPaise   int64
+	Currency      string
 	BankReference string
 	PaymentTime   string
 }
@@ -311,6 +318,7 @@ func (c *Client) FetchOrderPayments(ctx context.Context, orderID string) ([]Paym
 			CFPaymentID:   strings.TrimSpace(p.CFPaymentID.String()),
 			PaymentStatus: strings.ToUpper(strings.TrimSpace(p.PaymentStatus)),
 			AmountPaise:   parsedPaise,
+			Currency:      strings.ToUpper(strings.TrimSpace(p.PaymentCurrency)),
 			BankReference: strings.TrimSpace(p.BankReference),
 			PaymentTime:   strings.TrimSpace(p.PaymentTime),
 		})
@@ -335,6 +343,9 @@ func (c *Client) FetchSuccessfulPayment(ctx context.Context, orderID string) (cf
 			if p.CFPaymentID == "" {
 				return "", "", 0, false, fmt.Errorf("cashfree fetch: order %q has SUCCESS payment with missing or blank cf_payment_id", orderID)
 			}
+			if p.Currency != "" && p.Currency != "INR" {
+				return "", "", 0, false, fmt.Errorf("%w: order %q has currency %q", ErrNonINRCurrency, orderID, p.Currency)
+			}
 			if _, dup := seen[p.CFPaymentID]; !dup {
 				seen[p.CFPaymentID] = struct{}{}
 				successes = append(successes, successItem{
@@ -349,7 +360,7 @@ func (c *Client) FetchSuccessfulPayment(ctx context.Context, orderID string) (cf
 		return "", "", 0, false, nil
 	}
 	if len(successes) > 1 {
-		return "", "", 0, false, fmt.Errorf("cashfree fetch: order %q has %d distinct successful payments; ambiguous captures rejected for manual review", orderID, len(successes))
+		return "", "", 0, false, fmt.Errorf("%w: order %q has %d distinct successful payments; ambiguous captures rejected for manual review", ErrAmbiguousMultiCapture, orderID, len(successes))
 	}
 	s := successes[0]
 	return s.cfPaymentID, s.bankRef, s.amountPaise, true, nil
