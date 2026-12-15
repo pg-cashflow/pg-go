@@ -861,7 +861,7 @@ func (s *Service) IssueSessionWithClient(ctx context.Context, user *domain.User,
 	if err != nil {
 		return "", "", fmt.Errorf("issue access token: %w", err)
 	}
-	setCachedTokenVersion(user.ID, user.TokenVersion)
+	setCachedUserIdentity(user)
 	if s.refreshRepo == nil {
 		return accessToken, "", nil
 	}
@@ -1110,7 +1110,7 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 			if aerr != nil {
 				return "", "", nil, fmt.Errorf("grace-window issue access token: %w", aerr)
 			}
-			setCachedTokenVersion(user.ID, user.TokenVersion)
+			setCachedUserIdentity(user)
 			recoveredRefresh := ""
 			if len(graceKey) == 32 && len(rotatedRT.GraceCiphertext) > 0 &&
 				(rotatedRT.GraceExpiresAt == nil || !time.Now().UTC().After(*rotatedRT.GraceExpiresAt)) {
@@ -1159,7 +1159,7 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 	if err != nil {
 		return "", "", nil, fmt.Errorf("issue new access token: %w", err)
 	}
-	setCachedTokenVersion(user.ID, user.TokenVersion)
+	setCachedUserIdentity(user)
 
 	return newAccessToken, newPlaintext, user, nil
 }

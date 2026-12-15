@@ -349,8 +349,13 @@ func ArePositiveAuthCachesDisabled() bool {
 }
 
 type tokenVersionHit struct {
-	version   int
-	expiresAt time.Time
+	version    int
+	hasSnap    bool
+	role       domain.Role
+	propertyID *uuid.UUID
+	tenantID   *uuid.UUID
+	disabled   bool
+	expiresAt  time.Time
 }
 
 var (
@@ -481,14 +486,41 @@ func ResetRevokedFamilyCache() {
 	activeFamilyMu.Unlock()
 }
 
-func getCachedTokenVersion(userID uuid.UUID) (int, bool) {
+func cloneUUIDPtr(p *uuid.UUID) *uuid.UUID {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func uuidPtrEqual(a, b *uuid.UUID) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func identityMatchesClaims(role domain.Role, propertyID, tenantID *uuid.UUID, disabled bool, claims *Claims) bool {
+	if disabled || claims == nil {
+		return false
+	}
+	return role == claims.Role &&
+		uuidPtrEqual(propertyID, claims.PropertyID) &&
+		uuidPtrEqual(tenantID, claims.TenantID)
+}
+
+func getCachedTokenVersion(userID uuid.UUID) (tokenVersionHit, bool) {
 	tokenVersionMu.RLock()
 	hit, ok := tokenVersionCache[userID]
 	tokenVersionMu.RUnlock()
 	if ok && time.Now().Before(hit.expiresAt) {
-		return hit.version, true
+		return hit, true
 	}
-	return 0, false
+	return tokenVersionHit{}, false
 }
 
 func setCachedTokenVersion(userID uuid.UUID, version int) {
@@ -496,6 +528,23 @@ func setCachedTokenVersion(userID uuid.UUID, version int) {
 	tokenVersionCache[userID] = tokenVersionHit{
 		version:   version,
 		expiresAt: time.Now().Add(tokenVersionCacheTTL),
+	}
+	tokenVersionMu.Unlock()
+}
+
+func setCachedUserIdentity(u *domain.User) {
+	if u == nil {
+		return
+	}
+	tokenVersionMu.Lock()
+	tokenVersionCache[u.ID] = tokenVersionHit{
+		version:    tokenVersionOf(u),
+		hasSnap:    true,
+		role:       u.Role,
+		propertyID: cloneUUIDPtr(u.PropertyID),
+		tenantID:   cloneUUIDPtr(u.TenantID),
+		disabled:   u.IsDisabled(),
+		expiresAt:  time.Now().Add(tokenVersionCacheTTL),
 	}
 	tokenVersionMu.Unlock()
 }
@@ -721,10 +770,14 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 		claimTV = DefaultTokenVersion
 	}
 
-	// Bypass in-memory token version cache on authoritative or financial mutating requests
+	// Bypass in-memory identity/token-version cache on authoritative or financial mutating requests
 	if !forceAuthoritative {
-		if live, ok := getCachedTokenVersion(claims.UserID); ok {
-			if claimTV < live {
+		if hit, ok := getCachedTokenVersion(claims.UserID); ok {
+			if claimTV < hit.version {
+				apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
+				return false
+			}
+			if hit.hasSnap && !identityMatchesClaims(hit.role, hit.propertyID, hit.tenantID, hit.disabled, claims) {
 				apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
 				return false
 			}
@@ -747,13 +800,12 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 		return false
 	}
 	live := tokenVersionOf(u)
-	if !ArePositiveAuthCachesDisabled() {
-		setCachedTokenVersion(claims.UserID, live)
-	}
-
-	if claimTV < live {
+	if claimTV < live || !identityMatchesClaims(u.Role, u.PropertyID, u.TenantID, u.IsDisabled(), claims) {
 		apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
 		return false
+	}
+	if !ArePositiveAuthCachesDisabled() {
+		setCachedUserIdentity(u)
 	}
 	return true
 }

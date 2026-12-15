@@ -56,8 +56,31 @@ func TestSecurityHeaders(t *testing.T) {
 	if got := w.Header().Get("Content-Security-Policy"); strings.Contains(got, "payments-test.cashfree.com") {
 		t.Errorf("expected production CSP to omit payments-test.cashfree.com, got %q", got)
 	}
-	if got := w.Header().Get("Strict-Transport-Security"); !strings.Contains(got, "max-age=31536000") {
-		t.Errorf("expected HSTS header in production, got %q", got)
+	if got := w.Header().Get("Strict-Transport-Security"); got != "max-age=31536000" {
+		t.Errorf("expected HSTS header 'max-age=31536000' in production, got %q", got)
+	}
+	if got := w.Header().Get("Strict-Transport-Security"); strings.Contains(strings.ToLower(got), "includesubdomains") || strings.Contains(strings.ToLower(got), "preload") {
+		t.Errorf("expected HSTS header to omit includeSubDomains and preload, got %q", got)
+	}
+}
+
+func TestSecurityHeaders_Staging(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(SecurityHeaders("staging"))
+	r.GET("/test", func(c *gin.Context) {
+		c.String(http.StatusOK, "ok")
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if got := w.Header().Get("Strict-Transport-Security"); got != "max-age=31536000" {
+		t.Errorf("expected HSTS header 'max-age=31536000' in staging, got %q", got)
+	}
+	if got := w.Header().Get("Strict-Transport-Security"); strings.Contains(strings.ToLower(got), "includesubdomains") || strings.Contains(strings.ToLower(got), "preload") {
+		t.Errorf("expected staging HSTS header to omit includeSubDomains and preload, got %q", got)
 	}
 }
 

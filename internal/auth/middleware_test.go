@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -769,4 +770,172 @@ func TestAuthoritativeMutations_BypassTokenVersionCache(t *testing.T) {
 			t.Fatalf("%s %s: expected 403 Forbidden on revoked token version despite stale cache, got %d", tc.method, tc.path, w.Code)
 		}
 	}
+}
+
+func TestSessionStillValid_RejectsRolePropertyTenantMismatchAndDisabled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ResetTokenVersionCache()
+	ResetRevokedFamilyCache()
+	defer ResetTokenVersionCache()
+
+	secret := "test-secret-must-be-32-chars-long!!"
+	propA := uuid.New()
+	propB := uuid.New()
+	tenantA := uuid.New()
+	tenantB := uuid.New()
+	now := time.Now().UTC()
+
+	baseUser := &domain.User{
+		ID:           uuid.New(),
+		Phone:        "+919876543210",
+		Role:         domain.RoleTenant,
+		PropertyID:   &propA,
+		TenantID:     &tenantA,
+		TokenVersion: 1,
+	}
+	token, err := IssueAccessToken(secret, baseUser)
+	if err != nil {
+		t.Fatalf("IssueAccessToken: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		liveUser *domain.User
+		wantCode int
+	}{
+		{
+			name: "matching identity succeeds",
+			liveUser: &domain.User{
+				ID:           baseUser.ID,
+				Phone:        baseUser.Phone,
+				Role:         domain.RoleTenant,
+				PropertyID:   &propA,
+				TenantID:     &tenantA,
+				TokenVersion: 1,
+			},
+			wantCode: http.StatusOK,
+		},
+		{
+			name: "role changed without token version bump",
+			liveUser: &domain.User{
+				ID:           baseUser.ID,
+				Phone:        baseUser.Phone,
+				Role:         domain.RoleManager,
+				PropertyID:   &propA,
+				TenantID:     &tenantA,
+				TokenVersion: 1,
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name: "property_id changed",
+			liveUser: &domain.User{
+				ID:           baseUser.ID,
+				Phone:        baseUser.Phone,
+				Role:         domain.RoleTenant,
+				PropertyID:   &propB,
+				TenantID:     &tenantA,
+				TokenVersion: 1,
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name: "property_id cleared to nil",
+			liveUser: &domain.User{
+				ID:           baseUser.ID,
+				Phone:        baseUser.Phone,
+				Role:         domain.RoleTenant,
+				PropertyID:   nil,
+				TenantID:     &tenantA,
+				TokenVersion: 1,
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name: "tenant_id changed",
+			liveUser: &domain.User{
+				ID:           baseUser.ID,
+				Phone:        baseUser.Phone,
+				Role:         domain.RoleTenant,
+				PropertyID:   &propA,
+				TenantID:     &tenantB,
+				TokenVersion: 1,
+			},
+			wantCode: http.StatusForbidden,
+		},
+		{
+			name: "disabled user rejected immediately",
+			liveUser: &domain.User{
+				ID:           baseUser.ID,
+				Phone:        baseUser.Phone,
+				Role:         domain.RoleTenant,
+				PropertyID:   &propA,
+				TenantID:     &tenantA,
+				TokenVersion: 1,
+				DisabledAt:   &now,
+			},
+			wantCode: http.StatusForbidden,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetTokenVersionCache()
+			users := &mockUserLookup{user: tc.liveUser}
+			r := gin.New()
+			r.GET("/api/test", RequireAuthenticatedRole(secret, users), func(c *gin.Context) {
+				c.Status(http.StatusOK)
+			})
+			req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != tc.wantCode {
+				t.Fatalf("got %d, want %d (body=%s)", w.Code, tc.wantCode, w.Body.String())
+			}
+		})
+	}
+
+	// Verify cached identity snapshot still rejects stale role/property/tenant claims.
+	t.Run("cached snapshot rejects mismatched role claim", func(t *testing.T) {
+		ResetTokenVersionCache()
+		live := &domain.User{
+			ID:           baseUser.ID,
+			Phone:        baseUser.Phone,
+			Role:         domain.RoleManager,
+			PropertyID:   &propA,
+			TenantID:     &tenantA,
+			TokenVersion: 1,
+		}
+		setCachedUserIdentity(live)
+		users := &mockUserLookup{user: live}
+		r := gin.New()
+		r.GET("/api/test", RequireAuthenticatedRole(secret, users), func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+		req.Header.Set("Authorization", "Bearer "+token) // token has RoleTenant
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 on cached identity mismatch, got %d", w.Code)
+		}
+	})
+
+	// Verify DB unavailability fails closed with 503.
+	t.Run("database unavailable returns 503", func(t *testing.T) {
+		ResetTokenVersionCache()
+		users := &mockUserLookup{err: errors.New("connection refused")}
+		r := gin.New()
+		r.GET("/api/test", RequireAuthenticatedRole(secret, users), func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/test", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 on DB error, got %d", w.Code)
+		}
+	})
 }

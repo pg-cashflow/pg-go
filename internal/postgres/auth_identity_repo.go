@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
 
 const authLookupCols = `id, phone, email, role, tenant_id, property_id, firebase_uid, token_version, created_at, last_login_at, disabled_at, profile`
@@ -74,8 +75,14 @@ func (r *AuthIdentityRepo) Create(ctx context.Context, u *domain.User) error {
 	if profile == "" {
 		profile = "custom"
 	}
-	return r.scopedDB.QueryRow(ctx, `
-		SELECT auth_create_user($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+	if _, hasActor := requestscope.UserIDFromContext(ctx); hasActor {
+		return r.scopedDB.QueryRow(ctx, `
+			SELECT auth_create_user($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+			phone, email, string(u.Role), u.TenantID, u.PropertyID, u.FirebaseUID, u.CreatedAt, u.LastLoginAt, u.DisabledAt, profile,
+		).Scan(&u.ID)
+	}
+	return r.identRepo.db.QueryRow(ctx, `
+		SELECT auth_preauth_create_user($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 		phone, email, string(u.Role), u.TenantID, u.PropertyID, u.FirebaseUID, u.CreatedAt, u.LastLoginAt, u.DisabledAt, profile,
 	).Scan(&u.ID)
 }

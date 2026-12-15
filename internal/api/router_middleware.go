@@ -79,6 +79,7 @@ func metricsAuthForEnv(appEnv, jwtSecret, metricsSecret string) gin.HandlerFunc 
 // SecurityHeaders adds baseline HTTP security headers (nosniff, frame denial, referrer policy, CSP, HSTS).
 func SecurityHeaders(appEnv string) gin.HandlerFunc {
 	isProd := strings.EqualFold(appEnv, "production")
+	isStaging := strings.EqualFold(appEnv, "staging")
 	var csp string
 	if isProd {
 		csp = "default-src 'self'; script-src 'self' https://sdk.cashfree.com https://apis.google.com https://www.google.com/recaptcha/ https://www.gstatic.com/recaptcha/; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https://api.cashfree.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firebaseappcheck.googleapis.com https://*.googleapis.com; frame-src 'self' https://sdk.cashfree.com https://api.cashfree.com https://payments.cashfree.com https://www.google.com/recaptcha/ https://recaptcha.google.com https://*.firebaseapp.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none';"
@@ -92,8 +93,8 @@ func SecurityHeaders(appEnv string) gin.HandlerFunc {
 		c.Header("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
 		c.Header("Content-Security-Policy", csp)
 
-		if isProd {
-			c.Header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		if isProd || isStaging {
+			c.Header("Strict-Transport-Security", "max-age=31536000")
 		}
 		c.Next()
 	}

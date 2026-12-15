@@ -81,7 +81,7 @@ func TestPositiveAuthCachesDisabled_BypassesAllPositiveCaches(t *testing.T) {
 	secret := "test-jwt-secret-at-least-32-chars-long"
 
 	users := &cacheGuardUserLookup{
-		user: &domain.User{ID: userID, Role: domain.RoleTenant, TokenVersion: 1},
+		user: &domain.User{ID: userID, Role: domain.RoleTenant, PropertyID: &propID, TenantID: &tenantID, TokenVersion: 1},
 	}
 	tenants := &cacheGuardTenantRepo{
 		tenant: &domain.Tenant{ID: tenantID, PropertyID: propID, Status: domain.TenantStatusActive},
@@ -139,6 +139,7 @@ func TestPositiveAuthCachesDisabled_BypassesAllPositiveCaches(t *testing.T) {
 
 	// 3. Manager capability cache bypass + DB error fail-closed.
 	mgrUser := &domain.User{ID: userID, Role: domain.RoleManager, PropertyID: &propID, TokenVersion: 1}
+	users.user = mgrUser
 	mgrTok, err := IssueAccessTokenWithFamily(secret, mgrUser, &familyID)
 	if err != nil {
 		t.Fatalf("sign mgr token: %v", err)

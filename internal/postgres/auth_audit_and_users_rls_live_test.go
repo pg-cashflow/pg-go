@@ -158,12 +158,12 @@ func TestLiveUsers_ForceRLSAndAuthLookupIsolation(t *testing.T) {
 		t.Fatalf("unscoped pgapp_app check failed: %v", err)
 	}
 
-	// 2. pgapp_app scoped to propA -> only userA, never userB.
+	// 2. pgapp_app scoped to propA as userA (owner) -> only userA, never userB.
 	err = WithinTx(ctx, pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_app"); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "SELECT set_config('app.current_property_id', $1, true)", propA.String()); err != nil {
+		if _, err := tx.Exec(ctx, "SELECT set_config('app.current_property_id', $1, true), set_config('app.current_user_id', $2, true), set_config('app.current_role', 'owner', true)", propA.String(), userA.String()); err != nil {
 			return err
 		}
 		var count int
