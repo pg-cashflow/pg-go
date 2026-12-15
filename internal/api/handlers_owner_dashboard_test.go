@@ -93,6 +93,14 @@ func (s *dashboardTenantStore) GetIDPhoto(context.Context, uuid.UUID) ([]byte, e
 type dashboardPropStore struct {
 	props    map[uuid.UUID]*domain.Property
 	settings map[uuid.UUID]*domain.PropertySettings
+	owners   map[uuid.UUID]map[uuid.UUID]bool
+}
+
+func (s *dashboardPropStore) IsOwner(_ context.Context, propertyID, userID uuid.UUID) (bool, error) {
+	if s.owners == nil {
+		return s.props[propertyID] != nil, nil
+	}
+	return s.owners[propertyID][userID], nil
 }
 
 func (s *dashboardPropStore) GetByID(_ context.Context, id uuid.UUID) (*domain.Property, error) {
@@ -1197,6 +1205,151 @@ func TestOwnerPaymentModeAndCashfreeReadiness(t *testing.T) {
 	}
 	if propStore.props[propID].PaymentMode != domain.PaymentModeManual {
 		t.Errorf("expected prop payment_mode reverted to manual, got %s", propStore.props[propID].PaymentMode)
+	}
+}
+
+type paymentModeAuthzPropStore struct {
+	*dashboardPropStore
+	owners map[uuid.UUID]map[uuid.UUID]bool
+}
+
+func (s *paymentModeAuthzPropStore) IsOwner(_ context.Context, propertyID, userID uuid.UUID) (bool, error) {
+	if s.owners == nil {
+		return false, nil
+	}
+	return s.owners[propertyID][userID], nil
+}
+
+func TestOwnerUpdatePropertyPaymentMode_RequiresPropertyOwnersMembership(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	jwtSecret := "test-secret-key-with-sufficient-length-32"
+	propID := uuid.New()
+	otherOwnedPropID := uuid.New()
+	revokedOwnerID := uuid.New()
+	validOwnerID := uuid.New()
+
+	baseStore := &dashboardPropStore{
+		props: map[uuid.UUID]*domain.Property{
+			propID: {
+				ID:          propID,
+				Name:        "Test PG",
+				PaymentMode: domain.PaymentModeManual,
+			},
+			otherOwnedPropID: {
+				ID:          otherOwnedPropID,
+				Name:        "Other PG",
+				PaymentMode: domain.PaymentModeManual,
+			},
+		},
+	}
+	propStore := &paymentModeAuthzPropStore{
+		dashboardPropStore: baseStore,
+		owners: map[uuid.UUID]map[uuid.UUID]bool{
+			propID: {
+				validOwnerID: true,
+			},
+			otherOwnedPropID: {
+				revokedOwnerID: true,
+			},
+		},
+	}
+
+	collectorSvc := collector.New(nil, &fakeCashfreeOrders{})
+	r := NewRouter(Deps{
+		PropertyStore: propStore,
+		JWTSecret:     jwtSecret,
+		Collector:     collectorSvc,
+		CashfreeEnv:   "sandbox",
+	})
+
+	// 1. Revoked owner holding a JWT with claims.PropertyID == propID, bypassing ResolveOwnerPropertyScope
+	// via X-Property-ID=otherOwnedPropID, must still be rejected (403) on PATCH /properties/:propID/payment-mode.
+	revokedToken, _ := auth.IssueToken(jwtSecret, &domain.User{
+		ID:         revokedOwnerID,
+		Role:       domain.RoleOwner,
+		PropertyID: &propID,
+	})
+	reqDenied := httptest.NewRequest(http.MethodPatch, "/api/owner/properties/"+propID.String()+"/payment-mode", strings.NewReader(`{"payment_mode": "cashfree"}`))
+	reqDenied.Header.Set("Authorization", "Bearer "+revokedToken)
+	reqDenied.Header.Set("X-Property-ID", otherOwnedPropID.String())
+	reqDenied.Header.Set("Content-Type", "application/json")
+	wDenied := httptest.NewRecorder()
+	r.ServeHTTP(wDenied, reqDenied)
+	if wDenied.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for owner without property_owners membership, got %d: %s", wDenied.Code, wDenied.Body.String())
+	}
+
+	// 2. Active property_owners member succeeds (200).
+	validToken, _ := auth.IssueToken(jwtSecret, &domain.User{
+		ID:         validOwnerID,
+		Role:       domain.RoleOwner,
+		PropertyID: &propID,
+	})
+	reqAllowed := httptest.NewRequest(http.MethodPatch, "/api/owner/properties/"+propID.String()+"/payment-mode", strings.NewReader(`{"payment_mode": "cashfree"}`))
+	reqAllowed.Header.Set("Authorization", "Bearer "+validToken)
+	reqAllowed.Header.Set("Content-Type", "application/json")
+	wAllowed := httptest.NewRecorder()
+	r.ServeHTTP(wAllowed, reqAllowed)
+	if wAllowed.Code != http.StatusOK {
+		t.Fatalf("expected 200 for active property_owners member, got %d: %s", wAllowed.Code, wAllowed.Body.String())
+	}
+}
+
+type noIsOwnerPropStore struct {
+	prop *domain.Property
+}
+
+func (s *noIsOwnerPropStore) GetByID(_ context.Context, id uuid.UUID) (*domain.Property, error) {
+	if s.prop != nil && s.prop.ID == id {
+		return s.prop, nil
+	}
+	return nil, fmt.Errorf("not found")
+}
+
+func (s *noIsOwnerPropStore) List(context.Context) ([]domain.Property, error) {
+	return nil, nil
+}
+
+func (s *noIsOwnerPropStore) Create(context.Context, *domain.Property) error { return nil }
+func (s *noIsOwnerPropStore) GetByInviteCode(context.Context, string) (*domain.Property, error) {
+	return nil, fmt.Errorf("not found")
+}
+func (s *noIsOwnerPropStore) UpdateSettings(context.Context, uuid.UUID, *domain.PropertySettings) error {
+	return nil
+}
+
+func TestOwnerUpdatePropertyPaymentMode_MissingIsOwnerCapabilityFailsClosed(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	jwtSecret := "test-secret-key-with-sufficient-length-32"
+	propID := uuid.New()
+	ownerID := uuid.New()
+
+	r := NewRouter(Deps{
+		PropertyStore: &noIsOwnerPropStore{
+			prop: &domain.Property{
+				ID:          propID,
+				Name:        "Test PG",
+				PaymentMode: domain.PaymentModeManual,
+			},
+		},
+		JWTSecret:   jwtSecret,
+		Collector:   collector.New(nil, &fakeCashfreeOrders{}),
+		CashfreeEnv: "sandbox",
+	})
+
+	token, _ := auth.IssueToken(jwtSecret, &domain.User{
+		ID:         ownerID,
+		Role:       domain.RoleOwner,
+		PropertyID: &propID,
+	})
+	req := httptest.NewRequest(http.MethodPatch, "/api/owner/properties/"+propID.String()+"/payment-mode", strings.NewReader(`{"payment_mode": "cashfree"}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 fail-closed when PropertyStore lacks IsOwner, got %d: %s", w.Code, w.Body.String())
 	}
 }
 

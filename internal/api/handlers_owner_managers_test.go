@@ -460,6 +460,59 @@ func TestOwnerDeactivateAndReactivateManager(t *testing.T) {
 	}
 }
 
+func TestOwnerDeactivateAndReactivateManager_RevokesRefreshSessions(t *testing.T) {
+	jwtSecret := "test-secret-key-with-sufficient-length-32"
+	propID := uuid.New()
+	ownerToken, _ := auth.IssueToken(jwtSecret, &domain.User{
+		ID:         uuid.New(),
+		Role:       domain.RoleOwner,
+		PropertyID: &propID,
+	})
+
+	userStore := newInMemoryUserStore()
+	capStore := newInMemoryCapabilityStore()
+	authStub := &resetCredsAuthStub{}
+	router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
+	h.Auth = authStub
+
+	mgrID := uuid.New()
+	mgr := &domain.User{
+		ID:           mgrID,
+		Phone:        "+919876543210",
+		Role:         domain.RoleManager,
+		PropertyID:   &propID,
+		Profile:      ProfileFrontDesk,
+		TokenVersion: 1,
+	}
+	userStore.users[mgrID] = mgr
+	_ = capStore.Grant(context.Background(), propID, mgrID, "tenants.view", uuid.New())
+
+	// 1. Deactivate must revoke active refresh sessions as well as capabilities and token_version.
+	req := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/deactivate", nil)
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on deactivate, got %d body=%s", w.Code, w.Body.String())
+	}
+	if len(authStub.revoked) != 1 || authStub.revoked[0] != mgrID {
+		t.Fatalf("expected RevokeUserSessions called once for %s on deactivate, got %+v", mgrID, authStub.revoked)
+	}
+
+	// 2. Reactivating must not clear or undo the prior session revocation.
+	reqReactivate := httptest.NewRequest(http.MethodPost, "/api/owner/managers/"+mgrID.String()+"/reactivate", nil)
+	reqReactivate.Header.Set("Authorization", "Bearer "+ownerToken)
+	wReactivate := httptest.NewRecorder()
+	router.ServeHTTP(wReactivate, reqReactivate)
+	if wReactivate.Code != http.StatusOK {
+		t.Fatalf("expected 200 on reactivate, got %d body=%s", wReactivate.Code, wReactivate.Body.String())
+	}
+	if len(authStub.revoked) != 1 {
+		t.Fatalf("expected revoked sessions to remain revoked across reactivate, got %+v", authStub.revoked)
+	}
+}
+
 func TestOwnerAuditAndRepairManagers(t *testing.T) {
 	jwtSecret := "test-secret-key-with-sufficient-length-32"
 	propID := uuid.New()

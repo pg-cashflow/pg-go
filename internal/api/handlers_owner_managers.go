@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -719,36 +720,11 @@ func (h *Handlers) OwnerResetManagerCredentials(c *gin.Context) {
 			return
 		}
 
-		revokedRows, err := tx.Query(ctx, `
-			UPDATE refresh_tokens
-			SET revoked = TRUE, revoked_at = NOW()
-			WHERE user_id = $1 AND revoked = FALSE
-			RETURNING family_id`, managerID,
-		)
+		familyIDs, err := revokeManagerRefreshFamiliesTx(ctx, tx, managerID)
 		if err != nil {
 			respondErr(c, err)
 			return
 		}
-		seenFamilies := make(map[uuid.UUID]struct{})
-		var familyIDs []uuid.UUID
-		for revokedRows.Next() {
-			var fid uuid.UUID
-			if scanErr := revokedRows.Scan(&fid); scanErr != nil {
-				revokedRows.Close()
-				respondErr(c, scanErr)
-				return
-			}
-			if _, ok := seenFamilies[fid]; !ok {
-				seenFamilies[fid] = struct{}{}
-				familyIDs = append(familyIDs, fid)
-			}
-		}
-		if rowsErr := revokedRows.Err(); rowsErr != nil {
-			revokedRows.Close()
-			respondErr(c, rowsErr)
-			return
-		}
-		revokedRows.Close()
 
 		outboxPayload, _ := json.Marshal(map[string]any{
 			"manager_id": managerID.String(),
@@ -853,6 +829,12 @@ func (h *Handlers) deactivateManager(c *gin.Context, pid, managerID uuid.UUID) b
 			return false
 		}
 
+		familyIDs, err := revokeManagerRefreshFamiliesTx(ctx, tx, managerID)
+		if err != nil {
+			respondErr(c, err)
+			return false
+		}
+
 		outboxPayload, _ := json.Marshal(map[string]any{
 			"manager_id": managerID.String(),
 			"action":     "deactivated",
@@ -872,6 +854,9 @@ func (h *Handlers) deactivateManager(c *gin.Context, pid, managerID uuid.UUID) b
 			return false
 		}
 
+		for _, fid := range familyIDs {
+			auth.InvalidateFamily(fid)
+		}
 		auth.InvalidateTokenVersionCache(managerID)
 		h.publishManagerAudit(c, pid, managerID, "deactivated", nil)
 		return true
@@ -890,6 +875,12 @@ func (h *Handlers) deactivateManager(c *gin.Context, pid, managerID uuid.UUID) b
 		respondErr(c, err)
 		return false
 	}
+	if h.Auth != nil {
+		if err := h.Auth.RevokeUserSessions(c.Request.Context(), managerID); err != nil {
+			respondErr(c, err)
+			return false
+		}
+	}
 	if err := h.AuthUserRepo.IncrementTokenVersion(c.Request.Context(), managerID); err != nil {
 		respondErr(c, err)
 		return false
@@ -899,6 +890,38 @@ func (h *Handlers) deactivateManager(c *gin.Context, pid, managerID uuid.UUID) b
 	auth.InvalidateTokenVersionCache(managerID)
 	h.publishManagerAudit(c, pid, managerID, "deactivated", nil)
 	return true
+}
+
+// revokeManagerRefreshFamiliesTx revokes all active refresh tokens for a manager inside an open transaction
+// and returns the distinct affected family IDs for post-commit cache invalidation.
+func revokeManagerRefreshFamiliesTx(ctx context.Context, tx pgx.Tx, managerID uuid.UUID) ([]uuid.UUID, error) {
+	revokedRows, err := tx.Query(ctx, `
+		UPDATE refresh_tokens
+		SET revoked = TRUE, revoked_at = NOW()
+		WHERE user_id = $1 AND revoked = FALSE
+		RETURNING family_id`, managerID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer revokedRows.Close()
+
+	seenFamilies := make(map[uuid.UUID]struct{})
+	var familyIDs []uuid.UUID
+	for revokedRows.Next() {
+		var fid uuid.UUID
+		if scanErr := revokedRows.Scan(&fid); scanErr != nil {
+			return nil, scanErr
+		}
+		if _, ok := seenFamilies[fid]; !ok {
+			seenFamilies[fid] = struct{}{}
+			familyIDs = append(familyIDs, fid)
+		}
+	}
+	if rowsErr := revokedRows.Err(); rowsErr != nil {
+		return nil, rowsErr
+	}
+	return familyIDs, nil
 }
 
 func (h *Handlers) publishManagerAudit(c *gin.Context, propertyID, managerID uuid.UUID, action string, detail interface{}) {
