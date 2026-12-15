@@ -514,12 +514,13 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 			}
 		}
 		payoutClient := cashfree.NewPayoutClient(cashfree.PayoutConfig{
-			ClientID:     cfg.CashfreePayoutClientID,
-			ClientSecret: cfg.CashfreePayoutClientSecret,
-			APIVersion:   cfg.CashfreePayoutAPIVersion,
-			Env:          cfg.CashfreePayoutEnv,
-			AuthMode:     cfg.CashfreePayoutAuthMode,
-			PublicKey:    pubKey,
+			ClientID:      cfg.CashfreePayoutClientID,
+			ClientSecret:  cfg.CashfreePayoutClientSecret,
+			APIVersion:    cfg.CashfreePayoutAPIVersion,
+			Env:           cfg.CashfreePayoutEnv,
+			AuthMode:      cfg.CashfreePayoutAuthMode,
+			PublicKey:     pubKey,
+			BatchMaxItems: cfg.CashfreePayoutBatchMaxItems,
 		})
 		payoutDispatcher = finance.NewPayoutDispatcher(payoutRepo, payoutClient, cfg.CashfreePayoutFundsourceID, payoutEncryptionKey)
 		payoutDispatcher.SetKeyRing(payoutKeyRing)

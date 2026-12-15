@@ -32,6 +32,12 @@ import (
 //
 // Data minimisation: only the fields KYC needs are decoded. Address, care-of and the
 // XML file link are never read, so they cannot be stored or logged by mistake.
+//
+// Contract Verification Gate (KYC-01):
+// Public Cashfree Secure ID overview docs do not publish the exact /digilocker
+// request/response schemas used below. These shapes are preserved from the existing
+// integration and covered by mocked contract tests; live Cashfree sandbox verification
+// against the authoritative merchant guide is a mandatory pre-deployment gate.
 
 const maxDigiLockerResponseBytes = 1 << 20 // 1 MiB
 

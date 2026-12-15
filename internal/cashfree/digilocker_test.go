@@ -408,3 +408,60 @@ func TestDigiLocker_EmptyVerificationIDRejected(t *testing.T) {
 		t.Error("document: expected error")
 	}
 }
+
+func TestDigiLocker_MalformedResponsesFailClosed(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "truncated_json", body: `{"verification_id": "v1"`},
+		{name: "html_gateway_error", body: `<html><body>502 Bad Gateway</body></html>`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newDigiLockerServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.body))
+			})
+
+			if _, err := c.VerifyDigiLockerAccount(context.Background(), VerifyDigiLockerAccountInput{
+				VerificationID: "v1",
+				MobileNumber:   "9876543210",
+			}); err == nil {
+				t.Errorf("VerifyDigiLockerAccount: expected error for %s", tc.name)
+			}
+			if _, err := c.CreateDigiLockerURL(context.Background(), CreateDigiLockerURLInput{
+				VerificationID: "v1",
+				RedirectURL:    "https://app.example.test/kyc/return",
+				UserFlow:       DigiLockerFlowSignUp,
+			}); err == nil {
+				t.Errorf("CreateDigiLockerURL: expected error for %s", tc.name)
+			}
+			if _, err := c.GetDigiLockerStatus(context.Background(), "v1"); err == nil {
+				t.Errorf("GetDigiLockerStatus: expected error for %s", tc.name)
+			}
+			if _, err := c.GetDigiLockerAadhaar(context.Background(), "v1"); err == nil {
+				t.Errorf("GetDigiLockerAadhaar: expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestDigiLocker_ContextCanceledIsRetryable(t *testing.T) {
+	c, _ := newDigiLockerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"PENDING"}`))
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := c.GetDigiLockerStatus(ctx, "v1")
+	if err == nil {
+		t.Fatal("expected error on canceled context")
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.IsPermanent() {
+		t.Fatalf("expected canceled/timeout error to be retryable (non-permanent), got permanent APIError: %v", err)
+	}
+}

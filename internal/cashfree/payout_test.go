@@ -789,3 +789,78 @@ func TestGetTransferStatus_Contract(t *testing.T) {
 		}
 	})
 }
+
+func TestRequestBatchTransferV2_InternalSafetyCaps(t *testing.T) {
+	makeTransfers := func(n int) []BatchTransferEntry {
+		items := make([]BatchTransferEntry, n)
+		for i := range items {
+			items[i] = BatchTransferEntry{
+				TransferID:     fmt.Sprintf("tr_%d", i),
+				TransferAmount: json.Number("100.00"),
+				TransferMode:   "banktransfer",
+				FundsourceID:   "fund_01",
+				BeneficiaryDetails: TransferBeneficiaryDetails{
+					BeneficiaryID: "bene_1",
+				},
+			}
+		}
+		return items
+	}
+
+	cases := []struct {
+		name          string
+		env           string
+		batchMaxItems int
+		count         int
+		wantRejected  bool
+	}{
+		{name: "sandbox_at_default_1000_allowed", env: "sandbox", count: 1000, wantRejected: false},
+		{name: "sandbox_over_default_1001_rejected", env: "sandbox", count: 1001, wantRejected: true},
+		{name: "production_at_default_5000_allowed", env: "production", count: 5000, wantRejected: false},
+		{name: "production_over_default_5001_rejected", env: "production", count: 5001, wantRejected: true},
+		{name: "configured_override_at_limit_allowed", env: "sandbox", batchMaxItems: 2, count: 2, wantRejected: false},
+		{name: "configured_override_over_limit_rejected", env: "sandbox", batchMaxItems: 2, count: 3, wantRejected: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				called = true
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"batch_transfer_id":"batch_1","cf_batch_transfer_id":"cf_b1","status":"RECEIVED"}`))
+			}))
+			defer srv.Close()
+
+			client := NewPayoutClient(PayoutConfig{
+				ClientID:      "test_cid",
+				ClientSecret:  "test_sec",
+				FundsourceID:  "fund_01",
+				Env:           tc.env,
+				BatchMaxItems: tc.batchMaxItems,
+			})
+			client.SetBaseOverride(srv.URL)
+
+			_, err := client.RequestBatchTransfer(context.Background(), BatchTransferRequest{
+				BatchTransferID: "batch_1",
+				Transfers:       makeTransfers(tc.count),
+			})
+			if tc.wantRejected {
+				if err == nil {
+					t.Fatalf("expected error for count %d", tc.count)
+				}
+				if called {
+					t.Fatalf("provider should not be called when internal safety limit is exceeded")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("unexpected error for count %d: %v", tc.count, err)
+				}
+				if !called {
+					t.Fatalf("expected provider to be called for count %d", tc.count)
+				}
+			}
+		})
+	}
+}

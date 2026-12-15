@@ -70,6 +70,7 @@ Set `DATABASE_WORKER_URL` in `/opt/pg-app/.env`.
 `pg-backup.timer` runs `deploy/systemd/backup-db.sh` nightly at 01:30 IST (`20:00 UTC`) and uploads a PostgreSQL custom-format dump plus JSON manifest to Cloudflare R2 (`rclone` by default, or `aws s3 cp` with `R2_ENDPOINT_URL`).
 
 - **Role requirement:** Never use `pgapp_app` (`NOBYPASSRLS`) for `BACKUP_DATABASE_URL`. Use a dedicated read/backup role permitted to read all rows across RLS-protected tables so tenant financial rows are not silently omitted.
+- **Environment file (`/opt/pg-app/backup.env`):** `pg-backup.service` loads `/opt/pg-app/backup.env` (separate from `/opt/pg-app/.env`). Required variables: `BACKUP_DATABASE_URL`, `BACKUP_R2_BUCKET` (e.g., `r2:pg-cashflow-backups/prod`), and `BACKUP_AGE_RECIPIENT` (mandatory in non-dev/test environments). Optional: `BACKUP_UPLOAD_TOOL` (`rclone` default or `aws`), `R2_ENDPOINT_URL` (required for `aws`). Note: standalone `scripts/backup-r2.sh` and `.github/workflows/backup.yml` use `DATABASE_URL` + `R2_BUCKET` instead.
 - **Client-side encryption:** Set `BACKUP_AGE_RECIPIENT` in `/opt/pg-app/backup.env` and keep the decryption key off the VPS.
 - **Restore drill:** Monthly, restore the latest archive into an isolated Neon recovery branch via `pg_restore` and verify double-entry ledger invariants before destroying the temporary branch.
 

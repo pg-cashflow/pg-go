@@ -86,6 +86,7 @@ type Config struct {
 	CashfreePayoutAutoDispatchEnabled           bool
 	CashfreePayoutAuthMode                      string // "signature" | "ip"
 	CashfreePayoutPublicKeyPEM                  string // PEM-encoded RSA public key or X.509 certificate for 2FA signature
+	CashfreePayoutBatchMaxItems                 int    // Internal safety cap for payout batch items (default 1000 sandbox, 5000 production)
 	FinanceEnabled                              bool
 	IntelligenceEnabled                         bool
 	AdminEmail                                  string
@@ -253,6 +254,17 @@ func Load() (*Config, error) {
 	}
 	cfg.CashfreeAppID = cfg.CashfreePGAppID
 	cfg.CashfreeSecretKey = cfg.CashfreePGSecretKey
+	if rawMax := strings.TrimSpace(os.Getenv("CF_PAYOUT_BATCH_MAX_ITEMS")); rawMax != "" {
+		n, err := strconv.Atoi(rawMax)
+		if err != nil || n < 1 || n > 10000 {
+			return nil, fmt.Errorf("CF_PAYOUT_BATCH_MAX_ITEMS must be an integer between 1 and 10000, got %q", rawMax)
+		}
+		cfg.CashfreePayoutBatchMaxItems = n
+	} else if strings.EqualFold(cfg.CashfreePayoutEnv, "production") {
+		cfg.CashfreePayoutBatchMaxItems = 5000
+	} else {
+		cfg.CashfreePayoutBatchMaxItems = 1000
+	}
 	if cfg.CashfreeWebhookSecret != "" {
 		cfg.WebhookSecretSource = "override"
 	} else if cfg.CashfreePGSecretKey != "" {

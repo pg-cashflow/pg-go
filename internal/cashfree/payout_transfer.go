@@ -131,13 +131,18 @@ func (c *PayoutClient) RequestBatchTransfer(ctx context.Context, req BatchTransf
 		return nil, fmt.Errorf("cashfree payout: transfers array cannot be empty")
 	}
 
-	// Enforcement of Cashfree API chunking limits: 1,000 for sandbox, 5,000 for production
-	limit := 1000
-	if strings.EqualFold(c.cfg.Env, "production") {
-		limit = 5000
+	// Internal safety cap on batch transfer items (not a verified Cashfree API ceiling;
+	// obtain written Cashfree confirmation before production deployment).
+	// Defaults to 1,000 for sandbox and 5,000 for production when BatchMaxItems <= 0.
+	limit := c.cfg.BatchMaxItems
+	if limit <= 0 {
+		limit = 1000
+		if strings.EqualFold(c.cfg.Env, "production") {
+			limit = 5000
+		}
 	}
 	if len(req.Transfers) > limit {
-		return nil, fmt.Errorf("cashfree payout: batch transfers count %d exceeds environment limit %d", len(req.Transfers), limit)
+		return nil, fmt.Errorf("cashfree payout: batch transfers count %d exceeds internal safety limit %d", len(req.Transfers), limit)
 	}
 
 	payload, err := json.Marshal(req)

@@ -1115,3 +1115,62 @@ func TestLoad_ProductionRequiresIndependentAuthAuditHMACSecret(t *testing.T) {
 		t.Fatalf("expected independent AUTH_AUDIT_HMAC_SECRET to succeed, got: %v", err)
 	}
 }
+
+func TestLoad_PayoutBatchMaxItems(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/db")
+	t.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
+	t.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
+	t.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+	t.Setenv("AUTH_AUDIT_HMAC_SECRET", "independent-audit-hmac-secret-32c")
+	t.Setenv("FIREBASE_PROJECT_ID", "proj-1")
+	t.Setenv("PAYOUT_ENCRYPTION_SECRET", "enc-secret-min-32-chars-long-abc")
+	t.Setenv("PAYOUT_CHECKSUM_SECRET", "chk-secret-min-32-chars-long-abc")
+	t.Setenv("PAYOUT_APPROVAL_SECRET", "app-secret-min-32-chars-long-abc")
+	t.Setenv("SMTP_HOST", "smtp.example.com")
+	t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
+
+	t.Run("sandbox defaults to 1000", func(t *testing.T) {
+		t.Setenv("CF_PAYOUT_ENV", "sandbox")
+		t.Setenv("CF_PAYOUT_BATCH_MAX_ITEMS", "")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.CashfreePayoutBatchMaxItems != 1000 {
+			t.Fatalf("expected 1000, got %d", cfg.CashfreePayoutBatchMaxItems)
+		}
+	})
+
+	t.Run("production defaults to 5000", func(t *testing.T) {
+		t.Setenv("CF_PAYOUT_ENV", "production")
+		t.Setenv("CF_PAYOUT_BATCH_MAX_ITEMS", "")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.CashfreePayoutBatchMaxItems != 5000 {
+			t.Fatalf("expected 5000, got %d", cfg.CashfreePayoutBatchMaxItems)
+		}
+	})
+
+	t.Run("explicit override succeeds", func(t *testing.T) {
+		t.Setenv("CF_PAYOUT_ENV", "sandbox")
+		t.Setenv("CF_PAYOUT_BATCH_MAX_ITEMS", "250")
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.CashfreePayoutBatchMaxItems != 250 {
+			t.Fatalf("expected 250, got %d", cfg.CashfreePayoutBatchMaxItems)
+		}
+	})
+
+	for _, bad := range []string{"0", "-5", "abc", "10001"} {
+		t.Run("rejects_invalid_"+bad, func(t *testing.T) {
+			t.Setenv("CF_PAYOUT_BATCH_MAX_ITEMS", bad)
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected error for CF_PAYOUT_BATCH_MAX_ITEMS=%q", bad)
+			}
+		})
+	}
+}

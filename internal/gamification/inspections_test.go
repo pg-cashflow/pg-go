@@ -57,11 +57,12 @@ func TestSubmitInspection_WardenEvidencePolicy(t *testing.T) {
 			wantCreated: 1,
 		},
 		{
-			name: "failed item with non-empty notes only is accepted",
+			name: "failed item with non-empty notes only is rejected",
 			items: []domain.InspectionItem{
 				{ItemKey: "bed", Description: "Bed", Passed: false, Notes: "Mattress torn"},
 			},
-			wantCreated: 1,
+			wantErr:     ErrEvidenceRequiredOnFail,
+			wantCreated: 0,
 		},
 		{
 			name: "failed item with both photo and notes is accepted",

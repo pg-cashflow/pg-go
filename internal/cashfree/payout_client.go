@@ -37,9 +37,10 @@ type PayoutConfig struct {
 	APIVersion   string // "2024-01-01"
 	FundsourceID string
 	Env          string // "sandbox" | "production"
-	AuthMode     string // "signature" | "ip"
-	PublicKey    *rsa.PublicKey
-	Now          func() time.Time // Injectable clock for tests
+	AuthMode      string // "signature" | "ip"
+	PublicKey     *rsa.PublicKey
+	BatchMaxItems int              // Internal safety cap (defaults to 1000 sandbox / 5000 production when <= 0)
+	Now           func() time.Time // Injectable clock for tests
 }
 
 // ParseRSAPublicKeyOrCertificate parses a PEM-encoded block that contains an RSA public key.

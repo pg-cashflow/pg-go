@@ -550,3 +550,107 @@ func TestRefundGatewayDispatcher_408Recovery(t *testing.T) {
 		}
 	})
 }
+
+func TestRefundGatewayDispatcher_WebhookBeforeWorker_ExistingCFRefundIDSkipsCreate(t *testing.T) {
+	refID := uuid.New()
+	refRef := "rf_test_123"
+	cfID := "cf_webhook_first"
+	raw, _ := json.Marshal(map[string]any{"order_id": "order_123"})
+	repo := &mockRefundRepo{
+		refunds: map[uuid.UUID]*domain.GatewayRefund{
+			refID: {
+				ID:              refID,
+				RefundReference: &refRef,
+				CFRefundID:      &cfID,
+				Status:          domain.RefundStatusInitiated,
+				AmountPaise:     50000,
+				RawPayload:      raw,
+			},
+		},
+	}
+	cf := &mockCFRefundClient{}
+	d := NewRefundGatewayDispatcher(repo, cf)
+
+	if err := d.DispatchRefund(context.Background(), refID); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cf.calls != 0 {
+		t.Fatalf("expected 0 CreateRefund calls when CFRefundID already set by webhook, got %d", cf.calls)
+	}
+}
+
+func TestRefundGatewayDispatcher_WorkerBeforeWebhook_SecondDispatchIsNoOp(t *testing.T) {
+	refID := uuid.New()
+	repo := newInitiatedRefundRepo(refID)
+	cf := &fetchingCFRefundClient{
+		createResp: &cashfree.RefundDetails{
+			CFRefundID:   "cf_worker_first",
+			RefundID:     "rf_test_123",
+			OrderID:      "order_123",
+			RefundStatus: "PENDING",
+			AmountPaise:  50000,
+		},
+	}
+	d := NewRefundGatewayDispatcher(repo, cf)
+
+	if err := d.DispatchRefund(context.Background(), refID); err != nil {
+		t.Fatalf("first dispatch failed: %v", err)
+	}
+	if len(cf.createKeys) != 1 {
+		t.Fatalf("expected 1 CreateRefund call on first dispatch, got %d", len(cf.createKeys))
+	}
+	if repo.refunds[refID].Status != domain.RefundStatusPending {
+		t.Fatalf("expected pending after worker dispatch, got %s", repo.refunds[refID].Status)
+	}
+
+	// Second dispatch after worker already transitioned to pending must be a safe no-op.
+	if err := d.DispatchRefund(context.Background(), refID); err != nil {
+		t.Fatalf("second dispatch failed: %v", err)
+	}
+	if len(cf.createKeys) != 1 {
+		t.Fatalf("expected no additional CreateRefund calls on second dispatch, got %d", len(cf.createKeys))
+	}
+}
+
+type errLocker struct {
+	err error
+}
+
+func (l *errLocker) TryLockRefundOperation(_ context.Context, _ uuid.UUID) (bool, func(), error) {
+	return false, nil, l.err
+}
+
+func TestRefundGatewayDispatcher_LeaseAcquireErrorFailsClosed(t *testing.T) {
+	refID := uuid.New()
+	repo := newInitiatedRefundRepo(refID)
+	cf := &mockCFRefundClient{}
+	d := NewRefundGatewayDispatcher(repo, cf, &errLocker{err: context.DeadlineExceeded})
+
+	err := d.DispatchRefund(context.Background(), refID)
+	if err == nil {
+		t.Fatalf("expected error when lease acquisition fails")
+	}
+	if cf.calls != 0 {
+		t.Fatalf("expected 0 CreateRefund calls on lease acquisition error, got %d", cf.calls)
+	}
+}
+
+func TestRefundGatewayDispatcher_ContextTimeoutTransitionsToNeedsReview(t *testing.T) {
+	refID := uuid.New()
+	repo := newInitiatedRefundRepo(refID)
+	cf := &fetchingCFRefundClient{
+		createResults: []error{context.DeadlineExceeded},
+		fetchErr:      &cashfree.APIError{StatusCode: http.StatusNotFound, Status: "404 Not Found"},
+	}
+	d := NewRefundGatewayDispatcher(repo, cf)
+
+	if err := d.DispatchRefund(context.Background(), refID); err != nil {
+		t.Fatalf("expected nil error after transitioning ambiguous timeout to needs_review, got %v", err)
+	}
+	if cf.fetchCalls != 1 {
+		t.Fatalf("expected 1 status lookup after timeout, got %d", cf.fetchCalls)
+	}
+	if repo.refunds[refID].Status != domain.RefundStatusNeedsReview {
+		t.Fatalf("expected needs_review, got %s", repo.refunds[refID].Status)
+	}
+}

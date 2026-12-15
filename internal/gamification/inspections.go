@@ -11,7 +11,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
-// SubmitInspection records an inspection and requires a photo or non-empty notes on any failed item.
+// SubmitInspection records an inspection and requires a valid photo on any failed item (notes optional).
 func (s *Service) SubmitInspection(ctx context.Context, insp *domain.Inspection) (*domain.Inspection, error) {
 	if len(insp.Items) == 0 {
 		return nil, errors.New("inspection must include at least one checklist item")
@@ -22,15 +22,11 @@ func (s *Service) SubmitInspection(ctx context.Context, insp *domain.Inspection)
 		item := &insp.Items[i]
 		item.Notes = strings.TrimSpace(item.Notes)
 		if !item.Passed {
-			hasPhoto := len(item.PhotoBytes) > 0
-			hasNotes := item.Notes != ""
-			if !hasPhoto && !hasNotes {
-				return nil, fmt.Errorf("%w: item %q (%s) failed without photo or notes", ErrEvidenceRequiredOnFail, item.ItemKey, item.Description)
+			if len(item.PhotoBytes) == 0 {
+				return nil, fmt.Errorf("%w: item %q (%s) failed without required photo", ErrEvidenceRequiredOnFail, item.ItemKey, item.Description)
 			}
-			if hasPhoto {
-				if _, err := s.blobs.ValidateImage(item.PhotoBytes); err != nil {
-					return nil, fmt.Errorf("invalid photo for '%s': %w", item.Description, err)
-				}
+			if _, err := s.blobs.ValidateImage(item.PhotoBytes); err != nil {
+				return nil, fmt.Errorf("invalid photo for '%s': %w", item.Description, err)
 			}
 		} else {
 			passedCount++
