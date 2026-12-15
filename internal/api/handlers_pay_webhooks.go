@@ -608,7 +608,7 @@ func (h *Handlers) handleRefundWebhook(c *gin.Context, ref cashfree.RefundWebhoo
 	if p != nil && existingRef != nil && existingRef.PaymentID != p.ID {
 		slog.Error("refund webhook: refund reference matches another payment; quarantining cross-payment conflict",
 			"refund_id", ref.RefundID, "existing_payment_id", existingRef.PaymentID, "target_payment_id", p.ID)
-		if err := h.GatewayPaymentRepo.RecordUnmatchedReceipt(ctx, ref.OrderID, ref.CFPaymentID, &p.ID, ref.RefundAmount, "refund_payment_mismatch", evtRecord.RawPayload); err != nil {
+		if err := h.GatewayPaymentRepo.RecordUnmatchedReceipt(ctx, ref.OrderID, ref.CFPaymentID, nil, ref.RefundAmount, "refund_payment_mismatch", evtRecord.RawPayload); err != nil {
 			slog.Error("failed recording unmatched receipt for refund mismatch", "order_id", ref.OrderID, "err", err)
 		}
 		if evtRecord.ID != uuid.Nil {
@@ -622,8 +622,7 @@ func (h *Handlers) handleRefundWebhook(c *gin.Context, ref cashfree.RefundWebhoo
 	if existingRef != nil && existingRef.AmountPaise != ref.RefundAmount {
 		slog.Error("refund webhook: refund amount mismatch with existing record; quarantining",
 			"refund_id", ref.RefundID, "existing_amount", existingRef.AmountPaise, "webhook_amount", ref.RefundAmount)
-		targetPayID := existingRef.PaymentID
-		if err := h.GatewayPaymentRepo.RecordUnmatchedReceipt(ctx, ref.OrderID, ref.CFPaymentID, &targetPayID, ref.RefundAmount, "refund_amount_mismatch", evtRecord.RawPayload); err != nil {
+		if err := h.GatewayPaymentRepo.RecordUnmatchedReceipt(ctx, ref.OrderID, ref.CFPaymentID, nil, ref.RefundAmount, "refund_amount_mismatch", evtRecord.RawPayload); err != nil {
 			slog.Error("failed recording unmatched receipt for refund amount mismatch", "order_id", ref.OrderID, "err", err)
 		}
 		if evtRecord.ID != uuid.Nil {

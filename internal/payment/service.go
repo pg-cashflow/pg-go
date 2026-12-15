@@ -304,10 +304,9 @@ func (s *Service) CorrectPayment(ctx context.Context, in CorrectPaymentInput) (*
 
 	var correction *domain.FinancialCorrection
 	err = s.runInTx(ctx, func(dues DueRepository, payments PaymentRepository, tenants TenantRepository, pub events.Publisher) error {
-		// Fetch due inside the transaction with a row-level lock (SELECT ... FOR UPDATE).
-		// This closes the lost-update race: no concurrent settleMatched can modify this
-		// due row until our transaction commits or rolls back.
-		due, err := getDueForUpdate(ctx, dues, orig.DueID)
+		// Lock tenant -> due in universal top-down hierarchy to prevent AB-BA deadlocks
+		// with online checkout/settlement (ClaimInitiatingIntent / SettleGatewayOrder).
+		due, err := lockTenantThenDue(ctx, dues, tenants, orig.DueID)
 		if err != nil {
 			return fmt.Errorf("lock due for correction: %w", err)
 		}
@@ -468,7 +467,7 @@ func (s *Service) MarkCashPaid(ctx context.Context, dueID uuid.UUID, amountPaise
 
 	var out *domain.Payment
 	err := s.runInTx(ctx, func(dues DueRepository, payments PaymentRepository, tenants TenantRepository, pub events.Publisher) error {
-		due, err := getDueForUpdate(ctx, dues, dueID)
+		due, err := lockTenantThenDue(ctx, dues, tenants, dueID)
 		if err != nil {
 			return err
 		}
@@ -651,7 +650,7 @@ func (s *Service) settleMatched(
 				}
 			}
 		}
-		due, err := getDueForUpdate(ctx, dues, dueID)
+		due, err := lockTenantThenDue(ctx, dues, tenants, dueID)
 		if err != nil {
 			return err
 		}
@@ -811,6 +810,29 @@ func (s *Service) settleMatched(
 		s.fireSettle(ctx, out, dueID)
 	}
 	return out, err
+}
+
+func lockTenantForUpdate(ctx context.Context, tenants TenantRepository, tenantID uuid.UUID) error {
+	if locker, ok := tenants.(interface {
+		GetByIDForUpdate(context.Context, uuid.UUID) (*domain.Tenant, error)
+	}); ok {
+		_, err := locker.GetByIDForUpdate(ctx, tenantID)
+		return err
+	}
+	return nil
+}
+
+// lockTenantThenDue acquires row locks in universal top-down order (tenants -> dues)
+// to prevent AB-BA deadlocks with ClaimInitiatingIntent and SettleGatewayOrder.
+func lockTenantThenDue(ctx context.Context, dues DueRepository, tenants TenantRepository, dueID uuid.UUID) (*domain.Due, error) {
+	if tenants != nil {
+		if pre, err := dues.GetByID(ctx, dueID); err == nil && pre != nil && pre.TenantID != uuid.Nil {
+			if lockErr := lockTenantForUpdate(ctx, tenants, pre.TenantID); lockErr != nil {
+				return nil, lockErr
+			}
+		}
+	}
+	return getDueForUpdate(ctx, dues, dueID)
 }
 
 func getDueForUpdate(ctx context.Context, dues DueRepository, id uuid.UUID) (*domain.Due, error) {
