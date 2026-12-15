@@ -1314,6 +1314,9 @@ func (s *noIsOwnerPropStore) Create(context.Context, *domain.Property) error { r
 func (s *noIsOwnerPropStore) GetByInviteCode(context.Context, string) (*domain.Property, error) {
 	return nil, fmt.Errorf("not found")
 }
+func (s *noIsOwnerPropStore) GetByOwnerPhone(context.Context, string) (*domain.Property, error) {
+	return nil, fmt.Errorf("not found")
+}
 func (s *noIsOwnerPropStore) UpdateSettings(context.Context, uuid.UUID, *domain.PropertySettings) error {
 	return nil
 }
