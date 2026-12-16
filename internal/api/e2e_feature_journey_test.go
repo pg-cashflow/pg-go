@@ -96,6 +96,12 @@ func TestE2E_FullFeatureLifecycleJourney(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed owner user failed: %v", err)
 	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO property_owners (property_id, user_id)
+		VALUES ($1, $2) ON CONFLICT DO NOTHING;
+	`, propID, ownerUserID); err != nil {
+		t.Fatalf("seed property_owners failed: %v", err)
+	}
 
 	ownerToken, err := auth.IssueAccessToken(jwtSecret, &domain.User{
 		ID:           ownerUserID,

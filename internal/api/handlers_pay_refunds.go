@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1310,12 +1309,6 @@ func managerRefundExceedsLimit(limit *int64, amountPaise int64) bool {
 }
 
 var validRefundReasonRegex = regexp.MustCompile(`^[\p{L}\p{M}\p{N}\x{200C}\x{200D} .,_'/-]+$`)
-
-// Bind refund OTPs to the full payment UUID within otp_requests.purpose (32 chars).
-// This keeps payout approval codes and codes for other payments out of this flow.
-func paymentRefundPurpose(id uuid.UUID) string {
-	return "rf" + base64.RawURLEncoding.EncodeToString(id[:])
-}
 
 func (h *Handlers) RequestPaymentRefundOTP(c *gin.Context) {
 	pid, ok := propertyIDFromClaims(c)

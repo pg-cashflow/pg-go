@@ -842,12 +842,12 @@ func TestLivePayoutsAndDeparturesHTTPFlow(t *testing.T) {
 	// 12. Cash Disbursal Rejection on Payout-Mode Departure:
 	t.Run("POST /owner/departures/:id/disburse-cash rejects payout-mode departure", func(t *testing.T) {
 		_, _ = pool.Exec(ctx, "DELETE FROM otp_requests WHERE phone = $1", ownerPhone)
-		if err := authSvc.RequestStepUpOTP(ctx, ownerPhone, fmt.Sprintf("disburse_departure_cash:%s", depID.String()), nil); err != nil {
+		if err := authSvc.RequestStepUpOTP(ctx, ownerPhone, departureCashPurpose(depID), nil); err != nil {
 			t.Fatalf("request step up otp 12: %v", err)
 		}
 		smsMsg := mockSMS.sent[len(mockSMS.sent)-1]
 		smsParts := strings.Split(smsMsg, " ")
-		stepUpCode := strings.TrimSuffix(smsParts[5], ".")
+		stepUpCode := strings.TrimSuffix(smsParts[4], ".")
 
 		body := map[string]interface{}{
 			"receipt_ref": "INVALID-CASH-REC",
@@ -968,12 +968,12 @@ func TestLivePayoutsAndDeparturesHTTPFlow(t *testing.T) {
 
 		// Step E: Disburse cash with valid receipt_ref -> 200 OK
 		_, _ = pool.Exec(ctx, "DELETE FROM otp_requests WHERE phone = $1", ownerPhone)
-		if err := authSvc.RequestStepUpOTP(ctx, ownerPhone, fmt.Sprintf("disburse_departure_cash:%s", depID2.String()), nil); err != nil {
+		if err := authSvc.RequestStepUpOTP(ctx, ownerPhone, departureCashPurpose(depID2), nil); err != nil {
 			t.Fatalf("request step up otp E: %v", err)
 		}
 		smsMsgE := mockSMS.sent[len(mockSMS.sent)-1]
 		smsPartsE := strings.Split(smsMsgE, " ")
-		stepUpCodeE := strings.TrimSuffix(smsPartsE[5], ".")
+		stepUpCodeE := strings.TrimSuffix(smsPartsE[4], ".")
 
 		disburseBody := map[string]interface{}{
 			"receipt_ref": "CASH-REC-OCT-2026-001",
@@ -1005,12 +1005,12 @@ func TestLivePayoutsAndDeparturesHTTPFlow(t *testing.T) {
 
 		// Step F: Duplicate cash disbursal -> 400 Bad Request
 		_, _ = pool.Exec(ctx, "DELETE FROM otp_requests WHERE phone = $1", ownerPhone)
-		if err := authSvc.RequestStepUpOTP(ctx, ownerPhone, fmt.Sprintf("disburse_departure_cash:%s", depID2.String()), nil); err != nil {
+		if err := authSvc.RequestStepUpOTP(ctx, ownerPhone, departureCashPurpose(depID2), nil); err != nil {
 			t.Fatalf("request step up otp F: %v", err)
 		}
 		smsMsgF := mockSMS.sent[len(mockSMS.sent)-1]
 		smsPartsF := strings.Split(smsMsgF, " ")
-		stepUpCodeF := strings.TrimSuffix(smsPartsF[5], ".")
+		stepUpCodeF := strings.TrimSuffix(smsPartsF[4], ".")
 
 		disburseBody["otp"] = stepUpCodeF
 		dBytesDup, _ := json.Marshal(disburseBody)

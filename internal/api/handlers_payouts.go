@@ -327,7 +327,7 @@ func (h *Handlers) OwnerDisburseDepartureCash(c *gin.Context) {
 		return
 	}
 
-	body.StepUpAuthInput.Purpose = fmt.Sprintf("disburse_departure_cash:%s", depID.String())
+	body.StepUpAuthInput.Purpose = departureCashPurpose(depID)
 	body.StepUpAuthInput.BatchID = nil
 	if _, ok := h.verifyDualControlOrStepUp(c, pid, uid, nil, body.StepUpAuthInput); !ok {
 		return

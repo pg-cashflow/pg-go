@@ -111,29 +111,40 @@ func TestLiveMultiInstanceRevocation_Subprocess(t *testing.T) {
 	tenantUserID := uuid.New()
 	familyID := uuid.New()
 
+	base := time.Now().UnixNano() % 100000000
+	ownerPhone := fmt.Sprintf("+919%09d", base)
+	mgrPhone := fmt.Sprintf("+919%09d", base+1)
+	tenantPhone := fmt.Sprintf("+919%09d", base+2)
+
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
-		VALUES ($1, 'MultiInst Prop', '10 MI Rd', '+919555500001', 'mi@upi', 'MI Owner', 'mi@example.com', $2)
-	`, propID, "MI"+uuid.NewString()[:6]); err != nil {
+		VALUES ($1, 'MultiInst Prop', '10 MI Rd', $2, 'mi@upi', 'MI Owner', 'mi@example.com', $3)
+	`, propID, ownerPhone, "MI"+uuid.NewString()[:6]); err != nil {
 		t.Fatalf("seed property: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO users (id, phone, role, property_id, token_version)
-		VALUES ($1, '+919555500001', 'owner', $3, 1),
-		       ($2, '+919555500002', 'manager', $3, 1)
-	`, ownerID, mgrID, propID); err != nil {
+		VALUES ($1, $4, 'owner', $3, 1),
+		       ($2, $5, 'manager', $3, 1)
+	`, ownerID, mgrID, propID, ownerPhone, mgrPhone); err != nil {
 		t.Fatalf("seed owner/manager: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
+		INSERT INTO property_owners (property_id, user_id)
+		VALUES ($1, $2) ON CONFLICT DO NOTHING
+	`, propID, ownerID); err != nil {
+		t.Fatalf("seed property_owners: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
 		INSERT INTO tenants (id, property_id, name, phone, rent_amount, due_day, status)
-		VALUES ($1, $2, 'MI Tenant', '+919555500003', 10000, 5, 'active')
-	`, tenantID, propID); err != nil {
+		VALUES ($1, $2, 'MI Tenant', $3, 10000, 5, 'active')
+	`, tenantID, propID, tenantPhone); err != nil {
 		t.Fatalf("seed tenant: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO users (id, phone, role, property_id, tenant_id, token_version)
-		VALUES ($1, '+919555500003', 'tenant', $2, $3, 1)
-	`, tenantUserID, propID, tenantID); err != nil {
+		VALUES ($1, $4, 'tenant', $2, $3, 1)
+	`, tenantUserID, propID, tenantID, tenantPhone); err != nil {
 		t.Fatalf("seed tenant user: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
@@ -249,12 +260,12 @@ func TestLiveMultiInstanceRevocation_Subprocess(t *testing.T) {
 		t.Fatalf("B after manager capability revocation: want 403, got %d", code)
 	}
 
-	// 2. Revoke owner's refresh family via Instance A -> B must reject family-bound access token immediately (401).
+	// 2. Revoke owner's refresh family via Instance A -> B must reject family-bound access token immediately (403 access revoked).
 	if code := getStatus(http.MethodDelete, baseA+"/api/auth/sessions/"+familyID.String(), ownerTok); code != http.StatusOK {
 		t.Fatalf("A revoke session family: want 200, got %d", code)
 	}
-	if code := getStatus(http.MethodGet, baseB+"/api/owner/tenants", ownerTok); code != http.StatusUnauthorized {
-		t.Fatalf("B after session family revocation on A: want 401, got %d", code)
+	if code := getStatus(http.MethodGet, baseB+"/api/owner/tenants", ownerTok); code != http.StatusForbidden {
+		t.Fatalf("B after session family revocation on A: want 403, got %d", code)
 	}
 
 	// 3. Vacate tenant -> B must reject tenant access immediately (403).

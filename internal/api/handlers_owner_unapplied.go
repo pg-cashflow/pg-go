@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -168,7 +167,7 @@ func (h *Handlers) OwnerApplyUnappliedReceiptCredit(c *gin.Context) {
 	}
 
 	// 2. Cryptographic Step-Up Authentication / Dual Control Verification
-	req.StepUpAuth.Purpose = fmt.Sprintf("unapplied_receipt_credit:%s", receiptID.String())
+	req.StepUpAuth.Purpose = unappliedCreditPurpose(receiptID)
 	req.StepUpAuth.BatchID = nil
 	if _, ok := h.verifyDualControlOrStepUp(c, pid, uid, nil, req.StepUpAuth); !ok {
 		return
@@ -191,10 +190,6 @@ func (h *Handlers) OwnerApplyUnappliedReceiptCredit(c *gin.Context) {
 
 // Bind unapplied receipt refund OTPs to the receipt UUID (24 chars: "ur" + 22 base64 chars).
 // Fits in VARCHAR(32) and keeps payout/payment codes isolated.
-func unappliedReceiptRefundPurpose(id uuid.UUID) string {
-	return "ur" + base64.RawURLEncoding.EncodeToString(id[:])
-}
-
 // RequestUnappliedReceiptRefundOTP handles POST /owner/payments/unapplied-receipts/:id/refund/request-otp.
 func (h *Handlers) RequestUnappliedReceiptRefundOTP(c *gin.Context) {
 	pid, ok := propertyIDFromClaims(c)
