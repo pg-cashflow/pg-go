@@ -188,9 +188,9 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 			log.Error("cashfree poll fetch", "order", intent.ProviderOrderID, "err", err)
 			switch {
 			case errors.Is(err, cashfree.ErrAmbiguousMultiCapture):
-				j.recordUnmatched(ctx, log, intent.ProviderOrderID, "", intent.AmountPaise, "poll_multiple_successful_captures")
+				j.recordUnmatched(ctx, log, intent.ProviderOrderID, "multi_capture:"+intent.ProviderOrderID, &intent.ID, intent.AmountPaise, "duplicate_payment")
 			case errors.Is(err, cashfree.ErrNonINRCurrency):
-				j.recordUnmatched(ctx, log, intent.ProviderOrderID, "", intent.AmountPaise, "poll_non_inr_currency")
+				j.recordUnmatched(ctx, log, intent.ProviderOrderID, "non_inr:"+intent.ProviderOrderID, &intent.ID, intent.AmountPaise, "amount_mismatch")
 			}
 			continue
 		}
@@ -225,7 +225,7 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 		}
 		if amount != intent.AmountPaise {
 			log.Error("cashfree poll amount mismatch", "order", intent.ProviderOrderID, "got", amount, "want", intent.AmountPaise)
-			j.recordUnmatched(ctx, log, intent.ProviderOrderID, cfID, amount, "poll_amount_mismatch")
+			j.recordUnmatched(ctx, log, intent.ProviderOrderID, cfID, &intent.ID, amount, "amount_mismatch")
 			if tErr := j.Intents.Touch(ctx, intent.ID); tErr != nil {
 				log.Error("cashfree poll touch intent", "order", intent.ProviderOrderID, "err", tErr)
 			}
@@ -243,7 +243,7 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 	return nil
 }
 
-func (j *CashfreePollJob) recordUnmatched(ctx context.Context, log *slog.Logger, orderID, cfPaymentID string, amountPaise int64, reason string) {
+func (j *CashfreePollJob) recordUnmatched(ctx context.Context, log *slog.Logger, orderID, cfPaymentID string, intentID *uuid.UUID, amountPaise int64, reason string) {
 	rec := j.UnmatchedReceipts
 	if rec == nil {
 		if r, ok := j.Refunds.(UnmatchedReceiptRecorder); ok {
@@ -260,7 +260,7 @@ func (j *CashfreePollJob) recordUnmatched(ctx context.Context, log *slog.Logger,
 		"amount_paise":  amountPaise,
 		"reason":        reason,
 	})
-	if err := rec.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, nil, amountPaise, reason, raw); err != nil {
+	if err := rec.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, intentID, amountPaise, reason, raw); err != nil {
 		log.Error("cashfree poll record unmatched receipt failed", "order", orderID, "reason", reason, "err", err)
 	}
 }

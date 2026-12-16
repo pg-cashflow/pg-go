@@ -81,7 +81,7 @@ func TestBatch2_C402_C403_PollerRecordsUnmatchedOnMismatchAndMultiCapture(t *tes
 		if err := job.Run(context.Background()); err != nil {
 			t.Fatalf("Run error: %v", err)
 		}
-		if len(rec.calls) != 1 || rec.calls[0].reason != "poll_amount_mismatch" || rec.calls[0].amountPaise != 50000 {
+		if len(rec.calls) != 1 || rec.calls[0].reason != "amount_mismatch" || rec.calls[0].amountPaise != 50000 {
 			t.Fatalf("C4-02: expected 1 unmatched receipt for amount mismatch, got %+v", rec.calls)
 		}
 	})
@@ -97,7 +97,7 @@ func TestBatch2_C402_C403_PollerRecordsUnmatchedOnMismatchAndMultiCapture(t *tes
 		if err := job.Run(context.Background()); err != nil {
 			t.Fatalf("Run error: %v", err)
 		}
-		if len(rec.calls) != 1 || rec.calls[0].reason != "poll_multiple_successful_captures" {
+		if len(rec.calls) != 1 || rec.calls[0].reason != "duplicate_payment" {
 			t.Fatalf("C4-03: expected 1 unmatched receipt for multi-capture, got %+v", rec.calls)
 		}
 	})
