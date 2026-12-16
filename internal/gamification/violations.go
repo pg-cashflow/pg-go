@@ -3,6 +3,7 @@ package gamification
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/domain"
@@ -134,22 +135,37 @@ func (s *Service) ResolveHazard(ctx context.Context, propertyID uuid.UUID, hazar
 		return domain.ErrNotFound
 	}
 
-	if err := s.store.ResolveHazard(ctx, propertyID, hazardID, resolvedBy, status); err != nil {
+	err = s.store.ResolveHazard(ctx, propertyID, hazardID, resolvedBy, status)
+	switch {
+	case err == nil:
+		_ = s.pub.Publish(ctx, domain.Event{
+			PropertyID: h.PropertyID,
+			EventType:  domain.EvtHazardResolved,
+			OccurredAt: s.now().UTC(),
+		})
+	case errors.Is(err, domain.ErrHazardAlreadyResolved) && status == "resolved" && h.Status == "resolved" && !h.PointsAwarded:
+		// Hazard already transitioned on an earlier attempt whose reward failed;
+		// allow retrying AwardPoints without overwriting resolution or re-publishing.
+	default:
 		return err
 	}
 
 	// If resolved and points not already awarded, award 25 points to reporter
+	// and persist points_awarded=true only after AwardPoints succeeds.
 	if status == "resolved" && !h.PointsAwarded {
 		refType := "hazard"
 		refID := h.ID.String()
-		_, _ = s.AwardPoints(ctx, h.ReportedByTenantID, "HAZARD_REPORT", &refType, &refID, &resolvedBy)
+		if _, awardErr := s.AwardPoints(ctx, h.ReportedByTenantID, "HAZARD_REPORT", &refType, &refID, &resolvedBy); awardErr != nil {
+			return fmt.Errorf("hazard resolved but reward award failed: %w", awardErr)
+		}
+		if marker, ok := s.store.(interface {
+			MarkHazardPointsAwarded(ctx context.Context, propertyID, id uuid.UUID) error
+		}); ok {
+			if markErr := marker.MarkHazardPointsAwarded(ctx, propertyID, hazardID); markErr != nil {
+				return fmt.Errorf("hazard reward awarded but failed marking points_awarded: %w", markErr)
+			}
+		}
 	}
-
-	_ = s.pub.Publish(ctx, domain.Event{
-		PropertyID: h.PropertyID,
-		EventType:  domain.EvtHazardResolved,
-		OccurredAt: s.now().UTC(),
-	})
 
 	return nil
 }

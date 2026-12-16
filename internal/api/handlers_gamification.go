@@ -801,6 +801,10 @@ func (h *Handlers) ManagerResolveHazard(c *gin.Context) {
 	}
 
 	if err := h.Gamification.ResolveHazard(c.Request.Context(), pid, hazardID, claims.UserID, body.Status); err != nil {
+		if errors.Is(err, domain.ErrHazardAlreadyResolved) {
+			respondErr(c, clientErr(http.StatusConflict, err.Error()))
+			return
+		}
 		respondErr(c, gamificationClientErr(http.StatusBadRequest, err))
 		return
 	}

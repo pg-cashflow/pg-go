@@ -1045,17 +1045,31 @@ func (r *GamificationRepo) ResolveHazard(ctx context.Context, propertyID uuid.UU
 	now := time.Now().UTC()
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE hazards
-		SET status=$2, resolved_at=$3, resolved_by=$4, points_awarded=true
-		WHERE id=$1 AND property_id=$5`,
+		SET status=$2, resolved_at=$3, resolved_by=$4
+		WHERE id=$1 AND property_id=$5 AND status IN ('open', 'in_progress')`,
 		id, status, now, resolvedBy, propertyID,
 	)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return domain.ErrNotFound
+		var currentStatus string
+		checkErr := r.pool.QueryRow(ctx, `SELECT status FROM hazards WHERE id=$1 AND property_id=$2`, id, propertyID).Scan(&currentStatus)
+		if errors.Is(checkErr, pgx.ErrNoRows) {
+			return domain.ErrNotFound
+		}
+		if checkErr != nil {
+			return checkErr
+		}
+		return domain.ErrHazardAlreadyResolved
 	}
 	return nil
+}
+
+// MarkHazardPointsAwarded records that HAZARD_REPORT points were issued for a resolved hazard.
+func (r *GamificationRepo) MarkHazardPointsAwarded(ctx context.Context, propertyID uuid.UUID, id uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `UPDATE hazards SET points_awarded=true WHERE id=$1 AND property_id=$2`, id, propertyID)
+	return err
 }
 
 // 7. Meter Readings

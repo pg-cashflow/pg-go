@@ -1244,6 +1244,11 @@ func (m *f1f2MemStore) ResolveHazard(_ context.Context, propertyID uuid.UUID, id
 	if !ok || hz.PropertyID != propertyID {
 		return domain.ErrNotFound
 	}
+	if hz.Status != "" && hz.Status != "open" && hz.Status != "in_progress" {
+		return domain.ErrHazardAlreadyResolved
+	}
+	hz.Status = status
+	m.hazards[id] = hz
 	m.resolvedHaz[id] = status
 	return nil
 }
