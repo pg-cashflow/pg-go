@@ -518,9 +518,13 @@ func (s *Service) VerifyDocument(
 			nameMismatch = true
 		}
 		canonicalDOB, isDedupable, _ := domain.NormalizeDOB(resp.DOB)
+		var majorityDateStr string
 		name := domain.NormalizeName(resp.Name)
 		if isDedupable {
 			identityHash = domain.ComputeIdentityHash(s.cfg.IdentitySecret, name, canonicalDOB, resp.Gender, resp.MaskedUID)
+			if md, mdErr := domain.MajorityDateFromDOB(canonicalDOB); mdErr == nil && md != nil {
+				majorityDateStr = md.Format("2006-01-02")
+			}
 		}
 		maskedUID = resp.MaskedUID
 		// Clear temporary OCR identity strings (name, dob, gender) immediately after comparison
@@ -528,7 +532,7 @@ func (s *Service) VerifyDocument(
 		resp.Name = ""
 		resp.DOB = ""
 		resp.Gender = ""
-		ocrBytes, _ = json.Marshal(map[string]any{
+		ocrPayload := map[string]any{
 			"document_type":        normDocType,
 			"dob_exact":            isDedupable,
 			"masked_uid":           resp.MaskedUID,
@@ -538,7 +542,11 @@ func (s *Service) VerifyDocument(
 			"tamper_reason":        resp.TamperReason,
 			"image_quality_passed": resp.ImageQualityPassed,
 			"quality_issues":       resp.QualityIssues,
-		})
+		}
+		if majorityDateStr != "" {
+			ocrPayload["majority_date"] = majorityDateStr
+		}
+		ocrBytes, _ = json.Marshal(ocrPayload)
 	}
 
 	var updateRefErr error

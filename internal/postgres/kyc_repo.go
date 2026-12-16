@@ -1793,15 +1793,18 @@ func (r *KYCRepo) ApproveManualReviewTx(
 		var majorityDate *time.Time
 		if existing.OCRData != nil && *existing.OCRData != "" {
 			var ocrPayload struct {
-				DOB string `json:"dob"`
+				MajorityDate string `json:"majority_date"`
 			}
-			if err := json.Unmarshal([]byte(*existing.OCRData), &ocrPayload); err == nil && ocrPayload.DOB != "" {
-				// F-03: Never calculate majority_date from year-only or incomplete DOBs (isDedupable=false).
-				if canonicalDOB, isDedupable, err := domain.NormalizeDOB(ocrPayload.DOB); err == nil && isDedupable {
-					if md, err := domain.MajorityDateFromDOB(canonicalDOB); err == nil {
-						majorityDate = md
-					}
+			if err := json.Unmarshal([]byte(*existing.OCRData), &ocrPayload); err != nil {
+				return fmt.Errorf("kyc: decode ocr_data for approval: %w", err)
+			}
+			if ocrPayload.MajorityDate != "" {
+				parsed, err := time.Parse("2006-01-02", ocrPayload.MajorityDate)
+				if err != nil {
+					return fmt.Errorf("kyc: invalid derived majority_date %q: %w", ocrPayload.MajorityDate, err)
 				}
+				md := time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, time.UTC)
+				majorityDate = &md
 			}
 		}
 
