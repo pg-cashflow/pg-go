@@ -84,7 +84,7 @@ func main() {
 		ErrOpenDueExists:  billing.ErrOpenDueExists,
 	}
 
-	release, acquired, err := jobs.AcquireJobLock(ctx, pool, "billing_cycle")
+	jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, pool, "billing_cycle")
 	if err != nil {
 		log.Fatalf("failed to acquire job lock: %v", err)
 	}
@@ -92,9 +92,10 @@ func main() {
 		slog.Info("another billing-cycle job is currently running, exiting gracefully")
 		os.Exit(0)
 	}
-	defer release(context.Background())
 
-	if err := job.Run(ctx); err != nil {
+	err = job.Run(jobCtx)
+	_ = release(context.Background())
+	if err != nil {
 		log.Fatal(err)
 	}
 	os.Exit(0)

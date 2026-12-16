@@ -43,7 +43,7 @@ func run() error {
 		return err
 	}
 
-	release, acquired, err := jobs.AcquireJobLock(ctx, pool, "waitlist_offer_expiry")
+	jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, pool, "waitlist_offer_expiry")
 	if err != nil {
 		return err
 	}
@@ -61,7 +61,7 @@ func run() error {
 	svc := waitlist.NewService(pool, waitlistRepo, slotRepo, settings)
 	job := jobs.NewWaitlistOfferExpiryJob(svc)
 
-	n, err := job.Run(ctx)
+	n, err := job.Run(jobCtx)
 	if err != nil {
 		slog.Error("waitlist-offer-expiry job failed", "err", err)
 		return err

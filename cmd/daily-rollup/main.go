@@ -47,7 +47,7 @@ func main() {
 	}
 	nowIST := time.Now().In(loc)
 
-	release, acquired, err := jobs.AcquireJobLock(ctx, pool, "daily_rollup")
+	jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, pool, "daily_rollup")
 	if err != nil {
 		log.Fatalf("failed to acquire job lock: %v", err)
 	}
@@ -55,9 +55,10 @@ func main() {
 		slog.Default().Info("another daily rollup job is currently running, exiting gracefully")
 		os.Exit(0)
 	}
-	defer release(context.Background())
 
-	if err := job.Run(ctx, nowIST); err != nil {
+	err = job.Run(jobCtx, nowIST)
+	_ = release(context.Background())
+	if err != nil {
 		log.Fatal(err)
 	}
 	os.Exit(0)

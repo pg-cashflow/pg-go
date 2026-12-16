@@ -85,7 +85,7 @@ func run() error {
 		CatchUpDays: 2,
 	}
 
-	release, acquired, err := jobs.AcquireJobLock(ctx, pool, "rent_reminders")
+	jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, pool, "rent_reminders")
 	if err != nil {
 		return err
 	}
@@ -97,5 +97,5 @@ func run() error {
 		_ = release(context.Background())
 	}()
 
-	return job.Run(ctx)
+	return job.Run(jobCtx)
 }

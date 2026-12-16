@@ -48,7 +48,7 @@ func run() error {
 	}
 
 	// Overlap guard: acquire distributed resource lease to prevent concurrent executions
-	release, acquired, err := jobs.AcquireJobLock(ctx, pool, "kyc_expiry")
+	jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, pool, "kyc_expiry")
 	if err != nil {
 		return err
 	}
@@ -105,25 +105,25 @@ func run() error {
 	// 'expired' while a delayed/retrying completion webhook is still in flight.
 	pendingTTL := 24 * time.Hour
 
-	if err := job.Run(ctx, now, pendingTTL); err != nil {
+	if err := job.Run(jobCtx, now, pendingTTL); err != nil {
 		slog.Error("kyc-expiry job failed", "err", err)
 		return err
 	}
 
 	refreshRepo := postgres.NewRefreshTokenRepo(pool)
-	if n, err := refreshRepo.PurgeExpiredTokens(ctx, 24*time.Hour); err != nil {
+	if n, err := refreshRepo.PurgeExpiredTokens(jobCtx, 24*time.Hour); err != nil {
 		slog.Error("kyc-expiry: refresh token purge failed", "err", err)
 	} else if n > 0 {
 		slog.Info("kyc-expiry: purged expired refresh tokens", "deleted", n)
 	}
 
-	if n, err := jobs.TrimKYCFailureLog(ctx, pool); err != nil {
+	if n, err := jobs.TrimKYCFailureLog(jobCtx, pool); err != nil {
 		slog.Error("kyc-expiry: failure log trim failed", "err", err)
 	} else if n > 0 {
 		slog.Info("kyc-expiry: trimmed kyc failure logs", "deleted", n)
 	}
 
-	if n, err := jobs.TrimRateLimitBuckets(ctx, pool); err != nil {
+	if n, err := jobs.TrimRateLimitBuckets(jobCtx, pool); err != nil {
 		slog.Error("kyc-expiry: rate limit bucket trim failed", "err", err)
 	} else if n > 0 {
 		slog.Info("kyc-expiry: trimmed rate limit buckets", "deleted", n)

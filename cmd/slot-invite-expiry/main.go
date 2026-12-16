@@ -43,7 +43,7 @@ func run() error {
 		return err
 	}
 
-	release, acquired, err := jobs.AcquireJobLock(ctx, pool, "slot_invite_expiry")
+	jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, pool, "slot_invite_expiry")
 	if err != nil {
 		return err
 	}
@@ -60,7 +60,7 @@ func run() error {
 	svc := slotinvite.NewService(pool, repo, settings)
 	job := jobs.NewSlotInviteExpiryJob(svc)
 
-	n, err := job.Run(ctx)
+	n, err := job.Run(jobCtx)
 	if err != nil {
 		slog.Error("slot-invite-expiry job failed", "err", err)
 		return err

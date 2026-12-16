@@ -53,7 +53,18 @@ type NotificationDelivery struct {
 	ID             uuid.UUID `json:"id"`
 	NotificationID uuid.UUID `json:"notification_id"`
 	Channel        string    `json:"channel"` // 'inapp' | 'push' | 'whatsapp' | 'sms' | 'email'
-	Status         string    `json:"status"`  // 'pending' | 'sent' | 'failed' | 'skipped_pref'
+	Status         string    `json:"status"`  // 'pending' | 'sent' | 'failed' | 'skipped_pref' | 'skipped_no_contact'
 	AttemptCount   int       `json:"attempt_count"`
 	LastError      *string   `json:"last_error,omitempty"`
+}
+
+// WhatsAppDeliveryJob is a leased WhatsApp delivery claimed from notification_deliveries.
+type WhatsAppDeliveryJob struct {
+	DeliveryID     uuid.UUID
+	NotificationID uuid.UUID
+	RecipientID    uuid.UUID
+	Title          string
+	DeepLink       string
+	AttemptCount   int
+	ClaimToken     uuid.UUID
 }

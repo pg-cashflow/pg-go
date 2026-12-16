@@ -169,3 +169,139 @@ func (r *NotificationRepo) MarkAllAsRead(ctx context.Context, recipientID uuid.U
 	)
 	return err
 }
+
+// ClaimPendingWhatsApp atomically claims up to limit eligible WhatsApp deliveries
+// using FOR UPDATE SKIP LOCKED, a lease expiry (claimed_until), and a unique
+// per-claim fencing token (claim_token) so crashed workers recover automatically
+// and stale attempts (even from the same worker) cannot overwrite newer claims.
+func (r *NotificationRepo) ClaimPendingWhatsApp(
+	ctx context.Context,
+	workerID string,
+	limit, maxAttempts int,
+	leaseTTL time.Duration,
+) ([]domain.WhatsAppDeliveryJob, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	if leaseTTL <= 0 {
+		leaseTTL = 2 * time.Minute
+	}
+
+	rows, err := r.db.Query(ctx, `
+		WITH candidates AS (
+			SELECT id
+			FROM notification_deliveries
+			WHERE channel = 'whatsapp'
+			  AND status IN ('pending', 'failed')
+			  AND attempt_count < $2
+			  AND (next_retry_at IS NULL OR next_retry_at <= now())
+			  AND (claimed_until IS NULL OR claimed_until <= now())
+			ORDER BY updated_at ASC
+			LIMIT $3
+			FOR UPDATE SKIP LOCKED
+		),
+		claimed AS (
+			UPDATE notification_deliveries d
+			SET claimed_by    = $1,
+			    claim_token   = gen_random_uuid(),
+			    claimed_until = now() + ($4 * interval '1 millisecond'),
+			    attempt_count = d.attempt_count + 1,
+			    updated_at    = now()
+			FROM candidates c
+			WHERE d.id = c.id
+			RETURNING d.id, d.notification_id, d.attempt_count, d.claim_token
+		)
+		SELECT cl.id, cl.notification_id, n.recipient_id, n.title, n.deep_link, cl.attempt_count, cl.claim_token
+		FROM claimed cl
+		JOIN notifications n ON n.id = cl.notification_id`,
+		workerID, maxAttempts, limit, leaseTTL.Milliseconds(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var jobs []domain.WhatsAppDeliveryJob
+	for rows.Next() {
+		var j domain.WhatsAppDeliveryJob
+		if err := rows.Scan(&j.DeliveryID, &j.NotificationID, &j.RecipientID, &j.Title, &j.DeepLink, &j.AttemptCount, &j.ClaimToken); err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, j)
+	}
+	return jobs, rows.Err()
+}
+
+// MarkWhatsAppSent marks a claimed WhatsApp delivery as sent, fenced by claimToken and active lease.
+func (r *NotificationRepo) MarkWhatsAppSent(ctx context.Context, deliveryID, claimToken uuid.UUID) error {
+	_, err := r.db.Exec(ctx, `
+		UPDATE notification_deliveries
+		SET status        = 'sent',
+		    last_error    = NULL,
+		    claimed_by    = NULL,
+		    claim_token   = NULL,
+		    claimed_until = NULL,
+		    next_retry_at = NULL,
+		    updated_at    = now()
+		WHERE id = $1 AND claim_token = $2 AND claimed_until > now()`,
+		deliveryID, claimToken,
+	)
+	return err
+}
+
+// MarkWhatsAppSkippedPref marks a claimed WhatsApp delivery as skipped_pref (user opt-out),
+// fenced by claimToken and active lease.
+func (r *NotificationRepo) MarkWhatsAppSkippedPref(ctx context.Context, deliveryID, claimToken uuid.UUID) error {
+	_, err := r.db.Exec(ctx, `
+		UPDATE notification_deliveries
+		SET status        = 'skipped_pref',
+		    last_error    = NULL,
+		    claimed_by    = NULL,
+		    claim_token   = NULL,
+		    claimed_until = NULL,
+		    next_retry_at = NULL,
+		    updated_at    = now()
+		WHERE id = $1 AND claim_token = $2 AND claimed_until > now()`,
+		deliveryID, claimToken,
+	)
+	return err
+}
+
+// MarkWhatsAppSkippedNoContact marks a claimed WhatsApp delivery as skipped_no_contact
+// (missing or empty phone number), fenced by claimToken and active lease.
+func (r *NotificationRepo) MarkWhatsAppSkippedNoContact(ctx context.Context, deliveryID, claimToken uuid.UUID) error {
+	_, err := r.db.Exec(ctx, `
+		UPDATE notification_deliveries
+		SET status        = 'skipped_no_contact',
+		    last_error    = NULL,
+		    claimed_by    = NULL,
+		    claim_token   = NULL,
+		    claimed_until = NULL,
+		    next_retry_at = NULL,
+		    updated_at    = now()
+		WHERE id = $1 AND claim_token = $2 AND claimed_until > now()`,
+		deliveryID, claimToken,
+	)
+	return err
+}
+
+// MarkWhatsAppFailed records a failed WhatsApp delivery attempt and optional next_retry_at,
+// fenced by claimToken and active lease.
+func (r *NotificationRepo) MarkWhatsAppFailed(ctx context.Context, deliveryID, claimToken uuid.UUID, errMsg string, nextRetryAt *time.Time) error {
+	_, err := r.db.Exec(ctx, `
+		UPDATE notification_deliveries
+		SET status        = 'failed',
+		    last_error    = $3,
+		    claimed_by    = NULL,
+		    claim_token   = NULL,
+		    claimed_until = NULL,
+		    next_retry_at = $4,
+		    updated_at    = now()
+		WHERE id = $1 AND claim_token = $2 AND claimed_until > now()`,
+		deliveryID, claimToken, errMsg, nextRetryAt,
+	)
+	return err
+}

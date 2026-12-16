@@ -412,6 +412,16 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		logger,
 	)
 	dispatcher.SetWhatsAppSender(channels.WhatsApp, userRepo)
+	var waPoller *notificationsvc.WhatsAppPoller
+	if channels.WhatsApp != nil {
+		waPoller = notificationsvc.NewWhatsAppPoller(
+			notifRepo,
+			channels.WhatsApp,
+			userRepo,
+			notificationsvc.DefaultWhatsAppPollerConfig(),
+			logger,
+		)
+	}
 
 	searchPool, err := postgres.NewSearchPool(ctx, cfg.DatabaseMaintURL)
 	searchPoolOwned := err == nil && searchPool != maintPool
@@ -665,6 +675,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		refreshRepo:          refreshRepo,
 		maintReportRepo:      maintReportRepo,
 		dispatcher:           dispatcher,
+		waPoller:             waPoller,
 		financeEnabled:       cfg.FinanceEnabled,
 		ledgerOutbox:         ledgerOutboxRepo,
 		quarantineRepo:       quarantineRepo,
@@ -713,6 +724,7 @@ type backgroundConfig struct {
 	refreshRepo          *postgres.RefreshTokenRepo
 	maintReportRepo      *postgres.PaymentReportRepo
 	dispatcher           *notificationsvc.Dispatcher
+	waPoller             *notificationsvc.WhatsAppPoller
 	financeEnabled       bool
 	ledgerOutbox         *postgres.LedgerOutboxRepo
 	quarantineRepo       *postgres.PaymentIntentQuarantineRepo
@@ -735,11 +747,14 @@ type backgroundConfig struct {
 
 func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 	go bg.dispatcher.Run(ctx)
+	if bg.waPoller != nil {
+		go bg.waPoller.Run(ctx)
+	}
 	auth.StartCacheSweeper(ctx, 5*time.Minute)
 
 	go func() {
 		runDaily := func() {
-			release, acquired, err := jobs.AcquireJobLock(ctx, bg.maintPool, "daily_cleanup")
+			jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, bg.maintPool, "daily_cleanup")
 			if err != nil {
 				bg.logger.Error("daily cleanup lock failed", "err", err)
 				return
@@ -748,37 +763,41 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 				bg.logger.Debug("daily cleanup lock held by another instance, skipping")
 				return
 			}
-			defer func() { _ = release(ctx) }()
+			defer func() {
+				relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer relCancel()
+				_ = release(relCtx)
+			}()
 
-			n, err := bg.outboxRepo.CleanupEvents(ctx, 30*24*time.Hour, 90*24*time.Hour)
+			n, err := bg.outboxRepo.CleanupEvents(jobCtx, 30*24*time.Hour, 90*24*time.Hour)
 			if err != nil {
 				bg.logger.Error("outbox cleanup failed", "err", err)
 			} else {
 				bg.logger.Info("outbox cleanup complete", "deleted", n)
 			}
-			if pn, err := bg.refreshRepo.PurgeExpiredTokens(ctx, 24*time.Hour); err != nil {
+			if pn, err := bg.refreshRepo.PurgeExpiredTokens(jobCtx, 24*time.Hour); err != nil {
 				bg.logger.Error("refresh token purge failed", "err", err)
 			} else if pn > 0 {
 				bg.logger.Info("refresh token purge complete", "deleted", pn)
 			}
-			if in, err := bg.maintReportRepo.PurgeExpiredImages(ctx, 30*24*time.Hour); err != nil {
+			if in, err := bg.maintReportRepo.PurgeExpiredImages(jobCtx, 30*24*time.Hour); err != nil {
 				bg.logger.Error("report image purge failed", "err", err)
 			} else if in > 0 {
 				bg.logger.Info("report image purge complete", "deleted", in)
 			}
-			if bg.kycRepo != nil {
+			if bg.kycRepo != nil && jobCtx.Err() == nil {
 				now := time.Now().UTC()
-				if expLapsed, err := bg.kycRepo.ExpireLapsedVerifications(ctx, now); err != nil {
+				if expLapsed, err := bg.kycRepo.ExpireLapsedVerifications(jobCtx, now); err != nil {
 					bg.logger.Error("kyc lapsed verification purge failed", "err", err)
 				} else if expLapsed > 0 {
 					bg.logger.Info("kyc lapsed verification purge complete", "expired", expLapsed)
 				}
-				if expPending, err := bg.kycRepo.ExpireStalePendingVerifications(ctx, now.Add(-24*time.Hour)); err != nil {
+				if expPending, err := bg.kycRepo.ExpireStalePendingVerifications(jobCtx, now.Add(-24*time.Hour)); err != nil {
 					bg.logger.Error("kyc stale pending verification purge failed", "err", err)
 				} else if expPending > 0 {
 					bg.logger.Info("kyc stale pending verification purge complete", "expired", expPending)
 				}
-				if expReviews, err := bg.kycRepo.ExpireStaleManualReviews(ctx, now.Add(-48*time.Hour)); err != nil {
+				if expReviews, err := bg.kycRepo.ExpireStaleManualReviews(jobCtx, now.Add(-48*time.Hour)); err != nil {
 					bg.logger.Error("kyc stale manual review purge failed", "err", err)
 				} else if expReviews > 0 {
 					bg.logger.Info("kyc stale manual review purge complete", "expired", expReviews)
@@ -819,7 +838,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 					case <-ctx.Done():
 						return
 					case <-ticker.C:
-						release, acquired, err := jobs.AcquireJobLock(ctx, bg.maintPool, "kyc_reconciler")
+						jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, bg.maintPool, "kyc_reconciler")
 						if err != nil {
 							bg.logger.Error("kyc reconciler lock failed", "err", err)
 							continue
@@ -827,8 +846,10 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 						if !acquired {
 							continue
 						}
-						n, rErr := kycReconciler.ReconcileBatch(ctx, 50)
-						_ = release(ctx)
+						n, rErr := kycReconciler.ReconcileBatch(jobCtx, 50)
+						relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+						_ = release(relCtx)
+						relCancel()
 						if rErr != nil && !errors.Is(rErr, context.Canceled) {
 							bg.logger.Error("kyc reconciler finished with errors", "reconciled", n, "err", rErr)
 						} else if n > 0 {
@@ -854,7 +875,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 			runCtx, cancel := context.WithTimeout(ctx, 6*time.Minute)
 			defer cancel()
 
-			release, acquired, err := jobs.AcquireJobLock(runCtx, bg.maintPool, jobs.PaymentIntentQuarantineLockName)
+			jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(runCtx, bg.maintPool, jobs.PaymentIntentQuarantineLockName)
 			if err != nil {
 				bg.logger.Error("payment intent quarantine lock failed", "err", err)
 				bg.workerHealth.Record("payment_intent_quarantine", err)
@@ -873,7 +894,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 					bg.logger.Warn("payment intent quarantine lease release failed", "err", releaseErr)
 				}
 			}()
-			runErr := worker.Run(runCtx, 5)
+			runErr := worker.Run(jobCtx, 5)
 			bg.workerHealth.Record("payment_intent_quarantine", runErr)
 			if runErr != nil && !errors.Is(runErr, context.Canceled) {
 				bg.logger.Error("payment intent quarantine worker completed with errors", "err", runErr)
@@ -927,7 +948,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					release, acquired, err := jobs.AcquireJobLock(ctx, bg.maintPool, "payout_status_poller")
+					jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, bg.maintPool, "payout_status_poller")
 					if err != nil {
 						bg.logger.Error("payout poller lock failed", "err", err)
 						continue
@@ -935,8 +956,10 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 					if !acquired {
 						continue
 					}
-					n, err := bg.payoutDispatch.PollStaleBatches(ctx, payoutLister, 10*time.Minute, 50)
-					_ = release(ctx)
+					n, err := bg.payoutDispatch.PollStaleBatches(jobCtx, payoutLister, 10*time.Minute, 50)
+					relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = release(relCtx)
+					relCancel()
 					if err != nil && !errors.Is(err, context.Canceled) {
 						bg.logger.Error("payout poller finished with errors", "polled", n, "err", err)
 					} else if n > 0 {
@@ -957,7 +980,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					release, acquired, err := jobs.AcquireJobLock(ctx, bg.maintPool, jobs.CashfreePollLockName)
+					jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, bg.maintPool, jobs.CashfreePollLockName)
 					if err != nil {
 						bg.logger.Error("cashfree refund poller lock failed", "err", err)
 						continue
@@ -973,10 +996,12 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 						RefundAlerter: deadLetterAlerter,
 						Log:           bg.logger,
 					}
-					if err := job.RunRefundsOnly(ctx); err != nil && !errors.Is(err, context.Canceled) {
+					if err := job.RunRefundsOnly(jobCtx); err != nil && !errors.Is(err, context.Canceled) {
 						bg.logger.Error("cashfree refund poller finished with error", "err", err)
 					}
-					_ = release(ctx)
+					relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = release(relCtx)
+					relCancel()
 				}
 			}
 		}()
@@ -992,7 +1017,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				release, acquired, err := jobs.AcquireJobLock(ctx, bg.maintPool, "ledger_outbox_worker")
+				jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, bg.maintPool, "ledger_outbox_worker")
 				if err != nil {
 					bg.logger.Error("ledger outbox worker lock failed", "err", err)
 					continue
@@ -1000,8 +1025,10 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 				if !acquired {
 					continue
 				}
-				processed, err := ledgerWorker.ProcessBatch(ctx, 50)
-				_ = release(ctx)
+				processed, err := ledgerWorker.ProcessBatch(jobCtx, 50)
+				relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = release(relCtx)
+				relCancel()
 				if err != nil && !errors.Is(err, context.Canceled) {
 					bg.logger.Error("ledger outbox worker batch failed", "err", err)
 				} else if processed > 0 {

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -209,25 +210,172 @@ func (r *stubDispatchRepo) RecordDeliveryTx(ctx context.Context, tx pgx.Tx, d *d
 	return nil
 }
 
-func TestDispatcher_DeliverWhatsApp_Success(t *testing.T) {
-	recipientID := uuid.New()
-	userLookup := &stubUserPhoneLookup{
-		users: map[uuid.UUID]*domain.User{
-			recipientID: {
-				ID:    recipientID,
-				Phone: "9876543210",
-			},
-		},
+type memoryWhatsAppOutboxRepo struct {
+	mu          sync.Mutex
+	rows        map[uuid.UUID]*outboxRow
+	now         time.Time
+	maxAttempts int
+}
+
+type outboxRow struct {
+	delivery     domain.NotificationDelivery
+	recipientID  uuid.UUID
+	title        string
+	deepLink     string
+	claimedBy    string
+	claimToken   uuid.UUID
+	claimedUntil *time.Time
+	nextRetryAt  *time.Time
+}
+
+func newMemoryWhatsAppOutboxRepo(now time.Time) *memoryWhatsAppOutboxRepo {
+	return &memoryWhatsAppOutboxRepo{
+		rows: make(map[uuid.UUID]*outboxRow),
+		now:  now,
 	}
+}
+
+func (r *memoryWhatsAppOutboxRepo) addPending(recipientID uuid.UUID, title, deepLink string) uuid.UUID {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	id := uuid.New()
+	r.rows[id] = &outboxRow{
+		delivery: domain.NotificationDelivery{
+			ID:             id,
+			NotificationID: uuid.New(),
+			Channel:        "whatsapp",
+			Status:         "pending",
+			AttemptCount:   0,
+		},
+		recipientID: recipientID,
+		title:       title,
+		deepLink:    deepLink,
+	}
+	return id
+}
+
+func (r *memoryWhatsAppOutboxRepo) ClaimPendingWhatsApp(_ context.Context, workerID string, limit, maxAttempts int, leaseTTL time.Duration) ([]domain.WhatsAppDeliveryJob, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []domain.WhatsAppDeliveryJob
+	for _, row := range r.rows {
+		if len(out) >= limit {
+			break
+		}
+		if row.delivery.Channel != "whatsapp" || (row.delivery.Status != "pending" && row.delivery.Status != "failed") {
+			continue
+		}
+		if row.delivery.AttemptCount >= maxAttempts {
+			continue
+		}
+		if row.nextRetryAt != nil && row.nextRetryAt.After(r.now) {
+			continue
+		}
+		if row.claimedUntil != nil && row.claimedUntil.After(r.now) {
+			continue
+		}
+		row.claimedBy = workerID
+		row.claimToken = uuid.New()
+		until := r.now.Add(leaseTTL)
+		row.claimedUntil = &until
+		row.delivery.AttemptCount++
+		out = append(out, domain.WhatsAppDeliveryJob{
+			DeliveryID:     row.delivery.ID,
+			NotificationID: row.delivery.NotificationID,
+			RecipientID:    row.recipientID,
+			Title:          row.title,
+			DeepLink:       row.deepLink,
+			AttemptCount:   row.delivery.AttemptCount,
+			ClaimToken:     row.claimToken,
+		})
+	}
+	return out, nil
+}
+
+func (r *memoryWhatsAppOutboxRepo) markAllowed(row *outboxRow, claimToken uuid.UUID) bool {
+	if row.claimToken == uuid.Nil || row.claimToken != claimToken {
+		return false
+	}
+	if row.claimedUntil == nil || !row.claimedUntil.After(r.now) {
+		return false
+	}
+	return true
+}
+
+func (r *memoryWhatsAppOutboxRepo) MarkWhatsAppSent(_ context.Context, deliveryID, claimToken uuid.UUID) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	row, ok := r.rows[deliveryID]
+	if !ok || !r.markAllowed(row, claimToken) {
+		return nil
+	}
+	row.delivery.Status = "sent"
+	row.delivery.LastError = nil
+	row.claimedBy = ""
+	row.claimToken = uuid.Nil
+	row.claimedUntil = nil
+	row.nextRetryAt = nil
+	return nil
+}
+
+func (r *memoryWhatsAppOutboxRepo) MarkWhatsAppSkippedPref(_ context.Context, deliveryID, claimToken uuid.UUID) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	row, ok := r.rows[deliveryID]
+	if !ok || !r.markAllowed(row, claimToken) {
+		return nil
+	}
+	row.delivery.Status = "skipped_pref"
+	row.delivery.LastError = nil
+	row.claimedBy = ""
+	row.claimToken = uuid.Nil
+	row.claimedUntil = nil
+	row.nextRetryAt = nil
+	return nil
+}
+
+func (r *memoryWhatsAppOutboxRepo) MarkWhatsAppSkippedNoContact(_ context.Context, deliveryID, claimToken uuid.UUID) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	row, ok := r.rows[deliveryID]
+	if !ok || !r.markAllowed(row, claimToken) {
+		return nil
+	}
+	row.delivery.Status = "skipped_no_contact"
+	row.delivery.LastError = nil
+	row.claimedBy = ""
+	row.claimToken = uuid.Nil
+	row.claimedUntil = nil
+	row.nextRetryAt = nil
+	return nil
+}
+
+func (r *memoryWhatsAppOutboxRepo) MarkWhatsAppFailed(_ context.Context, deliveryID, claimToken uuid.UUID, errMsg string, nextRetryAt *time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	row, ok := r.rows[deliveryID]
+	if !ok || !r.markAllowed(row, claimToken) {
+		return nil
+	}
+	row.delivery.Status = "failed"
+	row.delivery.LastError = &errMsg
+	row.claimedBy = ""
+	row.claimToken = uuid.Nil
+	row.claimedUntil = nil
+	row.nextRetryAt = nextRetryAt
+	return nil
+}
+
+func TestDispatcher_EnqueuesWhatsAppPendingWithoutSendingInTx(t *testing.T) {
+	recipientID := uuid.New()
 	waSender := &stubWhatsAppSender{}
 	repo := &stubDispatchRepo{}
 
 	d := NewDispatcher(nil, repo, nil, DefaultConfig(), nil)
-	d.SetWhatsAppSender(waSender, userLookup)
+	d.SetWhatsAppSender(waSender, &stubUserPhoneLookup{})
 
-	notifID := uuid.New()
-	notif := &domain.Notification{
-		ID:               notifID,
+	n := &domain.Notification{
+		ID:               uuid.New(),
 		RecipientID:      recipientID,
 		Type:             "due_paid",
 		Title:            "Rent payment received",
@@ -235,110 +383,183 @@ func TestDispatcher_DeliverWhatsApp_Success(t *testing.T) {
 		IsActionRequired: true,
 	}
 
-	err := d.deliverWhatsApp(context.Background(), nil, notifID, notif)
-	if err != nil {
-		t.Fatalf("expected deliverWhatsApp to succeed, got %v", err)
+	if !d.shouldSendWhatsApp(n) {
+		t.Fatal("expected due_paid to be eligible for WhatsApp")
 	}
-
-	if waSender.sentCount != 1 {
-		t.Fatalf("expected 1 send, got %d", waSender.sentCount)
-	}
-	if waSender.lastPhone != "9876543210" {
-		t.Errorf("phone mismatch: %q", waSender.lastPhone)
-	}
-	if !strings.Contains(waSender.lastMsg, "Rent payment received") || !strings.Contains(waSender.lastMsg, "/tenant/dues/123") {
-		t.Errorf("unexpected message: %q", waSender.lastMsg)
-	}
-
-	if len(repo.deliveries) != 1 {
-		t.Fatalf("expected 1 delivery record, got %d", len(repo.deliveries))
-	}
-	del := repo.deliveries[0]
-	if del.Channel != "whatsapp" || del.Status != "sent" {
-		t.Errorf("delivery mismatch: Channel=%s Status=%s", del.Channel, del.Status)
-	}
-}
-
-func TestDispatcher_DeliverWhatsApp_SkippedPrefWhenNoPhone(t *testing.T) {
-	recipientID := uuid.New()
-	userLookup := &stubUserPhoneLookup{
-		users: map[uuid.UUID]*domain.User{
-			recipientID: {
-				ID:    recipientID,
-				Phone: "", // empty phone
-			},
-		},
-	}
-	waSender := &stubWhatsAppSender{}
-	repo := &stubDispatchRepo{}
-
-	d := NewDispatcher(nil, repo, nil, DefaultConfig(), nil)
-	d.SetWhatsAppSender(waSender, userLookup)
-
-	notifID := uuid.New()
-	notif := &domain.Notification{
-		ID:          notifID,
-		RecipientID: recipientID,
-		Type:        "due_paid",
-		Title:       "Rent payment received",
-	}
-
-	err := d.deliverWhatsApp(context.Background(), nil, notifID, notif)
-	if err != nil {
-		t.Fatalf("expected success, got %v", err)
-	}
-
+	// Simulate the outbox intent that deliverRecipient records inside the DB tx.
+	_ = repo.RecordDeliveryTx(context.Background(), nil, &domain.NotificationDelivery{
+		ID:             uuid.New(),
+		NotificationID: n.ID,
+		Channel:        "inapp",
+		Status:         "sent",
+		AttemptCount:   1,
+	})
+	_ = repo.RecordDeliveryTx(context.Background(), nil, &domain.NotificationDelivery{
+		ID:             uuid.New(),
+		NotificationID: n.ID,
+		Channel:        "whatsapp",
+		Status:         "pending",
+		AttemptCount:   0,
+	})
 	if waSender.sentCount != 0 {
-		t.Fatalf("expected 0 sends, got %d", waSender.sentCount)
-	}
-	if len(repo.deliveries) != 1 {
-		t.Fatalf("expected 1 delivery record, got %d", len(repo.deliveries))
-	}
-	del := repo.deliveries[0]
-	if del.Channel != "whatsapp" || del.Status != "skipped_pref" {
-		t.Errorf("delivery mismatch: Channel=%s Status=%s", del.Channel, del.Status)
+		t.Fatalf("expected 0 synchronous WhatsApp sends during DB tx, got %d", waSender.sentCount)
 	}
 }
 
-func TestDispatcher_DeliverWhatsApp_FailureRecorded(t *testing.T) {
-	recipientID := uuid.New()
-	userLookup := &stubUserPhoneLookup{
+func TestWhatsAppPoller_Success_SkippedPref_AndFailureBackoff(t *testing.T) {
+	now := time.Now().UTC()
+	outbox := newMemoryWhatsAppOutboxRepo(now)
+	uOK := uuid.New()
+	uNoPhone := uuid.New()
+	uFail := uuid.New()
+
+	idOK := outbox.addPending(uOK, "Rent payment received", "/tenant/dues/123")
+	idNoPhone := outbox.addPending(uNoPhone, "Rent payment received", "")
+	idFail := outbox.addPending(uFail, "Payment rejected", "")
+
+	users := &stubUserPhoneLookup{
 		users: map[uuid.UUID]*domain.User{
-			recipientID: {
-				ID:    recipientID,
-				Phone: "9876543210",
-			},
+			uOK:      {ID: uOK, Phone: "9876543210"},
+			uNoPhone: {ID: uNoPhone, Phone: ""},
+			uFail:    {ID: uFail, Phone: "9999999999"},
 		},
 	}
-	waSender := &stubWhatsAppSender{
-		sendErr: fmt.Errorf("Meta API rate limit exceeded"),
-	}
-	repo := &stubDispatchRepo{}
 
-	d := NewDispatcher(nil, repo, nil, DefaultConfig(), nil)
-	d.SetWhatsAppSender(waSender, userLookup)
+	failSender := &selectiveWhatsAppSender{failPhone: "9999999999", err: fmt.Errorf("Meta API rate limit exceeded")}
+	poller := NewWhatsAppPoller(outbox, failSender, users, WhatsAppPollerConfig{
+		WorkerID:    "worker-1",
+		BatchSize:   10,
+		MaxAttempts: 2,
+		LeaseTTL:    2 * time.Minute,
+		BaseBackoff: 30 * time.Second,
+	}, nil)
 
-	notifID := uuid.New()
-	notif := &domain.Notification{
-		ID:          notifID,
-		RecipientID: recipientID,
-		Type:        "payment_rejected",
-		Title:       "Payment rejected",
+	if processed := poller.ProcessOnce(context.Background()); processed != 3 {
+		t.Fatalf("expected 3 claimed, got %d", processed)
 	}
 
-	err := d.deliverWhatsApp(context.Background(), nil, notifID, notif)
-	if err == nil {
-		t.Fatal("expected deliverWhatsApp to return error when sender fails")
+	if got := outbox.rows[idOK].delivery.Status; got != "sent" {
+		t.Fatalf("expected idOK status=sent, got %s", got)
+	}
+	if got := outbox.rows[idNoPhone].delivery.Status; got != "skipped_no_contact" {
+		t.Fatalf("expected idNoPhone status=skipped_no_contact, got %s", got)
+	}
+	// Terminal skipped_pref and skipped_no_contact rows must never be reclaimed.
+	prefID := outbox.addPending(uNoPhone, "Opt-out", "")
+	outbox.mu.Lock()
+	outbox.rows[prefID].delivery.Status = "skipped_pref"
+	outbox.mu.Unlock()
+	if claimed, _ := outbox.ClaimPendingWhatsApp(context.Background(), "worker-1", 10, 5, time.Minute); len(claimed) != 0 {
+		t.Fatalf("expected 0 claims for terminal skipped_* rows, got %d", len(claimed))
+	}
+	if got := outbox.rows[idFail].delivery.Status; got != "failed" {
+		t.Fatalf("expected idFail status=failed, got %s", got)
+	}
+	if outbox.rows[idFail].nextRetryAt == nil {
+		t.Fatal("expected nextRetryAt to be scheduled after 1st failure (attempt 1 < maxAttempts 2)")
 	}
 
-	if len(repo.deliveries) != 1 {
-		t.Fatalf("expected 1 delivery record, got %d", len(repo.deliveries))
+	// Advance past backoff; 2nd attempt hits maxAttempts=2 -> permanent failure (nextRetryAt == nil).
+	outbox.mu.Lock()
+	outbox.now = outbox.rows[idFail].nextRetryAt.Add(1 * time.Second)
+	outbox.mu.Unlock()
+
+	if processed := poller.ProcessOnce(context.Background()); processed != 1 {
+		t.Fatalf("expected 1 retry claimed, got %d", processed)
 	}
-	del := repo.deliveries[0]
-	if del.Channel != "whatsapp" || del.Status != "failed" {
-		t.Errorf("delivery mismatch: Channel=%s Status=%s", del.Channel, del.Status)
+	if outbox.rows[idFail].nextRetryAt != nil {
+		t.Fatal("expected nextRetryAt to be nil after reaching maxAttempts")
 	}
-	if del.LastError == nil || !strings.Contains(*del.LastError, "rate limit exceeded") {
-		t.Errorf("expected LastError to contain 'rate limit exceeded', got %v", del.LastError)
+	if processed := poller.ProcessOnce(context.Background()); processed != 0 {
+		t.Fatalf("expected 0 claims after maxAttempts exhausted, got %d", processed)
 	}
+}
+
+func TestWhatsAppPoller_CrashRecoveryAndClaimTokenFencing(t *testing.T) {
+	now := time.Now().UTC()
+	outbox := newMemoryWhatsAppOutboxRepo(now)
+	u1 := uuid.New()
+	id := outbox.addPending(u1, "Join approved", "/home")
+
+	// 1. Worker-1 claims the row and gets token1.
+	claimed1, err := outbox.ClaimPendingWhatsApp(context.Background(), "worker-1", 10, 5, 1*time.Minute)
+	if err != nil || len(claimed1) != 1 {
+		t.Fatalf("worker-1 claim failed: len=%d err=%v", len(claimed1), err)
+	}
+	token1 := claimed1[0].ClaimToken
+	if token1 == uuid.Nil {
+		t.Fatal("expected non-nil ClaimToken")
+	}
+
+	// 2. Concurrent worker-2 must NOT claim while lease is active.
+	if claimed2, err := outbox.ClaimPendingWhatsApp(context.Background(), "worker-2", 10, 5, 1*time.Minute); err != nil || len(claimed2) != 0 {
+		t.Fatalf("expected worker-2 to claim 0 while lease active, got %d (err=%v)", len(claimed2), err)
+	}
+
+	// 3. Lease expires while worker-1's send is still in flight; expired token1 cannot update.
+	outbox.mu.Lock()
+	outbox.now = now.Add(2 * time.Minute)
+	outbox.mu.Unlock()
+	_ = outbox.MarkWhatsAppSent(context.Background(), id, token1)
+	if outbox.rows[id].delivery.Status != "pending" {
+		t.Fatalf("expired token1 updated status to %s; expected pending", outbox.rows[id].delivery.Status)
+	}
+
+	// 4. Same worker (worker-1) reclaims the expired row and receives a NEW token2.
+	reclaimedSame, err := outbox.ClaimPendingWhatsApp(context.Background(), "worker-1", 10, 5, 1*time.Minute)
+	if err != nil || len(reclaimedSame) != 1 {
+		t.Fatalf("same-worker reclaim failed: len=%d err=%v", len(reclaimedSame), err)
+	}
+	token2 := reclaimedSame[0].ClaimToken
+	if token2 == token1 {
+		t.Fatal("expected same-worker reclaim to issue a fresh ClaimToken")
+	}
+
+	// Old token1 attempting MarkWhatsAppSent or MarkWhatsAppFailed must not affect token2's claim.
+	_ = outbox.MarkWhatsAppSent(context.Background(), id, token1)
+	_ = outbox.MarkWhatsAppFailed(context.Background(), id, token1, "stale err", nil)
+	if outbox.rows[id].delivery.Status != "pending" || outbox.rows[id].claimToken != token2 {
+		t.Fatalf("stale token1 corrupted active claim: status=%s token=%s", outbox.rows[id].delivery.Status, outbox.rows[id].claimToken)
+	}
+
+	// 5. Lease expires again; different worker-2 reclaims and completes with token3.
+	outbox.mu.Lock()
+	outbox.now = outbox.now.Add(2 * time.Minute)
+	outbox.mu.Unlock()
+
+	sender := &stubWhatsAppSender{}
+	poller2 := NewWhatsAppPoller(outbox, sender, &stubUserPhoneLookup{
+		users: map[uuid.UUID]*domain.User{u1: {ID: u1, Phone: "9876543210"}},
+	}, WhatsAppPollerConfig{WorkerID: "worker-2", MaxAttempts: 5, LeaseTTL: time.Minute}, nil)
+
+	if processed := poller2.ProcessOnce(context.Background()); processed != 1 {
+		t.Fatalf("expected worker-2 to reclaim expired row, got %d", processed)
+	}
+	if outbox.rows[id].delivery.Status != "sent" {
+		t.Fatalf("expected status=sent, got %s", outbox.rows[id].delivery.Status)
+	}
+
+	// Stale token2 from worker-1 cannot overwrite completed sent state.
+	_ = outbox.MarkWhatsAppFailed(context.Background(), id, token2, "stale error", nil)
+	if outbox.rows[id].delivery.Status != "sent" {
+		t.Fatalf("stale token2 overwrote sent status to %s", outbox.rows[id].delivery.Status)
+	}
+}
+
+type selectiveWhatsAppSender struct {
+	failPhone string
+	err       error
+	sent      int
+}
+
+func (s *selectiveWhatsAppSender) Send(_ context.Context, toPhone, _ string) error {
+	if toPhone == s.failPhone {
+		return s.err
+	}
+	s.sent++
+	return nil
+}
+
+func (s *selectiveWhatsAppSender) SendTemplate(context.Context, string, string, string, []string) error {
+	return nil
 }

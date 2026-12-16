@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -257,11 +256,20 @@ func (d *Dispatcher) deliverRecipient(ctx context.Context, tx pgx.Tx, n *domain.
 		return uuid.Nil, fmt.Errorf("record delivery: %w", err)
 	}
 
-	// Deliver to WhatsApp channel if configured and eligible
-	if d.waSender != nil && d.users != nil && d.shouldSendWhatsApp(n) {
-		if err := d.deliverWhatsApp(ctx, sp, notifID, n); err != nil {
+	// Enqueue WhatsApp delivery intent inside the DB transaction if configured and eligible.
+	// Actual external HTTP delivery is performed asynchronously by WhatsAppPoller after commit
+	// so WhatsApp latency/failures never roll back in-app notifications or hold DB locks.
+	if d.waSender != nil && d.shouldSendWhatsApp(n) {
+		waDelivery := &domain.NotificationDelivery{
+			ID:             uuid.New(),
+			NotificationID: notifID,
+			Channel:        "whatsapp",
+			Status:         "pending",
+			AttemptCount:   0,
+		}
+		if err := d.repo.RecordDeliveryTx(ctx, sp, waDelivery); err != nil {
 			_ = sp.Rollback(ctx)
-			return uuid.Nil, fmt.Errorf("whatsapp delivery: %w", err)
+			return uuid.Nil, fmt.Errorf("enqueue whatsapp delivery: %w", err)
 		}
 	}
 
@@ -269,46 +277,6 @@ func (d *Dispatcher) deliverRecipient(ctx context.Context, tx pgx.Tx, n *domain.
 		return uuid.Nil, fmt.Errorf("commit savepoint: %w", err)
 	}
 	return notifID, nil
-}
-
-func (d *Dispatcher) deliverWhatsApp(ctx context.Context, tx pgx.Tx, notifID uuid.UUID, n *domain.Notification) error {
-	u, err := d.users.GetByID(ctx, n.RecipientID)
-	if err != nil {
-		return fmt.Errorf("lookup user phone: %w", err)
-	}
-	if u == nil || strings.TrimSpace(u.Phone) == "" {
-		delivery := &domain.NotificationDelivery{
-			ID:             uuid.New(),
-			NotificationID: notifID,
-			Channel:        "whatsapp",
-			Status:         "skipped_pref",
-			AttemptCount:   1,
-		}
-		return d.repo.RecordDeliveryTx(ctx, tx, delivery)
-	}
-
-	msg := n.Title
-	if n.DeepLink != "" {
-		msg = fmt.Sprintf("%s\nView: %s", n.Title, n.DeepLink)
-	}
-
-	sendErr := d.waSender.Send(ctx, u.Phone, msg)
-	delivery := &domain.NotificationDelivery{
-		ID:             uuid.New(),
-		NotificationID: notifID,
-		Channel:        "whatsapp",
-		Status:         "sent",
-		AttemptCount:   1,
-	}
-	if sendErr != nil {
-		delivery.Status = "failed"
-		errMsg := sendErr.Error()
-		delivery.LastError = &errMsg
-	}
-	if recErr := d.repo.RecordDeliveryTx(ctx, tx, delivery); recErr != nil {
-		return fmt.Errorf("record whatsapp delivery: %w", recErr)
-	}
-	return sendErr
 }
 
 func (d *Dispatcher) shouldSendWhatsApp(n *domain.Notification) bool {
