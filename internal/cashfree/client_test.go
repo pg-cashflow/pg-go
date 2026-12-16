@@ -350,8 +350,8 @@ func TestFetchSuccessfulPayment_AmbiguousCaptures(t *testing.T) {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[
-				{"cf_payment_id": 1001, "payment_status": "FAILED", "payment_amount": 500.00},
-				{"cf_payment_id": 1002, "payment_status": "SUCCESS", "payment_amount": 500.00, "bank_reference": "UTR1"}
+				{"cf_payment_id": 1001, "payment_status": "FAILED", "payment_amount": 500.00, "payment_currency": "INR"},
+				{"cf_payment_id": 1002, "payment_status": "SUCCESS", "payment_amount": 500.00, "payment_currency": "INR", "bank_reference": "UTR1"}
 			]`))
 		}))
 		defer ts.Close()
@@ -370,8 +370,8 @@ func TestFetchSuccessfulPayment_AmbiguousCaptures(t *testing.T) {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[
-				{"cf_payment_id": 2001, "payment_status": "SUCCESS", "payment_amount": 300.00, "bank_reference": "UTR_DEDUP"},
-				{"cf_payment_id": 2001, "payment_status": "SUCCESS", "payment_amount": 300.00, "bank_reference": "UTR_DEDUP"}
+				{"cf_payment_id": 2001, "payment_status": "SUCCESS", "payment_amount": 300.00, "payment_currency": "INR", "bank_reference": "UTR_DEDUP"},
+				{"cf_payment_id": 2001, "payment_status": "SUCCESS", "payment_amount": 300.00, "payment_currency": "INR", "bank_reference": "UTR_DEDUP"}
 			]`))
 		}))
 		defer ts.Close()
@@ -390,8 +390,8 @@ func TestFetchSuccessfulPayment_AmbiguousCaptures(t *testing.T) {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[
-				{"cf_payment_id": 3001, "payment_status": "SUCCESS", "payment_amount": 500.00, "bank_reference": "UTR_A"},
-				{"cf_payment_id": 3002, "payment_status": "SUCCESS", "payment_amount": 500.00, "bank_reference": "UTR_B"}
+				{"cf_payment_id": 3001, "payment_status": "SUCCESS", "payment_amount": 500.00, "payment_currency": "INR", "bank_reference": "UTR_A"},
+				{"cf_payment_id": 3002, "payment_status": "SUCCESS", "payment_amount": 500.00, "payment_currency": "INR", "bank_reference": "UTR_B"}
 			]`))
 		}))
 		defer ts.Close()
@@ -500,7 +500,7 @@ func TestCashfree_URLPathEscaping(t *testing.T) {
 		escapedPath := r.URL.EscapedPath()
 		switch {
 		case r.Method == http.MethodGet && escapedPath == "/orders/order%2Fspecial+id/payments":
-			_, _ = w.Write([]byte(`{"payments":[{"cf_payment_id":"123","payment_status":"SUCCESS","payment_amount":"100.00"}]}`))
+			_, _ = w.Write([]byte(`{"payments":[{"cf_payment_id":"123","payment_status":"SUCCESS","payment_amount":"100.00","payment_currency":"INR"}]}`))
 		case r.Method == http.MethodGet && escapedPath == "/orders/order%2Fspecial+id":
 			_, _ = w.Write([]byte(`{"cf_order_id":"1","order_id":"order/special+id","order_status":"PAID","order_amount":"100.00"}`))
 		case r.Method == http.MethodGet && escapedPath == "/orders/order%2Fspecial+id/refunds/ref%2Fspecial+id":

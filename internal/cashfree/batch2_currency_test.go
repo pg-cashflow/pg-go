@@ -40,3 +40,29 @@ func TestBatch2_C401_FetchOrderPaymentsPreservesCurrencyAndRejectsNonINR(t *test
 		t.Fatalf("C4-01: expected ErrNonINRCurrency for USD capture, got %v", err)
 	}
 }
+
+func TestC401_FetchSuccessfulPayment_RejectsEmptyCurrency(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"payments": [
+				{
+					"cf_payment_id": 999002,
+					"payment_status": "SUCCESS",
+					"payment_amount": 100.00,
+					"payment_currency": "",
+					"bank_reference": "UTR124"
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{AppID: "app", SecretKey: "sec", Env: "sandbox"})
+	c.baseOverride = srv.URL
+
+	_, _, _, _, err := c.FetchSuccessfulPayment(context.Background(), "ord_empty_curr")
+	if !errors.Is(err, ErrNonINRCurrency) {
+		t.Fatalf("C4-01: expected ErrNonINRCurrency for empty payment_currency, got %v", err)
+	}
+}

@@ -343,7 +343,7 @@ func (c *Client) FetchSuccessfulPayment(ctx context.Context, orderID string) (cf
 			if p.CFPaymentID == "" {
 				return "", "", 0, false, fmt.Errorf("cashfree fetch: order %q has SUCCESS payment with missing or blank cf_payment_id", orderID)
 			}
-			if p.Currency != "" && p.Currency != "INR" {
+			if p.Currency != "INR" {
 				return "", "", 0, false, fmt.Errorf("%w: order %q has currency %q", ErrNonINRCurrency, orderID, p.Currency)
 			}
 			if _, dup := seen[p.CFPaymentID]; !dup {
