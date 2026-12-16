@@ -254,6 +254,34 @@ var (
 	ErrAmbiguousMultiCapture = errors.New("cashfree: multiple successful captures on order")
 )
 
+// NonINRCurrencyError preserves actual gateway capture metadata when a non-INR
+// (or empty-currency) capture is rejected.
+type NonINRCurrencyError struct {
+	OrderID     string
+	CFPaymentID string
+	AmountPaise int64
+	Currency    string
+}
+
+func (e *NonINRCurrencyError) Error() string {
+	return fmt.Sprintf("%s: order %q payment %q has currency %q", ErrNonINRCurrency, e.OrderID, e.CFPaymentID, e.Currency)
+}
+
+func (e *NonINRCurrencyError) Unwrap() error { return ErrNonINRCurrency }
+
+// AmbiguousMultiCaptureError preserves all distinct successful captures on an
+// order so callers can persist individual held receipts for manual review.
+type AmbiguousMultiCaptureError struct {
+	OrderID  string
+	Captures []PaymentAttempt
+}
+
+func (e *AmbiguousMultiCaptureError) Error() string {
+	return fmt.Sprintf("%s: order %q has %d distinct successful payments; ambiguous captures rejected for manual review", ErrAmbiguousMultiCapture, e.OrderID, len(e.Captures))
+}
+
+func (e *AmbiguousMultiCaptureError) Unwrap() error { return ErrAmbiguousMultiCapture }
+
 type rawPaymentItem struct {
 	CFPaymentID     json.Number `json:"cf_payment_id"`
 	PaymentStatus   string      `json:"payment_status"`
@@ -331,12 +359,7 @@ func (c *Client) FetchSuccessfulPayment(ctx context.Context, orderID string) (cf
 	if err != nil {
 		return "", "", 0, false, err
 	}
-	type successItem struct {
-		cfPaymentID string
-		bankRef     string
-		amountPaise int64
-	}
-	var successes []successItem
+	var successes []PaymentAttempt
 	seen := make(map[string]struct{})
 	for _, p := range attempts {
 		if p.PaymentStatus == "SUCCESS" {
@@ -344,15 +367,16 @@ func (c *Client) FetchSuccessfulPayment(ctx context.Context, orderID string) (cf
 				return "", "", 0, false, fmt.Errorf("cashfree fetch: order %q has SUCCESS payment with missing or blank cf_payment_id", orderID)
 			}
 			if p.Currency != "INR" {
-				return "", "", 0, false, fmt.Errorf("%w: order %q has currency %q", ErrNonINRCurrency, orderID, p.Currency)
+				return "", "", 0, false, &NonINRCurrencyError{
+					OrderID:     orderID,
+					CFPaymentID: p.CFPaymentID,
+					AmountPaise: p.AmountPaise,
+					Currency:    p.Currency,
+				}
 			}
 			if _, dup := seen[p.CFPaymentID]; !dup {
 				seen[p.CFPaymentID] = struct{}{}
-				successes = append(successes, successItem{
-					cfPaymentID: p.CFPaymentID,
-					bankRef:     p.BankReference,
-					amountPaise: p.AmountPaise,
-				})
+				successes = append(successes, p)
 			}
 		}
 	}
@@ -360,10 +384,13 @@ func (c *Client) FetchSuccessfulPayment(ctx context.Context, orderID string) (cf
 		return "", "", 0, false, nil
 	}
 	if len(successes) > 1 {
-		return "", "", 0, false, fmt.Errorf("%w: order %q has %d distinct successful payments; ambiguous captures rejected for manual review", ErrAmbiguousMultiCapture, orderID, len(successes))
+		return "", "", 0, false, &AmbiguousMultiCaptureError{
+			OrderID:  orderID,
+			Captures: successes,
+		}
 	}
 	s := successes[0]
-	return s.cfPaymentID, s.bankRef, s.amountPaise, true, nil
+	return s.CFPaymentID, s.BankReference, s.AmountPaise, true, nil
 }
 
 // TerminateOrder asks Cashfree to terminate an order, then reads the order

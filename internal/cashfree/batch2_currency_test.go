@@ -39,6 +39,13 @@ func TestBatch2_C401_FetchOrderPaymentsPreservesCurrencyAndRejectsNonINR(t *test
 	if !errors.Is(err, ErrNonINRCurrency) {
 		t.Fatalf("C4-01: expected ErrNonINRCurrency for USD capture, got %v", err)
 	}
+	var nonINR *NonINRCurrencyError
+	if !errors.As(err, &nonINR) {
+		t.Fatalf("C4-01: expected *NonINRCurrencyError, got %T", err)
+	}
+	if nonINR.CFPaymentID != "999001" || nonINR.AmountPaise != 10000 || nonINR.Currency != "USD" {
+		t.Fatalf("C4-01: unexpected NonINRCurrencyError fields: %+v", nonINR)
+	}
 }
 
 func TestC401_FetchSuccessfulPayment_RejectsEmptyCurrency(t *testing.T) {

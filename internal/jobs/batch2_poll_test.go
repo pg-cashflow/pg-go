@@ -86,19 +86,26 @@ func TestBatch2_C402_C403_PollerRecordsUnmatchedOnMismatchAndMultiCapture(t *tes
 		}
 	})
 
-	t.Run("C4-03 multi-capture error persists unmatched receipt", func(t *testing.T) {
+	t.Run("C4-03 multi-capture error persists individual unmatched receipts", func(t *testing.T) {
 		rec := &batch2UnmatchedRecorder{}
+		multiErr := &cashfree.AmbiguousMultiCaptureError{
+			OrderID: intent.ProviderOrderID,
+			Captures: []cashfree.PaymentAttempt{
+				{CFPaymentID: "cf_cap_1", PaymentStatus: "SUCCESS", AmountPaise: 100000, Currency: "INR"},
+				{CFPaymentID: "cf_cap_2", PaymentStatus: "SUCCESS", AmountPaise: 100000, Currency: "INR"},
+			},
+		}
 		job := &CashfreePollJob{
 			Intents:           &batch2PollIntentRepo{intents: []domain.PaymentIntent{intent}},
-			Client:            &batch2PollFetcher{err: cashfree.ErrAmbiguousMultiCapture},
+			Client:            &batch2PollFetcher{err: multiErr},
 			OrderSettler:      &batch2PollSettler{},
 			UnmatchedReceipts: rec,
 		}
 		if err := job.Run(context.Background()); err != nil {
 			t.Fatalf("Run error: %v", err)
 		}
-		if len(rec.calls) != 1 || rec.calls[0].reason != "duplicate_payment" {
-			t.Fatalf("C4-03: expected 1 unmatched receipt for multi-capture, got %+v", rec.calls)
+		if len(rec.calls) != 2 || rec.calls[0].cfPaymentID != "cf_cap_1" || rec.calls[1].cfPaymentID != "cf_cap_2" || rec.calls[0].reason != "duplicate_payment" {
+			t.Fatalf("C4-03: expected 2 individual unmatched receipts for multi-capture, got %+v", rec.calls)
 		}
 	})
 }

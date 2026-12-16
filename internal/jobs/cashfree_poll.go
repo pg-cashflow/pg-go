@@ -89,6 +89,11 @@ type UnmatchedReceiptRecorder interface {
 	RecordUnmatchedReceipt(ctx context.Context, orderID, cfPaymentID string, matchedPaymentID *uuid.UUID, amountPaise int64, reason string, rawPayload []byte) error
 }
 
+// UnmatchedReceiptCurrencyRecorder preserves actual gateway currency on unmatched receipts.
+type UnmatchedReceiptCurrencyRecorder interface {
+	RecordUnmatchedReceiptWithCurrency(ctx context.Context, orderID, cfPaymentID string, matchedPaymentID *uuid.UUID, amountPaise int64, currency, reason string, rawPayload []byte) error
+}
+
 // RefundOperationLocker abstracts mutual exclusion for refund operations.
 type RefundOperationLocker interface {
 	TryLockRefundOperation(ctx context.Context, refundID uuid.UUID) (acquired bool, unlock func(), err error)
@@ -186,11 +191,15 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 		cfID, bankRef, amount, ok, err := j.Client.FetchSuccessfulPayment(ctx, intent.ProviderOrderID)
 		if err != nil {
 			log.Error("cashfree poll fetch", "order", intent.ProviderOrderID, "err", err)
+			var multiErr *cashfree.AmbiguousMultiCaptureError
+			var currErr *cashfree.NonINRCurrencyError
 			switch {
-			case errors.Is(err, cashfree.ErrAmbiguousMultiCapture):
-				j.recordUnmatched(ctx, log, intent.ProviderOrderID, "multi_capture:"+intent.ProviderOrderID, &intent.ID, intent.AmountPaise, "duplicate_payment")
-			case errors.Is(err, cashfree.ErrNonINRCurrency):
-				j.recordUnmatched(ctx, log, intent.ProviderOrderID, "non_inr:"+intent.ProviderOrderID, &intent.ID, intent.AmountPaise, "amount_mismatch")
+			case errors.As(err, &multiErr):
+				for _, cap := range multiErr.Captures {
+					j.recordUnmatchedWithCurrency(ctx, log, intent.ProviderOrderID, cap.CFPaymentID, &intent.ID, cap.AmountPaise, cap.Currency, "duplicate_payment", "poll_multiple_successful_captures")
+				}
+			case errors.As(err, &currErr):
+				j.recordUnmatchedWithCurrency(ctx, log, intent.ProviderOrderID, currErr.CFPaymentID, &intent.ID, currErr.AmountPaise, currErr.Currency, "amount_mismatch", "poll_non_inr_currency")
 			}
 			continue
 		}
@@ -244,6 +253,10 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 }
 
 func (j *CashfreePollJob) recordUnmatched(ctx context.Context, log *slog.Logger, orderID, cfPaymentID string, intentID *uuid.UUID, amountPaise int64, reason string) {
+	j.recordUnmatchedWithCurrency(ctx, log, orderID, cfPaymentID, intentID, amountPaise, "INR", reason, reason)
+}
+
+func (j *CashfreePollJob) recordUnmatchedWithCurrency(ctx context.Context, log *slog.Logger, orderID, cfPaymentID string, intentID *uuid.UUID, amountPaise int64, currency, reason, detail string) {
 	rec := j.UnmatchedReceipts
 	if rec == nil {
 		if r, ok := j.Refunds.(UnmatchedReceiptRecorder); ok {
@@ -258,10 +271,17 @@ func (j *CashfreePollJob) recordUnmatched(ctx context.Context, log *slog.Logger,
 		"order_id":      orderID,
 		"cf_payment_id": cfPaymentID,
 		"amount_paise":  amountPaise,
-		"reason":        reason,
+		"currency":      currency,
+		"reason":        detail,
 	})
-	if err := rec.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, intentID, amountPaise, reason, raw); err != nil {
-		log.Error("cashfree poll record unmatched receipt failed", "order", orderID, "reason", reason, "err", err)
+	var err error
+	if currRec, ok := rec.(UnmatchedReceiptCurrencyRecorder); ok {
+		err = currRec.RecordUnmatchedReceiptWithCurrency(ctx, orderID, cfPaymentID, intentID, amountPaise, currency, reason, raw)
+	} else {
+		err = rec.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, intentID, amountPaise, reason, raw)
+	}
+	if err != nil {
+		log.Error("cashfree poll record unmatched receipt failed", "order", orderID, "cf_payment_id", cfPaymentID, "reason", reason, "err", err)
 	}
 }
 

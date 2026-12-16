@@ -419,16 +419,26 @@ func (r *PaymentRepo) UpdateWebhookEventStatus(ctx context.Context, id uuid.UUID
 }
 
 func (r *PaymentRepo) RecordUnmatchedReceipt(ctx context.Context, orderID, paymentID string, intentID *uuid.UUID, amountPaise int64, failureReason string, payload []byte) error {
+	return r.RecordUnmatchedReceiptWithCurrency(ctx, orderID, paymentID, intentID, amountPaise, "INR", failureReason, payload)
+}
+
+// RecordUnmatchedReceiptWithCurrency persists an unmatched gateway capture along
+// with its actual reported currency (using "UNKNOWN" if blank rather than defaulting to INR).
+func (r *PaymentRepo) RecordUnmatchedReceiptWithCurrency(ctx context.Context, orderID, paymentID string, intentID *uuid.UUID, amountPaise int64, currency, failureReason string, payload []byte) error {
+	curr := strings.ToUpper(strings.TrimSpace(currency))
+	if curr == "" {
+		curr = "UNKNOWN"
+	}
 	_, err := r.db.Exec(ctx, `
 		INSERT INTO unmatched_gateway_receipts (
 			provider, provider_order_id, provider_payment_id, cf_payment_id,
 			payment_intent_id, due_id, property_id, tenant_id,
-			amount_paise, failure_reason, raw_payload, status, created_at, updated_at
+			amount_paise, currency, failure_reason, raw_payload, status, created_at, updated_at
 		)
 		SELECT
 			'cashfree', $1, $2, $2,
 			pi.id, linked.due_id, pi.property_id, linked.tenant_id,
-			$4, $5, $6, 'held', NOW(), NOW()
+			$4, $5, $6, $7, 'held', NOW(), NOW()
 		FROM (SELECT 1) AS dummy
 		LEFT JOIN LATERAL (
 			SELECT id, due_id, property_id FROM payment_intents
@@ -447,7 +457,7 @@ func (r *PaymentRepo) RecordUnmatchedReceipt(ctx context.Context, orderID, payme
 			LIMIT 1
 		) linked ON true
 		ON CONFLICT (provider, provider_payment_id) DO NOTHING`,
-		orderID, paymentID, intentID, amountPaise, failureReason, payload)
+		orderID, paymentID, intentID, amountPaise, curr, failureReason, payload)
 	return err
 }
 
