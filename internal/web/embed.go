@@ -87,7 +87,7 @@ func Handler() gin.HandlerFunc {
 			}
 
 			// Never fall back to index.html for API routes or non-GET/HEAD methods.
-			if strings.HasPrefix(reqPath, "api/") || reqPath == "api" || (c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead) {
+			if strings.HasPrefix(reqPath, "api/") || reqPath == "api" || strings.HasPrefix(reqPath, "healthz/") || (c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead) {
 				c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 					"error": "route not found",
 					"code":  "route.notFound",
@@ -136,7 +136,7 @@ func Handler() gin.HandlerFunc {
 
 		// Never fall back to index.html for API routes or non-GET/HEAD methods
 		// (redundant guard — kept for clarity since fileExists passed above).
-		if strings.HasPrefix(reqPath, "api/") || reqPath == "api" || (c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead) {
+		if strings.HasPrefix(reqPath, "api/") || reqPath == "api" || strings.HasPrefix(reqPath, "healthz/") || (c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead) {
 			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 				"error": "route not found",
 				"code":  "route.notFound",

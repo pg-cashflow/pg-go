@@ -238,14 +238,22 @@ func TestBatch1_C1003_WorkerHealthRedactsLastErrorPublicly(t *testing.T) {
 		WorkerHealth: reporter,
 	})
 
+	// Public /healthz remains available
+	wHealthz := httptest.NewRecorder()
+	r.ServeHTTP(wHealthz, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if wHealthz.Code != http.StatusOK {
+		t.Fatalf("/healthz: expected 200, got %d", wHealthz.Code)
+	}
+
+	// A-03: Public worker-health endpoints must be removed (404 or 401) and never leak worker names/errors
 	for _, path := range []string{"/healthz/workers", "/api/healthz/workers"} {
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
-		if w.Code != http.StatusServiceUnavailable {
-			t.Fatalf("%s: expected 503 for unhealthy worker, got %d", path, w.Code)
+		if w.Code != http.StatusNotFound && w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: expected 404 or 401, got %d (%s)", path, w.Code, w.Body.String())
 		}
-		if strings.Contains(w.Body.String(), "pgapp_worker") || strings.Contains(w.Body.String(), "last_error") {
-			t.Fatalf("%s: public worker health leaked internal error: %s", path, w.Body.String())
+		if strings.Contains(w.Body.String(), "pgapp_worker") || strings.Contains(w.Body.String(), "last_error") || strings.Contains(w.Body.String(), "billing_cycle") {
+			t.Fatalf("%s: leaked worker diagnostics: %s", path, w.Body.String())
 		}
 	}
 
