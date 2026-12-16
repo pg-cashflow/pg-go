@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -8,8 +9,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/pg-cashflow/pg-go/internal/auth"
+	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
 func TestAuthoritativeAuth_OwnerAndPlatformRoutes(t *testing.T) {
@@ -138,5 +143,154 @@ func TestCalendarICS_RateLimited(t *testing.T) {
 	}
 	if !saw429 {
 		t.Fatal("expected GET /api/owner/calendar.ics to enforce ipRateLimit and return 429 after burst")
+	}
+}
+
+func TestAuthoritativeAuth_ManagerMutatingRoutes(t *testing.T) {
+	fset := token.NewFileSet()
+	mgrFile, err := parser.ParseFile(fset, "router_manager.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse router_manager.go: %v", err)
+	}
+
+	ast.Inspect(mgrFile, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		recv, ok := sel.X.(*ast.Ident)
+		if !ok || recv.Name != "manager" {
+			return true
+		}
+		method := sel.Sel.Name
+		if method != "POST" && method != "PUT" && method != "PATCH" && method != "DELETE" {
+			return true
+		}
+		if len(call.Args) == 0 {
+			return true
+		}
+		if lit, ok := call.Args[0].(*ast.BasicLit); ok {
+			t.Errorf("mutating manager route %s %s must be registered on managerAuth (with RequireAuthoritativeAuth), not manager", method, strings.Trim(lit.Value, `"`))
+		}
+		return true
+	})
+}
+
+type a01MockUserRepo struct {
+	auth.SessionStore
+	user *domain.User
+}
+
+func (m *a01MockUserRepo) GetByID(_ context.Context, id uuid.UUID) (*domain.User, error) {
+	if m.user != nil && m.user.ID == id {
+		cp := *m.user
+		return &cp, nil
+	}
+	return nil, domain.ErrNotFound
+}
+
+type a01MockCapStore struct {
+	ManagerCapabilityStore
+	allowed bool
+}
+
+func (s *a01MockCapStore) HasActive(_ context.Context, _, _ uuid.UUID, _ string) (bool, error) {
+	return s.allowed, nil
+}
+func (s *a01MockCapStore) HasCapability(_ context.Context, _, _ uuid.UUID, _ string) (bool, error) {
+	return s.allowed, nil
+}
+func (s *a01MockCapStore) HasAnyCapability(_ context.Context, _, _ uuid.UUID, _ ...string) (bool, error) {
+	return s.allowed, nil
+}
+func (s *a01MockCapStore) GetManagerCapabilities(_ context.Context, _, _ uuid.UUID) ([]string, error) {
+	if s.allowed {
+		return []string{"attendance.mark", "inspections.write", "meters.write", "complaints.respond"}, nil
+	}
+	return nil, nil
+}
+func (s *a01MockCapStore) ListActive(_ context.Context, _, _ uuid.UUID) ([]string, error) {
+	if s.allowed {
+		return []string{"attendance.mark"}, nil
+	}
+	return nil, nil
+}
+
+func TestManagerAuthoritativeAuth_DeactivatedManagerAndRevokedCapability(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("AUTH_CACHE_MODE", "local")
+
+	secret := "test-secret-key-with-sufficient-length-32"
+	propID := uuid.New()
+	mgrID := uuid.New()
+	mgr := &domain.User{
+		ID:           mgrID,
+		Role:         domain.RoleManager,
+		PropertyID:   &propID,
+		TokenVersion: 1,
+	}
+	tok, err := auth.IssueAccessToken(secret, mgr)
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+
+	userRepo := &a01MockUserRepo{user: mgr}
+	capStore := &a01MockCapStore{allowed: true}
+	r := NewRouter(Deps{
+		JWTSecret:       secret,
+		AuthUserRepo:    userRepo,
+		CapabilityStore: capStore,
+	})
+
+	// 1. Warm the local auth cache with a read-only GET
+	wGet := httptest.NewRecorder()
+	reqGet := httptest.NewRequest(http.MethodGet, "/api/manager/me/capabilities", nil)
+	reqGet.Header.Set("Authorization", "Bearer "+tok)
+	r.ServeHTTP(wGet, reqGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("warm cache GET /api/manager/me/capabilities: expected 200, got %d (%s)", wGet.Code, wGet.Body.String())
+	}
+
+	// 2. Deactivate manager in DB (cache still warm for 30s)
+	now := time.Now().UTC()
+	userRepo.user.DisabledAt = &now
+
+	eightRoutes := []string{
+		"/api/manager/attendance/daily",
+		"/api/manager/inspections",
+		"/api/manager/inspections/items/" + uuid.New().String() + "/resolve",
+		"/api/manager/violations",
+		"/api/manager/meter-readings",
+		"/api/manager/hazards/" + uuid.New().String() + "/resolve",
+		"/api/manager/complaints/" + uuid.New().String() + "/resolve",
+		"/api/manager/vendor-inspections",
+	}
+	for _, p := range eightRoutes {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized && w.Code != http.StatusForbidden {
+			t.Errorf("deactivated manager POST %s: expected 401 or 403, got %d (%s)", p, w.Code, w.Body.String())
+		}
+	}
+
+	// 3. Re-enable manager, revoke capabilities -> must return 403
+	userRepo.user.DisabledAt = nil
+	capStore.allowed = false
+	for _, p := range eightRoutes {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Errorf("revoked capability POST %s: expected 403, got %d (%s)", p, w.Code, w.Body.String())
+		}
 	}
 }
