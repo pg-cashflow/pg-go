@@ -306,3 +306,24 @@ func TestRequireFreshCapability_ExplicitBypass(t *testing.T) {
 		t.Fatalf("request 2 did not perform fresh check, count=%d", checker.count.Load())
 	}
 }
+
+func TestRequireCapability_NilCheckerReturns503(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	propID := uuid.New()
+	userID := uuid.New()
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set(ContextClaimsKey, &Claims{UserID: userID, Role: domain.RoleManager, PropertyID: &propID})
+		c.Next()
+	})
+	r.GET("/protected", RequireCapability("inspections.write", nil), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/protected", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when capability checker is nil for manager, got %d (%s)", w.Code, w.Body.String())
+	}
+}

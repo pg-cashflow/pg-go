@@ -281,7 +281,7 @@ type SlotInviteService interface {
 	Revoke(ctx context.Context, propertyID, inviteID, actor uuid.UUID) (*domain.SlotInvite, error)
 }
 
-// ManagerCapabilityStore reads and writes ADR-032 grants. Nil skips enforcement on reads.
+// ManagerCapabilityStore reads and writes ADR-032 grants. Nil checker fails closed (503) for managers.
 type ManagerCapabilityStore interface {
 	HasActive(ctx context.Context, propertyID, userID uuid.UUID, capability string) (bool, error)
 	ListActive(ctx context.Context, propertyID, userID uuid.UUID) ([]string, error)

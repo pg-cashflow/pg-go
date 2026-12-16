@@ -134,7 +134,7 @@ type Deps struct {
 
 	BankTxnRepo BankTransactionStore
 	// CapabilityStore enforces ADR-032 grants on /manager routes.
-	// Nil skips enforcement so tests that do not set a store keep prior behavior.
+	// Fails closed with HTTP 503 for manager callers when nil.
 	CapabilityStore ManagerCapabilityStore
 	BankAccountRepo BankAccountStore
 
