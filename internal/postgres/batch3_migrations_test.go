@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,7 +126,11 @@ func TestBatch3_Live_C604_RefundLockOrderNoDeadlock(t *testing.T) {
 	receiptID := uuid.New()
 	orderID := "ord_c604_" + refundID.String()[:8]
 
-	_, err := pool.Exec(ctx, `INSERT INTO properties (id, name, address) VALUES ($1, 'C604 Test Prop', 'Test Addr')`, propID)
+	tenantID := uuid.New()
+	dueID := uuid.New()
+	paymentID := uuid.New()
+
+	_, err := pool.Exec(ctx, `INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code) VALUES ($1, 'C604 Test Prop', 'Test Addr', '+919000000604', 'c604@upi', 'C604 Owner', 'c604@test.com', $2)`, propID, "C604"+propID.String()[:4])
 	if err != nil {
 		t.Fatalf("seed property: %v", err)
 	}
@@ -134,20 +139,35 @@ func TestBatch3_Live_C604_RefundLockOrderNoDeadlock(t *testing.T) {
 		defer cleanCancel()
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM unmatched_gateway_receipts WHERE id = $1`, receiptID)
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM gateway_refunds WHERE id = $1`, refundID)
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM payments WHERE id = $1`, paymentID)
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM dues WHERE id = $1`, dueID)
+		_, _ = pool.Exec(cleanCtx, `DELETE FROM tenants WHERE id = $1`, tenantID)
 		_, _ = pool.Exec(cleanCtx, `DELETE FROM properties WHERE id = $1`, propID)
 	})
 
+	tPhone := fmt.Sprintf("+919%09d", time.Now().UnixNano()%1000000000)
+	if _, err := pool.Exec(ctx, `INSERT INTO tenants (id, property_id, name, phone, rent_amount, status) VALUES ($1, $2, 'C604 Tenant', $3, 10000, 'active')`, tenantID, propID, tPhone); err != nil {
+		t.Fatalf("seed tenant: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO dues (id, property_id, tenant_id, due_code, kind, amount, original_amount, period_start, period_end, due_date, status) VALUES ($1, $2, $3, $4, 'rent', 10000, 10000, '2026-12-01', '2026-12-31', '2026-12-05', 'paid')`, dueID, propID, tenantID, "C6"+dueID.String()[:6]); err != nil {
+		t.Fatalf("seed due: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO payments (id, due_id, tenant_id, property_id, amount, provider, provider_payment_id, cf_payment_id, matched_by, is_unapplied) VALUES ($1, NULL, $2, $3, 10000, 'cashfree', $4, $4, 'cashfree', true)`, paymentID, tenantID, propID, "cfp-"+paymentID.String()[:8]); err != nil {
+		t.Fatalf("seed payment: %v", err)
+	}
+
+	rfID := "rf_" + refundID.String()[:8]
 	_, err = pool.Exec(ctx, `
-		INSERT INTO gateway_refunds (id, property_id, provider, cf_order_id, cf_refund_id, refund_amount_paise, status, source)
-		VALUES ($1, $2, 'cashfree', $3, $4, 10000, 'pending', 'owner')
-	`, refundID, propID, orderID, "rf_"+refundID.String()[:8])
+		INSERT INTO gateway_refunds (id, payment_id, property_id, provider, provider_refund_id, cf_refund_id, amount_paise, status, reason, source)
+		VALUES ($1, $2, $3, 'cashfree', $4, $4, 10000, 'pending', 'test_c604', 'system')
+	`, refundID, paymentID, propID, rfID)
 	if err != nil {
 		t.Fatalf("seed gateway_refunds: %v", err)
 	}
 
 	_, err = pool.Exec(ctx, `
-		INSERT INTO unmatched_gateway_receipts (id, property_id, provider, provider_order_id, provider_payment_id, amount_paise, reason, status, resolution_refund_id)
-		VALUES ($1, $2, 'cashfree', $3, $4, 10000, 'test_c604', 'resolving', $5)
+		INSERT INTO unmatched_gateway_receipts (id, property_id, provider, provider_order_id, provider_payment_id, cf_payment_id, amount_paise, failure_reason, raw_payload, status, resolution_refund_id)
+		VALUES ($1, $2, 'cashfree', $3, $4, $4, 10000, 'amount_mismatch', '{}'::jsonb, 'resolving', $5)
 	`, receiptID, propID, orderID, "pay_"+receiptID.String()[:8], refundID)
 	if err != nil {
 		t.Fatalf("seed unmatched_gateway_receipts: %v", err)

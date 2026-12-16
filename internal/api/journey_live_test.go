@@ -284,6 +284,10 @@ func TestJourney_OwnerTenantDueCheckoutWebhookLedgerVacate(t *testing.T) {
 		ownerID, ownerPhone, propID); err != nil {
 		t.Fatalf("seed owner user: %v", err)
 	}
+	if _, err := h.pool.Exec(ctx, `INSERT INTO property_owners (property_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+		propID, ownerID); err != nil {
+		t.Fatalf("seed property_owners: %v", err)
+	}
 	owner := &domain.User{ID: ownerID, Role: domain.RoleOwner, Phone: ownerPhone, PropertyID: &propID}
 	ownerTok, err := auth.IssueToken(h.secret, owner)
 	if err != nil {

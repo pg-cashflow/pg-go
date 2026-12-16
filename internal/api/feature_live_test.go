@@ -54,6 +54,7 @@ func seedLiveTenantFixture(t *testing.T, h *liveHarness, dueAmount int64) *liveT
 		VALUES ($1, 'Feature Live PG', '2 Test Rd', $2, 'feat@upi', 'Feature Owner', 'owner@feature.test', $3)`,
 		propID, ownerPhone, uuid.New().String()[:8])
 	mustExec(`INSERT INTO users (id, phone, role, property_id) VALUES ($1, $2, 'owner', $3)`, ownerID, ownerPhone, propID)
+	mustExec(`INSERT INTO property_owners (property_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, propID, ownerID)
 	mustExec(`INSERT INTO tenants (id, property_id, name, phone, room_number, rent_amount, due_day, status)
 		VALUES ($1, $2, 'Feature Tenant', $3, '202', $4, 5, 'active')`, tenantID, propID, tenantPhone, dueAmount)
 	mustExec(`INSERT INTO users (id, phone, role, property_id, tenant_id) VALUES ($1, $2, 'tenant', $3, $4)`,

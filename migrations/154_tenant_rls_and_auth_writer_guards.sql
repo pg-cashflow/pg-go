@@ -21,7 +21,6 @@ DECLARE
     target_tables TEXT[] := ARRAY[
         'dues',
         'payments',
-        'payment_intents',
         'kyc_consent',
         'kyc_verification',
         'tenant_streaks',
@@ -47,6 +46,28 @@ BEGIN
             );
         END IF;
     END LOOP;
+
+    -- payment_intents has due_id rather than tenant_id; enforce tenant scope via dues.tenant_id.
+    IF to_regclass('public.payment_intents') IS NOT NULL THEN
+        DROP POLICY IF EXISTS payment_intents_tenant_scope_restrictive ON payment_intents;
+        CREATE POLICY payment_intents_tenant_scope_restrictive ON payment_intents AS RESTRICTIVE FOR ALL TO pgapp_app
+        USING (
+            COALESCE(current_setting('app.current_role', true), '') <> 'tenant'
+            OR EXISTS (
+                SELECT 1 FROM public.dues d
+                WHERE d.id = payment_intents.due_id
+                  AND d.tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid
+            )
+        )
+        WITH CHECK (
+            COALESCE(current_setting('app.current_role', true), '') <> 'tenant'
+            OR EXISTS (
+                SELECT 1 FROM public.dues d
+                WHERE d.id = payment_intents.due_id
+                  AND d.tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid
+            )
+        );
+    END IF;
 END $$;
 
 -- ── 2. Constrain SECURITY DEFINER auth_writer functions ──────────────────────

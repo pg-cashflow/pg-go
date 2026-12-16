@@ -59,9 +59,15 @@ func TestAuthAuditEventsAppInsertOnlyAndAppendOnly(t *testing.T) {
 		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_app"); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(ctx, "SAVEPOINT sp_upd"); err != nil {
+			return err
+		}
 		_, updErr := tx.Exec(ctx, `UPDATE auth_audit_events SET outcome = 'failure' WHERE id = $1`, eventID)
 		if updErr == nil {
 			return fmt.Errorf("expected UPDATE on auth_audit_events to fail for pgapp_app")
+		}
+		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_upd"); err != nil {
+			return err
 		}
 		return nil
 	})
@@ -73,9 +79,15 @@ func TestAuthAuditEventsAppInsertOnlyAndAppendOnly(t *testing.T) {
 		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_app"); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(ctx, "SAVEPOINT sp_del"); err != nil {
+			return err
+		}
 		_, delErr := tx.Exec(ctx, `DELETE FROM auth_audit_events WHERE id = $1`, eventID)
 		if delErr == nil {
 			return fmt.Errorf("expected DELETE on auth_audit_events to fail for pgapp_app")
+		}
+		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_del"); err != nil {
+			return err
 		}
 		return nil
 	})
@@ -88,10 +100,16 @@ func TestAuthAuditEventsAppInsertOnlyAndAppendOnly(t *testing.T) {
 		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_app"); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(ctx, "SAVEPOINT sp_sel"); err != nil {
+			return err
+		}
 		var cnt int
 		selErr := tx.QueryRow(ctx, `SELECT COUNT(*) FROM auth_audit_events`).Scan(&cnt)
 		if selErr == nil {
 			return fmt.Errorf("expected SELECT on auth_audit_events to be denied for pgapp_app")
+		}
+		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_sel"); err != nil {
+			return err
 		}
 		return nil
 	})
@@ -181,9 +199,15 @@ func TestLiveUsers_ForceRLSAndAuthLookupIsolation(t *testing.T) {
 			return fmt.Errorf("expected userA %s, got %s", userA, gotID)
 		}
 		// Cross-property INSERT must fail WITH CHECK.
+		if _, err := tx.Exec(ctx, "SAVEPOINT sp_ins"); err != nil {
+			return err
+		}
 		_, insErr := tx.Exec(ctx, `INSERT INTO users (id, phone, role, property_id) VALUES ($1, '+919777700099', 'tenant', $2)`, uuid.New(), propB)
 		if insErr == nil {
 			return fmt.Errorf("expected cross-property INSERT on users to fail")
+		}
+		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_ins"); err != nil {
+			return err
 		}
 		return nil
 	})

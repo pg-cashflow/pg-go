@@ -20,7 +20,7 @@ func TestLiveIDOR_RLSIsolationAndForceRLS(t *testing.T) {
 	defer cancel()
 
 	// 1. Verify FORCE ROW LEVEL SECURITY on core property-scoped tables.
-	tables := []string{"tenants", "dues", "payments", "expenses", "manager_capabilities", "kyc_documents"}
+	tables := []string{"tenants", "dues", "payments", "expenses", "manager_capabilities", "kyc_verification"}
 	for _, tbl := range tables {
 		var rlsEnabled, forceRLS bool
 		err := pool.QueryRow(ctx, `

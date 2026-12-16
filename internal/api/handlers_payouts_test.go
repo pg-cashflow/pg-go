@@ -104,6 +104,9 @@ func TestLivePayoutsAndDeparturesHTTPFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("insert user: %v", err)
 	}
+	if _, err := pool.Exec(ctx, `INSERT INTO property_owners (property_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, propID, ownerID); err != nil {
+		t.Fatalf("insert property_owner: %v", err)
+	}
 	defer func() {
 		_, _ = pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, ownerID)
 	}()
@@ -839,7 +842,7 @@ func TestLivePayoutsAndDeparturesHTTPFlow(t *testing.T) {
 	// 12. Cash Disbursal Rejection on Payout-Mode Departure:
 	t.Run("POST /owner/departures/:id/disburse-cash rejects payout-mode departure", func(t *testing.T) {
 		_, _ = pool.Exec(ctx, "DELETE FROM otp_requests WHERE phone = $1", ownerPhone)
-		if err := authSvc.RequestStepUpOTP(ctx, ownerPhone, "payout_approval", nil); err != nil {
+		if err := authSvc.RequestStepUpOTP(ctx, ownerPhone, fmt.Sprintf("disburse_departure_cash:%s", depID.String()), nil); err != nil {
 			t.Fatalf("request step up otp 12: %v", err)
 		}
 		smsMsg := mockSMS.sent[len(mockSMS.sent)-1]
@@ -965,7 +968,7 @@ func TestLivePayoutsAndDeparturesHTTPFlow(t *testing.T) {
 
 		// Step E: Disburse cash with valid receipt_ref -> 200 OK
 		_, _ = pool.Exec(ctx, "DELETE FROM otp_requests WHERE phone = $1", ownerPhone)
-		if err := authSvc.RequestStepUpOTP(ctx, ownerPhone, "payout_approval", nil); err != nil {
+		if err := authSvc.RequestStepUpOTP(ctx, ownerPhone, fmt.Sprintf("disburse_departure_cash:%s", depID2.String()), nil); err != nil {
 			t.Fatalf("request step up otp E: %v", err)
 		}
 		smsMsgE := mockSMS.sent[len(mockSMS.sent)-1]
@@ -1002,7 +1005,7 @@ func TestLivePayoutsAndDeparturesHTTPFlow(t *testing.T) {
 
 		// Step F: Duplicate cash disbursal -> 400 Bad Request
 		_, _ = pool.Exec(ctx, "DELETE FROM otp_requests WHERE phone = $1", ownerPhone)
-		if err := authSvc.RequestStepUpOTP(ctx, ownerPhone, "payout_approval", nil); err != nil {
+		if err := authSvc.RequestStepUpOTP(ctx, ownerPhone, fmt.Sprintf("disburse_departure_cash:%s", depID2.String()), nil); err != nil {
 			t.Fatalf("request step up otp F: %v", err)
 		}
 		smsMsgF := mockSMS.sent[len(mockSMS.sent)-1]

@@ -23,6 +23,7 @@ if (-not $env:JWT_SECRET) { $env:JWT_SECRET = "ci_test_jwt_secret_must_be_32_cha
 if (-not $env:OTP_HMAC_SECRET) { $env:OTP_HMAC_SECRET = "ci_test_otp_hmac_secret_32_chars_long!!" }
 if (-not $env:MAGIC_LINK_HMAC_SECRET) { $env:MAGIC_LINK_HMAC_SECRET = "ci_test_magic_link_secret_32_chars!" }
 if (-not $env:KYC_IDENTITY_SECRET) { $env:KYC_IDENTITY_SECRET = "ci_test_kyc_identity_secret_32_chars!" }
+if (-not $env:KYC_DOC_CRYPTO_KEY) { $env:KYC_DOC_CRYPTO_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
 if (-not $env:PAYOUT_CHECKSUM_SECRET) { $env:PAYOUT_CHECKSUM_SECRET = "ci_test_payout_checksum_secret_32_chars!" }
 
 if ($useDocker) {

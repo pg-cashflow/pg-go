@@ -30,28 +30,27 @@ func TestSamePropertyTenantIsolationLive(t *testing.T) {
 	dueBID := uuid.New()
 
 	// Seed test fixtures as superuser/maint, then clean up.
-	_, err := pool.Exec(ctx, `
-		INSERT INTO properties (id, name, owner_phone) VALUES ($1, 'Tenant RLS Prop', '+919000009901');
-		INSERT INTO users (id, phone, role, property_id) VALUES ($2, '+919000009901', 'owner', $1);
-		INSERT INTO property_owners (property_id, user_id) VALUES ($1, $2);
-		INSERT INTO tenants (id, property_id, name, phone, status) VALUES
-			($3, $1, 'Tenant A', '+919000009902', 'active'),
-			($4, $1, 'Tenant B', '+919000009903', 'active');
-		INSERT INTO dues (id, property_id, tenant_id, amount_paise, month, status) VALUES
-			($5, $1, $3, 500000, '2026-12', 'pending'),
-			($6, $1, $4, 600000, '2026-12', 'pending');
-	`, propID, ownerID, tenantAID, tenantBID, dueAID, dueBID)
-	if err != nil {
-		t.Fatalf("seed fixtures: %v", err)
+	seedStmts := []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO properties (id, name, owner_phone, upi_vpa, owner_name, owner_email, invite_code) VALUES ($1, 'Tenant RLS Prop', '+919000009901', 'trls@upi', 'TRLS Owner', 'trls@test.com', $2)`, []any{propID, "TRLS" + propID.String()[:4]}},
+		{`INSERT INTO users (id, phone, role, property_id) VALUES ($1, '+919000009901', 'owner', $2)`, []any{ownerID, propID}},
+		{`INSERT INTO property_owners (property_id, user_id) VALUES ($1, $2)`, []any{propID, ownerID}},
+		{`INSERT INTO tenants (id, property_id, name, phone, rent_amount, status) VALUES ($1, $2, 'Tenant A', '+919000009902', 500000, 'active'), ($3, $2, 'Tenant B', '+919000009903', 600000, 'active')`, []any{tenantAID, propID, tenantBID}},
+		{`INSERT INTO dues (id, property_id, tenant_id, due_code, kind, amount, original_amount, period_start, period_end, due_date, status) VALUES ($1, $2, $3, $4, 'rent', 500000, 500000, '2026-12-01', '2026-12-31', '2026-12-05', 'pending'), ($5, $2, $6, $7, 'rent', 600000, 600000, '2026-12-01', '2026-12-31', '2026-12-05', 'pending')`, []any{dueAID, propID, tenantAID, "D" + dueAID.String()[:7], dueBID, tenantBID, "D" + dueBID.String()[:7]}},
+	}
+	for _, s := range seedStmts {
+		if _, err := pool.Exec(ctx, s.sql, s.args...); err != nil {
+			t.Fatalf("seed fixtures: %v", err)
+		}
 	}
 	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `
-			DELETE FROM dues WHERE id IN ($1, $2);
-			DELETE FROM tenants WHERE id IN ($3, $4);
-			DELETE FROM property_owners WHERE property_id = $5;
-			DELETE FROM users WHERE id = $6;
-			DELETE FROM properties WHERE id = $5;
-		`, dueAID, dueBID, tenantAID, tenantBID, propID, ownerID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM dues WHERE id IN ($1, $2)`, dueAID, dueBID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM tenants WHERE id IN ($1, $2)`, tenantAID, tenantBID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM property_owners WHERE property_id = $1`, propID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, ownerID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM properties WHERE id = $1`, propID)
 	})
 
 	scoped := NewScopedDB(pool)
@@ -138,29 +137,24 @@ func TestChunk2UsersRLSAndAuthGuardsLive(t *testing.T) {
 	tenantAID := uuid.New()
 	tenantBID := uuid.New()
 
-	_, err := pool.Exec(ctx, `
-		INSERT INTO properties (id, name, owner_phone) VALUES
-			($1, 'C2 RLS Prop', '+919000008801'),
-			($2, 'C2 Other Prop', '+919000008899');
-		INSERT INTO tenants (id, property_id, name, phone, status) VALUES
-			($3, $1, 'Tenant A', '+919000008803', 'active'),
-			($4, $1, 'Tenant B', '+919000008804', 'active');
-		INSERT INTO users (id, phone, role, property_id, tenant_id) VALUES
-			($5, '+919000008801', 'owner', $1, NULL),
-			($6, '+919000008802', 'manager', $1, NULL),
-			($7, '+919000008803', 'tenant', $1, $3),
-			($8, '+919000008804', 'tenant', $1, $4);
-	`, propID, otherPropID, tenantAID, tenantBID, ownerID, managerID, tenantAUserID, tenantBUserID)
-	if err != nil {
-		t.Fatalf("seed fixtures: %v", err)
+	seedStmts := []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO properties (id, name, owner_phone, upi_vpa, owner_name, owner_email, invite_code) VALUES ($1, 'C2 RLS Prop', '+919000008801', 'c2a@upi', 'C2 Owner A', 'c2a@test.com', $2), ($3, 'C2 Other Prop', '+919000008899', 'c2b@upi', 'C2 Owner B', 'c2b@test.com', $4)`, []any{propID, "C2A" + propID.String()[:4], otherPropID, "C2B" + otherPropID.String()[:4]}},
+		{`INSERT INTO tenants (id, property_id, name, phone, rent_amount, status) VALUES ($1, $2, 'Tenant A', '+919000008803', 500000, 'active'), ($3, $2, 'Tenant B', '+919000008804', 500000, 'active')`, []any{tenantAID, propID, tenantBID}},
+		{`INSERT INTO users (id, phone, role, property_id, tenant_id) VALUES ($1, '+919000008801', 'owner', $2, NULL), ($3, '+919000008802', 'manager', $2, NULL), ($4, '+919000008803', 'tenant', $2, $5), ($6, '+919000008804', 'tenant', $2, $7)`, []any{ownerID, propID, managerID, tenantAUserID, tenantAID, tenantBUserID, tenantBID}},
+	}
+	for _, s := range seedStmts {
+		if _, err := pool.Exec(ctx, s.sql, s.args...); err != nil {
+			t.Fatalf("seed fixtures: %v", err)
+		}
 	}
 	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `
-			DELETE FROM refresh_tokens WHERE user_id IN ($1, $2, $3, $4);
-			DELETE FROM users WHERE property_id IN ($5, $6);
-			DELETE FROM tenants WHERE id IN ($7, $8);
-			DELETE FROM properties WHERE id IN ($5, $6);
-		`, ownerID, managerID, tenantAUserID, tenantBUserID, propID, otherPropID, tenantAID, tenantBID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM refresh_tokens WHERE user_id IN ($1, $2, $3, $4)`, ownerID, managerID, tenantAUserID, tenantBUserID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE property_id IN ($1, $2)`, propID, otherPropID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM tenants WHERE id IN ($1, $2)`, tenantAID, tenantBID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM properties WHERE id IN ($1, $2)`, propID, otherPropID)
 	})
 
 	scoped := NewScopedDB(pool)
@@ -236,11 +230,23 @@ func TestChunk2UsersRLSAndAuthGuardsLive(t *testing.T) {
 		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_app"); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(ctx, "SAVEPOINT sp_c1"); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `SELECT auth_create_user('+919000008817', '', 'owner', NULL, $1, '', NOW(), NULL, NULL, 'custom')`, propID); err == nil {
 			t.Fatal("C2-02: expected null-actor pgapp_app auth_create_user to be rejected")
 		}
+		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_c1"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, "SAVEPOINT sp_c2"); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `SELECT auth_preauth_create_user('+919000008818', '', 'owner', NULL, $1, '', NOW(), NULL, NULL, 'custom')`, propID); err == nil {
 			t.Fatal("C2-02: expected pgapp_app calling auth_preauth_create_user to be rejected")
+		}
+		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_c2"); err != nil {
+			return err
 		}
 		return nil
 	})
@@ -271,8 +277,14 @@ func TestChunk2UsersRLSAndAuthGuardsLive(t *testing.T) {
 		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_maint"); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(ctx, "SAVEPOINT sp_role"); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE users SET role = 'owner' WHERE id = $1`, tenantAUserID); err == nil {
 			t.Fatal("C2-04: expected direct UPDATE users.role by pgapp_maint to be rejected")
+		}
+		if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_role"); err != nil {
+			return err
 		}
 		return nil
 	})

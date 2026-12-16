@@ -341,6 +341,7 @@ func TestGate12_ServerGracefulShutdown(t *testing.T) {
 		"PORT="+testPort,
 		"DATABASE_URL="+cfg.DatabaseURL,
 		"DATABASE_MAINT_URL="+cfg.DatabaseMaintURL,
+		"KYC_DOC_CRYPTO_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	)
 
 	if err := cmd.Start(); err != nil {
