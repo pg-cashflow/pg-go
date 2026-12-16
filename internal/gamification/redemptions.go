@@ -140,7 +140,7 @@ func (s *Service) RedeemReward(ctx context.Context, tenantID uuid.UUID, rewardID
 		RefID:      &refID,
 		ExpiresAt:  nil, // Permanent deduction
 	}
-	if err := s.store.InsertLedgerEntryTx(ctx, tx, ledgerEntry); err != nil {
+	if _, err := s.store.InsertLedgerEntryTx(ctx, tx, ledgerEntry); err != nil {
 		return nil, err
 	}
 

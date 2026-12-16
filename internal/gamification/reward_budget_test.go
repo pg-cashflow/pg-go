@@ -107,13 +107,15 @@ func TestAwardPoints_RentRollBudgetCap(t *testing.T) {
 	mem.settings.RewardBudgetCeilingBasisPoints = 200
 	mem.settings.PointValuePaise = 100
 
+	testAdultMaj := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	tenants := &mockTenantReader{
 		tenants: map[uuid.UUID]*domain.Tenant{
 			tenantID: {
-				ID:         tenantID,
-				PropertyID: propID,
-				Status:     domain.TenantStatusActive,
-				RentAmount: 550000,
+				ID:           tenantID,
+				PropertyID:   propID,
+				Status:       domain.TenantStatusActive,
+				RentAmount:   550000,
+				MajorityDate: &testAdultMaj,
 			},
 		},
 	}
@@ -166,13 +168,15 @@ func TestAwardPoints_EarnCap100(t *testing.T) {
 	mem.settings.PropertyID = propID
 	mem.settings.EarnCapPerTenant = 100 // Lowered from 200 to 100 points
 
+	testAdultMaj := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	tenants := &mockTenantReader{
 		tenants: map[uuid.UUID]*domain.Tenant{
 			tenantID: {
-				ID:         tenantID,
-				PropertyID: propID,
-				Status:     domain.TenantStatusActive,
-				RentAmount: 550000,
+				ID:           tenantID,
+				PropertyID:   propID,
+				Status:       domain.TenantStatusActive,
+				RentAmount:   550000,
+				MajorityDate: &testAdultMaj,
 			},
 		},
 	}
@@ -211,12 +215,14 @@ func TestAwardPoints_FailClosedOnInvalidPointValue(t *testing.T) {
 	mem.settings.PropertyID = propID
 	mem.settings.PointValuePaise = 0 // Bad configuration: 0 paise per point
 
+	testAdultMaj := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	tenants := &mockTenantReader{
 		tenants: map[uuid.UUID]*domain.Tenant{
 			tenantID: {
-				ID:         tenantID,
-				PropertyID: propID,
-				Status:     domain.TenantStatusActive,
+				ID:           tenantID,
+				PropertyID:   propID,
+				Status:       domain.TenantStatusActive,
+				MajorityDate: &testAdultMaj,
 			},
 		},
 	}
@@ -241,12 +247,14 @@ func TestAwardPoints_CustomPropertyBudget(t *testing.T) {
 	mem.settings.RewardBudgetCeilingBasisPoints = 120 // 1.2% ceiling = Rs 6,600
 	mem.settings.PointValuePaise = 100
 
+	testAdultMaj := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	tenants := &mockTenantReader{
 		tenants: map[uuid.UUID]*domain.Tenant{
 			tenantID: {
-				ID:         tenantID,
-				PropertyID: propID,
-				Status:     domain.TenantStatusActive,
+				ID:           tenantID,
+				PropertyID:   propID,
+				Status:       domain.TenantStatusActive,
+				MajorityDate: &testAdultMaj,
 			},
 		},
 	}
@@ -289,6 +297,7 @@ func TestAwardPoints_ConcurrentBudgetNoOvershoot(t *testing.T) {
 	mem.settings.EarnCapPerTenant = 100
 	mem.delayQuery = 5 * time.Millisecond
 
+	testAdultMaj := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	tenantsMap := make(map[uuid.UUID]*domain.Tenant)
 	concurrency := 20
 	tenantIDs := make([]uuid.UUID, concurrency)
@@ -296,10 +305,11 @@ func TestAwardPoints_ConcurrentBudgetNoOvershoot(t *testing.T) {
 		tid := uuid.New()
 		tenantIDs[i] = tid
 		tenantsMap[tid] = &domain.Tenant{
-			ID:         tid,
-			PropertyID: propID,
-			Status:     domain.TenantStatusActive,
-			RentAmount: 550000,
+			ID:           tid,
+			PropertyID:   propID,
+			Status:       domain.TenantStatusActive,
+			RentAmount:   550000,
+			MajorityDate: &testAdultMaj,
 		}
 	}
 	tenants := &mockTenantReader{tenants: tenantsMap}

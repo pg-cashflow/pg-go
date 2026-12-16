@@ -122,7 +122,7 @@ func (s *Service) ReportHazard(ctx context.Context, tenantID uuid.UUID, category
 	return h, nil
 }
 
-// ResolveHazard marks a hazard resolved and awards HAZARD_REPORT (25 points) to the anonymous reporter.
+// ResolveHazard marks a hazard resolved/rejected and runs crash-safe transactional reward processing.
 func (s *Service) ResolveHazard(ctx context.Context, propertyID uuid.UUID, hazardID uuid.UUID, resolvedBy uuid.UUID, status string) error {
 	if status != "resolved" && status != "rejected" {
 		return errors.New("hazard resolution status must be 'resolved' or 'rejected'")
@@ -138,34 +138,103 @@ func (s *Service) ResolveHazard(ctx context.Context, propertyID uuid.UUID, hazar
 	err = s.store.ResolveHazard(ctx, propertyID, hazardID, resolvedBy, status)
 	switch {
 	case err == nil:
-		_ = s.pub.Publish(ctx, domain.Event{
-			PropertyID: h.PropertyID,
-			EventType:  domain.EvtHazardResolved,
-			OccurredAt: s.now().UTC(),
-		})
-	case errors.Is(err, domain.ErrHazardAlreadyResolved) && status == "resolved" && h.Status == "resolved" && !h.PointsAwarded:
-		// Hazard already transitioned on an earlier attempt whose reward failed;
-		// allow retrying AwardPoints without overwriting resolution or re-publishing.
+		if status == "resolved" {
+			_ = s.pub.Publish(ctx, domain.Event{
+				TenantID:   &h.ReportedByTenantID,
+				PropertyID: h.PropertyID,
+				EventType:  domain.EvtHazardResolved,
+				OccurredAt: s.now().UTC(),
+			})
+		}
+	case errors.Is(err, domain.ErrHazardAlreadyResolved) && status == "resolved" && h.Status == "resolved" && (h.RewardStatus == "" || h.RewardStatus == domain.HazardRewardPending || h.RewardStatus == domain.HazardRewardHeldAgeVerification) && !h.PointsAwarded:
+		// Hazard already transitioned on an earlier attempt whose reward failed or was held;
+		// allow retrying Transaction B without overwriting resolution or re-publishing.
 	default:
 		return err
 	}
 
-	// If resolved and points not already awarded, award 25 points to reporter
-	// and persist points_awarded=true only after AwardPoints succeeds.
-	if status == "resolved" && !h.PointsAwarded {
-		refType := "hazard"
-		refID := h.ID.String()
-		if _, awardErr := s.AwardPoints(ctx, h.ReportedByTenantID, "HAZARD_REPORT", &refType, &refID, &resolvedBy); awardErr != nil {
-			return fmt.Errorf("hazard resolved but reward award failed: %w", awardErr)
+	if status == "resolved" {
+		return s.processHazardReward(ctx, propertyID, hazardID, &resolvedBy)
+	}
+	return nil
+}
+
+// RetryHeldHazardReward re-evaluates a previously held hazard reward (e.g. after age verification completes).
+func (s *Service) RetryHeldHazardReward(ctx context.Context, propertyID uuid.UUID, hazardID uuid.UUID) error {
+	return s.processHazardReward(ctx, propertyID, hazardID, nil)
+}
+
+func (s *Service) processHazardReward(ctx context.Context, propertyID, hazardID uuid.UUID, resolvedBy *uuid.UUID) error {
+	tx, err := s.store.BeginTx(ctx)
+	if err != nil {
+		return err
+	}
+	if tx != nil {
+		defer func() { _ = tx.Rollback(ctx) }()
+	}
+
+	h, err := s.store.GetHazardByIDForUpdateTx(ctx, tx, propertyID, hazardID)
+	if err != nil {
+		return err
+	}
+	if h.Status != "resolved" {
+		return nil
+	}
+	// Terminal states: already awarded or permanently skipped.
+	if h.PointsAwarded || h.RewardStatus == domain.HazardRewardAwarded ||
+		h.RewardStatus == domain.HazardRewardSkippedMinor ||
+		h.RewardStatus == domain.HazardRewardSkippedOptOut ||
+		h.RewardStatus == domain.HazardRewardSkippedRejected {
+		return nil
+	}
+
+	tenant, err := s.tenants.GetByID(ctx, h.ReportedByTenantID)
+	if err != nil {
+		return fmt.Errorf("hazard resolved but tenant lookup failed: %w", err)
+	}
+
+	// Evaluate DPDP eligibility at hazard creation date so actions performed while minor are not retroactively rewarded.
+	var outcome domain.HazardRewardStatus
+	switch {
+	case tenant.IsGamificationDisabled:
+		outcome = domain.HazardRewardSkippedOptOut
+	case tenant.AgeStatus(h.CreatedAt) == domain.AgeStateMinor:
+		outcome = domain.HazardRewardSkippedMinor
+	case tenant.AgeStatus(h.CreatedAt) == domain.AgeStateUnknown:
+		outcome = domain.HazardRewardHeldAgeVerification
+	default:
+		outcome = domain.HazardRewardAwarded
+	}
+
+	if outcome != domain.HazardRewardAwarded {
+		if markErr := s.store.MarkHazardRewardOutcomeTx(ctx, tx, propertyID, hazardID, outcome); markErr != nil {
+			return fmt.Errorf("mark hazard reward outcome %s: %w", outcome, markErr)
 		}
-		if marker, ok := s.store.(interface {
-			MarkHazardPointsAwarded(ctx context.Context, propertyID, id uuid.UUID) error
-		}); ok {
-			if markErr := marker.MarkHazardPointsAwarded(ctx, propertyID, hazardID); markErr != nil {
-				return fmt.Errorf("hazard reward awarded but failed marking points_awarded: %w", markErr)
+		if tx != nil {
+			if err := tx.Commit(ctx); err != nil {
+				return fmt.Errorf("commit hazard reward outcome tx: %w", err)
 			}
+		}
+		return nil
+	}
+
+	refType := "hazard"
+	refID := h.ID.String()
+	res, awardErr := s.awardPointsTx(ctx, tx, h.ReportedByTenantID, "HAZARD_REPORT", &refType, &refID, resolvedBy, h.CreatedAt)
+	if awardErr != nil {
+		return fmt.Errorf("hazard resolved but reward award failed: %w", awardErr)
+	}
+
+	if markErr := s.store.MarkHazardRewardOutcomeTx(ctx, tx, propertyID, hazardID, domain.HazardRewardAwarded); markErr != nil {
+		return fmt.Errorf("mark hazard reward awarded: %w", markErr)
+	}
+
+	if tx != nil {
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit hazard reward tx: %w", err)
 		}
 	}
 
+	s.afterPointsAwarded(ctx, res)
 	return nil
 }

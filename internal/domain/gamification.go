@@ -220,20 +220,33 @@ type Violation struct {
 	CreatedAt      time.Time  `json:"created_at"`
 }
 
+// HazardRewardStatus tracks durable reward processing state for a hazard report.
+type HazardRewardStatus string
+
+const (
+	HazardRewardPending             HazardRewardStatus = "pending"
+	HazardRewardAwarded             HazardRewardStatus = "awarded"
+	HazardRewardSkippedMinor        HazardRewardStatus = "skipped_minor"
+	HazardRewardSkippedOptOut       HazardRewardStatus = "skipped_opt_out"
+	HazardRewardSkippedRejected     HazardRewardStatus = "skipped_rejected"
+	HazardRewardHeldAgeVerification HazardRewardStatus = "held_age_verification"
+)
+
 // HazardReport is a private/anonymous hazard or maintenance ticket.
 type HazardReport struct {
-	ID                 uuid.UUID  `json:"id"`
-	PropertyID         uuid.UUID  `json:"property_id"`
-	ReportedByTenantID uuid.UUID  `json:"-"` // anonymous to peers
-	Category           string     `json:"category"`
-	Description        string     `json:"description"`
-	HasPhoto           bool       `json:"has_photo"`
-	PhotoBytes         []byte     `json:"-"`
-	Status             string     `json:"status"` // open, in_progress, resolved, rejected
-	ResolvedAt         *time.Time `json:"resolved_at,omitempty"`
-	ResolvedBy         *uuid.UUID `json:"resolved_by,omitempty"`
-	PointsAwarded      bool       `json:"points_awarded"`
-	CreatedAt          time.Time  `json:"created_at"`
+	ID                 uuid.UUID          `json:"id"`
+	PropertyID         uuid.UUID          `json:"property_id"`
+	ReportedByTenantID uuid.UUID          `json:"-"` // anonymous to peers
+	Category           string             `json:"category"`
+	Description        string             `json:"description"`
+	HasPhoto           bool               `json:"has_photo"`
+	PhotoBytes         []byte             `json:"-"`
+	Status             string             `json:"status"` // open, in_progress, resolved, rejected
+	ResolvedAt         *time.Time         `json:"resolved_at,omitempty"`
+	ResolvedBy         *uuid.UUID         `json:"resolved_by,omitempty"`
+	PointsAwarded      bool               `json:"points_awarded"`
+	RewardStatus       HazardRewardStatus `json:"reward_status"`
+	CreatedAt          time.Time          `json:"created_at"`
 }
 
 // MeterReading records a room electricity or floor water meter metric.

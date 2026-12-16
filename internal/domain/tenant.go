@@ -79,10 +79,7 @@ func (t Tenant) IsMinor(now time.Time) bool {
 }
 
 func (t Tenant) GamificationActive(now time.Time) bool {
-	if t.IsGamificationDisabled || t.IsMinor(now) {
-		return false
-	}
-	return true
+	return !t.IsGamificationDisabled && t.AgeStatus(now) == AgeStateAdult
 }
 
 func (t Tenant) IsPhoneLess() bool {

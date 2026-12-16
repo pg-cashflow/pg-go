@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -430,13 +431,51 @@ func (r *GamificationRepo) InsertLedgerEntry(ctx context.Context, entry *domain.
 	).Scan(&entry.ID)
 }
 
-func (r *GamificationRepo) InsertLedgerEntryTx(ctx context.Context, tx pgx.Tx, entry *domain.PointsLedgerEntry) error {
+func (r *GamificationRepo) InsertLedgerEntryTx(ctx context.Context, tx pgx.Tx, entry *domain.PointsLedgerEntry) (bool, error) {
 	if entry.Delta < 0 {
 		entry.ExpiresAt = nil
 	}
 	now := time.Now().UTC()
 	entry.CreatedAt = now
-	return tx.QueryRow(ctx, `
+	if entry.RefType != nil && entry.RefID != nil {
+		err := tx.QueryRow(ctx, `
+			INSERT INTO points_ledger (
+				tenant_id, property_id, rule_code, delta, ref_type, ref_id, expires_at, created_by, created_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			ON CONFLICT (tenant_id, rule_code, ref_type, ref_id)
+			WHERE ref_type IS NOT NULL AND ref_id IS NOT NULL
+			DO NOTHING
+			RETURNING id`,
+			entry.TenantID, entry.PropertyID, entry.RuleCode, entry.Delta,
+			entry.RefType, entry.RefID, entry.ExpiresAt, entry.CreatedBy, entry.CreatedAt,
+		).Scan(&entry.ID)
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return false, err
+		}
+		// Conflict on existing (tenant_id, rule_code, ref_type, ref_id): verify existing record matches.
+		var existingID int64
+		var existingPropID uuid.UUID
+		var existingDelta int
+		qErr := tx.QueryRow(ctx, `
+			SELECT id, property_id, delta
+			FROM points_ledger
+			WHERE tenant_id=$1 AND rule_code=$2 AND ref_type=$3 AND ref_id=$4`,
+			entry.TenantID, entry.RuleCode, *entry.RefType, *entry.RefID,
+		).Scan(&existingID, &existingPropID, &existingDelta)
+		if qErr != nil {
+			return false, qErr
+		}
+		if existingPropID != entry.PropertyID || existingDelta != entry.Delta {
+			return false, fmt.Errorf("%w: existing(property=%s,delta=%d) != new(property=%s,delta=%d)",
+				domain.ErrLedgerIdempotencyMismatch, existingPropID, existingDelta, entry.PropertyID, entry.Delta)
+		}
+		entry.ID = existingID
+		return false, nil
+	}
+	err := tx.QueryRow(ctx, `
 		INSERT INTO points_ledger (
 			tenant_id, property_id, rule_code, delta, ref_type, ref_id, expires_at, created_by, created_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -444,6 +483,10 @@ func (r *GamificationRepo) InsertLedgerEntryTx(ctx context.Context, tx pgx.Tx, e
 		entry.TenantID, entry.PropertyID, entry.RuleCode, entry.Delta,
 		entry.RefType, entry.RefID, entry.ExpiresAt, entry.CreatedBy, entry.CreatedAt,
 	).Scan(&entry.ID)
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (r *GamificationRepo) ListLedgerByTenant(ctx context.Context, tenantID uuid.UUID, limit int) ([]domain.PointsLedgerEntry, error) {
@@ -1005,7 +1048,7 @@ func (r *GamificationRepo) CreateHazard(ctx context.Context, h *domain.HazardRep
 }
 
 func (r *GamificationRepo) ListHazards(ctx context.Context, propertyID uuid.UUID, status string) ([]domain.HazardReport, error) {
-	q := `SELECT id, property_id, reported_by_tenant_id, category, description, (photo_bytes IS NOT NULL), status, resolved_at, resolved_by, points_awarded, created_at
+	q := `SELECT id, property_id, reported_by_tenant_id, category, description, (photo_bytes IS NOT NULL), status, resolved_at, resolved_by, points_awarded, reward_status, created_at
 	      FROM hazards WHERE property_id=$1`
 	args := []any{propertyID}
 	if status != "" {
@@ -1021,7 +1064,7 @@ func (r *GamificationRepo) ListHazards(ctx context.Context, propertyID uuid.UUID
 	var out []domain.HazardReport
 	for rows.Next() {
 		var h domain.HazardReport
-		if err := rows.Scan(&h.ID, &h.PropertyID, &h.ReportedByTenantID, &h.Category, &h.Description, &h.HasPhoto, &h.Status, &h.ResolvedAt, &h.ResolvedBy, &h.PointsAwarded, &h.CreatedAt); err != nil {
+		if err := rows.Scan(&h.ID, &h.PropertyID, &h.ReportedByTenantID, &h.Category, &h.Description, &h.HasPhoto, &h.Status, &h.ResolvedAt, &h.ResolvedBy, &h.PointsAwarded, &h.RewardStatus, &h.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, h)
@@ -1032,9 +1075,24 @@ func (r *GamificationRepo) ListHazards(ctx context.Context, propertyID uuid.UUID
 func (r *GamificationRepo) GetHazardByID(ctx context.Context, id uuid.UUID) (*domain.HazardReport, error) {
 	var h domain.HazardReport
 	err := r.pool.QueryRow(ctx, `
-		SELECT id, property_id, reported_by_tenant_id, category, description, (photo_bytes IS NOT NULL), status, resolved_at, resolved_by, points_awarded, created_at
+		SELECT id, property_id, reported_by_tenant_id, category, description, (photo_bytes IS NOT NULL), status, resolved_at, resolved_by, points_awarded, reward_status, created_at
 		FROM hazards WHERE id=$1`, id,
-	).Scan(&h.ID, &h.PropertyID, &h.ReportedByTenantID, &h.Category, &h.Description, &h.HasPhoto, &h.Status, &h.ResolvedAt, &h.ResolvedBy, &h.PointsAwarded, &h.CreatedAt)
+	).Scan(&h.ID, &h.PropertyID, &h.ReportedByTenantID, &h.Category, &h.Description, &h.HasPhoto, &h.Status, &h.ResolvedAt, &h.ResolvedBy, &h.PointsAwarded, &h.RewardStatus, &h.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
+func (r *GamificationRepo) GetHazardByIDForUpdateTx(ctx context.Context, tx pgx.Tx, propertyID, id uuid.UUID) (*domain.HazardReport, error) {
+	var h domain.HazardReport
+	err := tx.QueryRow(ctx, `
+		SELECT id, property_id, reported_by_tenant_id, category, description, (photo_bytes IS NOT NULL), status, resolved_at, resolved_by, points_awarded, reward_status, created_at
+		FROM hazards WHERE id=$1 AND property_id=$2 FOR UPDATE`, id, propertyID,
+	).Scan(&h.ID, &h.PropertyID, &h.ReportedByTenantID, &h.Category, &h.Description, &h.HasPhoto, &h.Status, &h.ResolvedAt, &h.ResolvedBy, &h.PointsAwarded, &h.RewardStatus, &h.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1043,11 +1101,15 @@ func (r *GamificationRepo) GetHazardByID(ctx context.Context, id uuid.UUID) (*do
 
 func (r *GamificationRepo) ResolveHazard(ctx context.Context, propertyID uuid.UUID, id uuid.UUID, resolvedBy uuid.UUID, status string) error {
 	now := time.Now().UTC()
+	rewardStatus := domain.HazardRewardPending
+	if status == "rejected" {
+		rewardStatus = domain.HazardRewardSkippedRejected
+	}
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE hazards
-		SET status=$2, resolved_at=$3, resolved_by=$4
+		SET status=$2, resolved_at=$3, resolved_by=$4, reward_status=$6
 		WHERE id=$1 AND property_id=$5 AND status IN ('open', 'in_progress')`,
-		id, status, now, resolvedBy, propertyID,
+		id, status, now, resolvedBy, propertyID, string(rewardStatus),
 	)
 	if err != nil {
 		return err
@@ -1066,10 +1128,22 @@ func (r *GamificationRepo) ResolveHazard(ctx context.Context, propertyID uuid.UU
 	return nil
 }
 
-// MarkHazardPointsAwarded records that HAZARD_REPORT points were issued for a resolved hazard.
-func (r *GamificationRepo) MarkHazardPointsAwarded(ctx context.Context, propertyID uuid.UUID, id uuid.UUID) error {
-	_, err := r.pool.Exec(ctx, `UPDATE hazards SET points_awarded=true WHERE id=$1 AND property_id=$2`, id, propertyID)
-	return err
+// MarkHazardRewardOutcomeTx records the durable reward outcome inside Transaction B.
+func (r *GamificationRepo) MarkHazardRewardOutcomeTx(ctx context.Context, tx pgx.Tx, propertyID, id uuid.UUID, outcome domain.HazardRewardStatus) error {
+	pointsAwarded := outcome == domain.HazardRewardAwarded
+	tag, err := tx.Exec(ctx, `
+		UPDATE hazards
+		SET reward_status=$3, points_awarded=$4
+		WHERE id=$1 AND property_id=$2`,
+		id, propertyID, string(outcome), pointsAwarded,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return domain.ErrNotFound
+	}
+	return nil
 }
 
 // 7. Meter Readings

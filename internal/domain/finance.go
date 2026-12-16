@@ -26,7 +26,8 @@ var (
 	// Disbursements to this payee are blocked during the cooling-off window to limit fraud exposure.
 	ErrPayeeCoolingOff = errors.New("payee is within the 24-hour cooling-off period; disbursement blocked")
 	// ErrHazardAlreadyResolved: hazard was already transitioned out of open/in_progress.
-	ErrHazardAlreadyResolved = errors.New("hazard is already resolved or rejected")
+	ErrHazardAlreadyResolved     = errors.New("hazard is already resolved or rejected")
+	ErrLedgerIdempotencyMismatch = errors.New("points ledger idempotency conflict: existing entry does not match")
 )
 
 // Chart of accounts (operating + capital). Amounts always paise.

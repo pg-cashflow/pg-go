@@ -70,7 +70,7 @@ type Store interface {
 	GetRuleMonthPoints(ctx context.Context, tenantID uuid.UUID, ruleCode string, monthYear string) (int, error)
 	GetRuleMonthPointsBatch(ctx context.Context, tenantIDs []uuid.UUID, ruleCode string, monthYear string) (map[uuid.UUID]int, error)
 	InsertLedgerEntry(ctx context.Context, entry *domain.PointsLedgerEntry) error
-	InsertLedgerEntryTx(ctx context.Context, tx pgx.Tx, entry *domain.PointsLedgerEntry) error
+	InsertLedgerEntryTx(ctx context.Context, tx pgx.Tx, entry *domain.PointsLedgerEntry) (bool, error)
 	ListLedgerByTenant(ctx context.Context, tenantID uuid.UUID, limit int) ([]domain.PointsLedgerEntry, error)
 	GetStreak(ctx context.Context, tenantID uuid.UUID) (*domain.TenantStreak, error)
 	GetStreakForUpdate(ctx context.Context, tx pgx.Tx, tenantID uuid.UUID) (*domain.TenantStreak, error)
@@ -108,7 +108,9 @@ type Store interface {
 	CreateHazard(ctx context.Context, h *domain.HazardReport) error
 	ListHazards(ctx context.Context, propertyID uuid.UUID, status string) ([]domain.HazardReport, error)
 	GetHazardByID(ctx context.Context, id uuid.UUID) (*domain.HazardReport, error)
+	GetHazardByIDForUpdateTx(ctx context.Context, tx pgx.Tx, propertyID, id uuid.UUID) (*domain.HazardReport, error)
 	ResolveHazard(ctx context.Context, propertyID uuid.UUID, id uuid.UUID, resolvedBy uuid.UUID, status string) error
+	MarkHazardRewardOutcomeTx(ctx context.Context, tx pgx.Tx, propertyID, id uuid.UUID, outcome domain.HazardRewardStatus) error
 
 	// Meter Readings
 	GetLatestMeterReading(ctx context.Context, propertyID uuid.UUID, roomID *uuid.UUID, floorID *uuid.UUID, kind string) (*domain.MeterReading, error)
@@ -170,32 +172,17 @@ func NewService(store Store, tenants TenantReader, dues DueWriter, pub events.Pu
 	}
 }
 
+// AwardResult describes the outcome of a transactional points award.
+type AwardResult struct {
+	Points          int
+	Inserted        bool
+	Entry           *domain.PointsLedgerEntry
+	Tenant          *domain.Tenant
+	PointValuePaise int64
+}
+
 // AwardPoints evaluates caps, sets expiry (6 months), and logs to ledger.
 func (s *Service) AwardPoints(ctx context.Context, tenantID uuid.UUID, ruleCode string, refType, refID *string, createdBy *uuid.UUID) (int, error) {
-	tenant, err := s.tenants.GetByID(ctx, tenantID)
-	if err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrTenantNotFound, err)
-	}
-
-	if !tenant.GamificationActive(s.now().UTC()) {
-		return 0, nil // Gamification disabled under DPDP Act for minors or opted-out tenants
-	}
-
-	settings, err := s.store.GetSettings(ctx, tenant.PropertyID)
-	if err != nil {
-		return 0, err
-	}
-
-	rule, err := s.store.GetPointRuleByCode(ctx, tenant.PropertyID, ruleCode)
-	if err != nil {
-		return 0, fmt.Errorf("%w: code=%s", ErrRuleNotFound, ruleCode)
-	}
-	if !rule.Active {
-		return 0, ErrRuleNotFound
-	}
-
-	monthYear := monthKey(s.now())
-
 	tx, err := s.store.BeginTx(ctx)
 	if err != nil {
 		return 0, err
@@ -204,18 +191,66 @@ func (s *Service) AwardPoints(ctx context.Context, tenantID uuid.UUID, ruleCode 
 		defer func() { _ = tx.Rollback(ctx) }()
 	}
 
+	res, err := s.awardPointsTx(ctx, tx, tenantID, ruleCode, refType, refID, createdBy, s.now().UTC())
+	if err != nil {
+		return 0, err
+	}
+
+	if tx != nil {
+		if err := tx.Commit(ctx); err != nil {
+			return 0, fmt.Errorf("commit points award tx: %w", err)
+		}
+	}
+
+	s.afterPointsAwarded(ctx, res)
+	return res.Points, nil
+}
+
+func (s *Service) awardPointsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID uuid.UUID,
+	ruleCode string,
+	refType, refID *string,
+	createdBy *uuid.UUID,
+	evalAt time.Time,
+) (AwardResult, error) {
+	tenant, err := s.tenants.GetByID(ctx, tenantID)
+	if err != nil {
+		return AwardResult{}, fmt.Errorf("%w: %v", ErrTenantNotFound, err)
+	}
+
+	if !tenant.GamificationActive(evalAt) {
+		return AwardResult{Points: 0, Tenant: tenant}, nil // Gamification disabled for minors, unknown-age, or opted-out tenants
+	}
+
+	settings, err := s.store.GetSettings(ctx, tenant.PropertyID)
+	if err != nil {
+		return AwardResult{}, err
+	}
+
+	rule, err := s.store.GetPointRuleByCode(ctx, tenant.PropertyID, ruleCode)
+	if err != nil {
+		return AwardResult{}, fmt.Errorf("%w: code=%s", ErrRuleNotFound, ruleCode)
+	}
+	if !rule.Active {
+		return AwardResult{}, ErrRuleNotFound
+	}
+
+	monthYear := monthKey(s.now())
+
 	if err := s.store.LockPropertyPointsBudgetTx(ctx, tx, tenant.PropertyID, monthYear); err != nil {
-		return 0, fmt.Errorf("lock points budget: %w", err)
+		return AwardResult{}, fmt.Errorf("lock points budget: %w", err)
 	}
 
 	// 1. Check rule monthly cap if configured
 	if rule.MonthlyCap > 0 {
 		ruleEarned, err := s.store.GetRuleMonthPoints(ctx, tenantID, ruleCode, monthYear)
 		if err != nil {
-			return 0, err
+			return AwardResult{}, err
 		}
 		if ruleEarned+rule.Points > rule.MonthlyCap {
-			return 0, fmt.Errorf("%w: rule %s reached limit %d", ErrMonthlyCapExceeded, ruleCode, rule.MonthlyCap)
+			return AwardResult{}, fmt.Errorf("%w: rule %s reached limit %d", ErrMonthlyCapExceeded, ruleCode, rule.MonthlyCap)
 		}
 	}
 
@@ -224,10 +259,10 @@ func (s *Service) AwardPoints(ctx context.Context, tenantID uuid.UUID, ruleCode 
 	if rule.IsRSVP {
 		rsvpEarned, err := s.store.GetTenantMonthPoints(ctx, tenantID, monthYear, true)
 		if err != nil {
-			return 0, err
+			return AwardResult{}, err
 		}
 		if rsvpEarned+rule.Points > settings.RSVPSubCap {
-			return 0, fmt.Errorf("%w: RSVP sub-cap %d points reached for month", ErrMonthlyCapExceeded, settings.RSVPSubCap)
+			return AwardResult{}, fmt.Errorf("%w: RSVP sub-cap %d points reached for month", ErrMonthlyCapExceeded, settings.RSVPSubCap)
 		}
 	} else if refType != nil && *refType == "milestone" {
 		// One-time streak milestone awards are protected by tenant_milestone_awards anti-farming deduplication
@@ -235,29 +270,29 @@ func (s *Service) AwardPoints(ctx context.Context, tenantID uuid.UUID, ruleCode 
 	} else {
 		generalEarned, err := s.store.GetTenantMonthPoints(ctx, tenantID, monthYear, false)
 		if err != nil {
-			return 0, err
+			return AwardResult{}, err
 		}
 		if generalEarned+rule.Points > settings.EarnCapPerTenant {
-			return 0, fmt.Errorf("%w: monthly tenant cap of %d points reached", ErrMonthlyCapExceeded, settings.EarnCapPerTenant)
+			return AwardResult{}, fmt.Errorf("%w: monthly tenant cap of %d points reached", ErrMonthlyCapExceeded, settings.EarnCapPerTenant)
 		}
 	}
 
 	// 3. Check property monthly budget cap (F7 dynamic rent-roll budget with hard ceiling)
 	if settings.PointValuePaise <= 0 {
-		return 0, ErrInvalidRewardValue
+		return AwardResult{}, ErrInvalidRewardValue
 	}
 	propEarned, err := s.store.GetPropertyMonthPoints(ctx, tenant.PropertyID, monthYear)
 	if err != nil {
-		return 0, err
+		return AwardResult{}, err
 	}
 	rentRollPaise, err := s.store.GetPropertyRentRoll(ctx, tenant.PropertyID)
 	if err != nil {
-		return 0, err
+		return AwardResult{}, err
 	}
 	effectiveBudgetPaise := domain.CalculateMonthlyRewardBudgetPaise(rentRollPaise, settings)
 	budgetPoints := effectiveBudgetPaise / settings.PointValuePaise
 	if int64(propEarned+rule.Points) > budgetPoints {
-		return 0, fmt.Errorf("%w: property monthly cap %d points reached", ErrPropertyBudgetExceeded, budgetPoints)
+		return AwardResult{}, fmt.Errorf("%w: property monthly cap %d points reached", ErrPropertyBudgetExceeded, budgetPoints)
 	}
 
 	// 4. Calculate expiry (positive deltas expire in expiry_days, e.g. 180 days)
@@ -274,36 +309,45 @@ func (s *Service) AwardPoints(ctx context.Context, tenantID uuid.UUID, ruleCode 
 		CreatedBy:  createdBy,
 	}
 
-	if err := s.store.InsertLedgerEntryTx(ctx, tx, entry); err != nil {
-		return 0, err
+	inserted, err := s.store.InsertLedgerEntryTx(ctx, tx, entry)
+	if err != nil {
+		return AwardResult{}, err
 	}
 
-	// Update cached balance in tenant_streaks
-	streak, _ := s.store.GetStreakForUpdate(ctx, tx, tenantID)
-	if streak != nil {
-		streak.CachedBalance += rule.Points
-		_ = s.store.UpsertStreakTx(ctx, tx, streak)
-	}
-
-	if tx != nil {
-		if err := tx.Commit(ctx); err != nil {
-			return 0, fmt.Errorf("commit points award tx: %w", err)
+	if inserted {
+		// Update cached balance in tenant_streaks only for newly inserted credits.
+		streak, err := s.store.GetStreakForUpdate(ctx, tx, tenantID)
+		if err != nil {
+			return AwardResult{}, fmt.Errorf("get streak for update: %w", err)
+		}
+		streak.CachedBalance += entry.Delta
+		if err := s.store.UpsertStreakTx(ctx, tx, streak); err != nil {
+			return AwardResult{}, fmt.Errorf("upsert streak cached balance: %w", err)
 		}
 	}
 
-	if s.onPoints != nil && entry.Delta > 0 {
-		s.onPoints(ctx, tenant, entry, settings.PointValuePaise)
-	}
+	return AwardResult{
+		Points:          entry.Delta,
+		Inserted:        inserted,
+		Entry:           entry,
+		Tenant:          tenant,
+		PointValuePaise: settings.PointValuePaise,
+	}, nil
+}
 
-	// Publish audit event
+func (s *Service) afterPointsAwarded(ctx context.Context, res AwardResult) {
+	if !res.Inserted || res.Entry == nil {
+		return
+	}
+	if s.onPoints != nil && res.Entry.Delta > 0 {
+		s.onPoints(ctx, res.Tenant, res.Entry, res.PointValuePaise)
+	}
 	_ = s.pub.Publish(ctx, domain.Event{
-		TenantID:   &tenantID,
-		PropertyID: tenant.PropertyID,
+		TenantID:   &res.Entry.TenantID,
+		PropertyID: res.Entry.PropertyID,
 		EventType:  domain.EvtPointsAwarded,
 		OccurredAt: s.now().UTC(),
 	})
-
-	return rule.Points, nil
 }
 
 func (s *Service) SetFinanceHooks(
@@ -375,7 +419,7 @@ func (s *Service) DeductPoints(ctx context.Context, tenantID uuid.UUID, ruleCode
 		CreatedBy:  createdBy,
 	}
 
-	if err := s.store.InsertLedgerEntryTx(ctx, tx, entry); err != nil {
+	if _, err := s.store.InsertLedgerEntryTx(ctx, tx, entry); err != nil {
 		return err
 	}
 

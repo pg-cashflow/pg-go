@@ -246,10 +246,34 @@ func (m *memStore) InsertLedgerEntry(ctx context.Context, entry *domain.PointsLe
 	return nil
 }
 
-func (m *memStore) InsertLedgerEntryTx(ctx context.Context, tx pgx.Tx, entry *domain.PointsLedgerEntry) error {
+func (m *memStore) InsertLedgerEntryTx(ctx context.Context, tx pgx.Tx, entry *domain.PointsLedgerEntry) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if entry.RefType != nil && entry.RefID != nil {
+		for i := range m.ledger {
+			existing := m.ledger[i]
+			if existing.TenantID == entry.TenantID &&
+				existing.RuleCode == entry.RuleCode &&
+				existing.RefType != nil && *existing.RefType == *entry.RefType &&
+				existing.RefID != nil && *existing.RefID == *entry.RefID {
+				if existing.PropertyID != entry.PropertyID || existing.Delta != entry.Delta {
+					return false, domain.ErrLedgerIdempotencyMismatch
+				}
+				entry.ID = existing.ID
+				return false, nil
+			}
+		}
+	}
+	entry.ID = int64(len(m.ledger) + 1)
 	m.ledger = append(m.ledger, *entry)
+	return true, nil
+}
+
+func (m *memStore) GetHazardByIDForUpdateTx(_ context.Context, _ pgx.Tx, _, _ uuid.UUID) (*domain.HazardReport, error) {
+	return nil, domain.ErrNotFound
+}
+
+func (m *memStore) MarkHazardRewardOutcomeTx(_ context.Context, _ pgx.Tx, _, _ uuid.UUID, _ domain.HazardRewardStatus) error {
 	return nil
 }
 
@@ -818,11 +842,13 @@ func TestConsumer_StreakDueEventAntiReplay(t *testing.T) {
 	propID := uuid.New()
 	dueID := uuid.New()
 
+	testAdultMajorityDate := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	tRepo := &memTenantRepo{
 		tenants: map[uuid.UUID]*domain.Tenant{
 			tenantID: {
-				ID:         tenantID,
-				PropertyID: propID,
+				ID:           tenantID,
+				PropertyID:   propID,
+				MajorityDate: &testAdultMajorityDate,
 			},
 		},
 	}
@@ -863,11 +889,13 @@ func TestConsumer_StreakSoftLanding(t *testing.T) {
 	propID := uuid.New()
 	dueID := uuid.New()
 
+	testAdultMajorityDate := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	tRepo := &memTenantRepo{
 		tenants: map[uuid.UUID]*domain.Tenant{
 			tenantID: {
-				ID:         tenantID,
-				PropertyID: propID,
+				ID:           tenantID,
+				PropertyID:   propID,
+				MajorityDate: &testAdultMajorityDate,
 			},
 		},
 	}
@@ -915,11 +943,13 @@ func TestConsumer_MilestoneAwardsAntiFarming(t *testing.T) {
 		Active: true,
 	}
 
+	testAdultMajorityDate := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	tRepo := &memTenantRepo{
 		tenants: map[uuid.UUID]*domain.Tenant{
 			tenantID: {
-				ID:         tenantID,
-				PropertyID: propID,
+				ID:           tenantID,
+				PropertyID:   propID,
+				MajorityDate: &testAdultMajorityDate,
 			},
 		},
 	}
@@ -1198,6 +1228,7 @@ type f1f2MemStore struct {
 
 func newF1F2MemStore() *f1f2MemStore {
 	return &f1f2MemStore{
+		Store:         newMemStore(),
 		items:         make(map[uuid.UUID]domain.InspectionItem),
 		inspections:   make(map[uuid.UUID]domain.Inspection),
 		hazards:       make(map[uuid.UUID]domain.HazardReport),
@@ -1248,8 +1279,32 @@ func (m *f1f2MemStore) ResolveHazard(_ context.Context, propertyID uuid.UUID, id
 		return domain.ErrHazardAlreadyResolved
 	}
 	hz.Status = status
+	if status == "rejected" {
+		hz.RewardStatus = domain.HazardRewardSkippedRejected
+	} else {
+		hz.RewardStatus = domain.HazardRewardPending
+	}
 	m.hazards[id] = hz
 	m.resolvedHaz[id] = status
+	return nil
+}
+
+func (m *f1f2MemStore) GetHazardByIDForUpdateTx(_ context.Context, _ pgx.Tx, propertyID, id uuid.UUID) (*domain.HazardReport, error) {
+	hz, ok := m.hazards[id]
+	if !ok || hz.PropertyID != propertyID {
+		return nil, domain.ErrNotFound
+	}
+	return &hz, nil
+}
+
+func (m *f1f2MemStore) MarkHazardRewardOutcomeTx(_ context.Context, _ pgx.Tx, propertyID, id uuid.UUID, outcome domain.HazardRewardStatus) error {
+	hz, ok := m.hazards[id]
+	if !ok || hz.PropertyID != propertyID {
+		return domain.ErrNotFound
+	}
+	hz.RewardStatus = outcome
+	hz.PointsAwarded = outcome == domain.HazardRewardAwarded
+	m.hazards[id] = hz
 	return nil
 }
 
