@@ -98,7 +98,7 @@ func classifyRoute(path string) (routeClass, bool) {
 	case path == "/api/join/me", path == "/api/join",
 		path == "/api/join/waitlist", path == "/api/join/waitlist/accept":
 		return routeClass{allowed: allow(callerPendingJoin)}, true
-	case path == "/metrics", path == "/api/metrics":
+	case path == "/metrics":
 		return routeClass{secretGated: true}, true
 	case exactPublicPaths[path]:
 		// Exact reviewed public routes. Prefix matching prohibited to prevent unreviewed open routes.

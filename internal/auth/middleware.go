@@ -722,6 +722,15 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 		forceAuthoritative = forceAuthoritative || c.GetBool("auth.authoritative") || isFinancialMutation(c)
 	}
 
+	if claims.FamilyID == nil || *claims.FamilyID == uuid.Nil {
+		// Legacy/unit-test tokens without a session family are permitted only inside
+		// Go test runs under gin.TestMode; production/staging always require a family_id.
+		if !(gin.Mode() == gin.TestMode && testing.Testing()) {
+			apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
+			return false
+		}
+	}
+
 	if claims.FamilyID != nil && *claims.FamilyID != uuid.Nil {
 		// Fast path in-memory check
 		if IsFamilyRevoked(*claims.FamilyID) {

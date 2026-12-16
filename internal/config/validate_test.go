@@ -890,6 +890,7 @@ func TestDeployEnvExample_HasAllProductionRequiredKeys(t *testing.T) {
 		"DATABASE_MAINT_URL",
 		"DATABASE_WORKER_URL",
 		"JWT_SECRET",
+		"REFRESH_GRACE_KEY",
 		"OTP_HMAC_SECRET",
 		"MAGIC_LINK_HMAC_SECRET",
 		"AUTH_AUDIT_HMAC_SECRET",
@@ -915,6 +916,7 @@ func TestDeployEnvExample_HasAllProductionRequiredKeys(t *testing.T) {
 	}
 	// Populate blank secrets/placeholders with test values and verify Load + ValidateForRealDeployment passes.
 	t.Setenv("JWT_SECRET", "test-jwt-secret-at-least-32-chars-long")
+	t.Setenv("REFRESH_GRACE_KEY", "test-refresh-grace-key-32-chars-min")
 	t.Setenv("OTP_HMAC_SECRET", "test-otp-hmac-secret-at-least-32-chars")
 	t.Setenv("MAGIC_LINK_HMAC_SECRET", "test-magic-link-secret-at-least-32-ch")
 	t.Setenv("AUTH_AUDIT_HMAC_SECRET", "test-auth-audit-hmac-secret-32-chars")

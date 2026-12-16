@@ -74,7 +74,7 @@ func TestMetricsEndpoint_AuthClosedByDefault(t *testing.T) {
 
 	mount := func(metricsSecret string) *gin.Engine {
 		r := gin.New()
-		r.GET("/metrics", metricsAuth("jwt-secret-not-used-for-metrics", metricsSecret), h.Metrics)
+		r.GET("/metrics", metricsAuth(metricsSecret), h.Metrics)
 		return r
 	}
 

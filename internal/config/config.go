@@ -17,6 +17,7 @@ type Config struct {
 	DatabaseWorkerURL            string
 	DatabasePlatformOpsURL       string
 	JWTSecret                    string
+	RefreshGraceKey              string
 	OTPHMACSecret                string
 	MagicLinkHMACSecret          string
 	AuthAuditHMACSecret          string
@@ -134,6 +135,7 @@ func Load() (*Config, error) {
 		DatabaseWorkerURL:                 envFirst("DATABASE_WORKER_URL", "DATABASE_MAINT_URL", "DATABASE_URL"),
 		DatabasePlatformOpsURL:            envFirst("DATABASE_PLATFORM_OPS_URL", "DATABASE_URL"),
 		JWTSecret:                         os.Getenv("JWT_SECRET"),
+		RefreshGraceKey:                   os.Getenv("REFRESH_GRACE_KEY"),
 		OTPHMACSecret:                     os.Getenv("OTP_HMAC_SECRET"),
 		MagicLinkHMACSecret:               os.Getenv("MAGIC_LINK_HMAC_SECRET"),
 		AuthAuditHMACSecret:               os.Getenv("AUTH_AUDIT_HMAC_SECRET"),
@@ -317,6 +319,16 @@ func Load() (*Config, error) {
 	}
 	requireAuditHMAC := cfg.AppEnv == "production" || cfg.AppEnv == "staging"
 	if requireAuditHMAC {
+		if len(cfg.JWTSecret) < 32 {
+			return nil, fmt.Errorf("JWT_SECRET must be at least 32 bytes in %s", cfg.AppEnv)
+		}
+		graceKey := strings.TrimSpace(cfg.RefreshGraceKey)
+		if len(graceKey) < 32 {
+			return nil, fmt.Errorf("REFRESH_GRACE_KEY is required in %s and must be at least 32 bytes", cfg.AppEnv)
+		}
+		if cfg.RefreshGraceKey == cfg.JWTSecret {
+			return nil, fmt.Errorf("REFRESH_GRACE_KEY must be independent and must not reuse JWT_SECRET")
+		}
 		auditSec := strings.TrimSpace(cfg.AuthAuditHMACSecret)
 		if len(auditSec) < 32 {
 			return nil, fmt.Errorf("AUTH_AUDIT_HMAC_SECRET is required in %s and must be at least 32 bytes", cfg.AppEnv)
@@ -329,6 +341,13 @@ func Load() (*Config, error) {
 		}
 		if auditSec == cfg.JWTSecret || auditSec == cfg.OTPHMACSecret || auditSec == cfg.MagicLinkHMACSecret {
 			return nil, fmt.Errorf("AUTH_AUDIT_HMAC_SECRET must be independent and must not reuse JWT_SECRET, OTP_HMAC_SECRET, or MAGIC_LINK_HMAC_SECRET")
+		}
+	} else if cfg.RefreshGraceKey != "" {
+		if cfg.RefreshGraceKey == cfg.JWTSecret {
+			return nil, fmt.Errorf("REFRESH_GRACE_KEY must be independent and must not reuse JWT_SECRET")
+		}
+		if len(strings.TrimSpace(cfg.RefreshGraceKey)) < 32 {
+			return nil, fmt.Errorf("REFRESH_GRACE_KEY must be at least 32 bytes when configured")
 		}
 	}
 	requireApprovalKeys := cfg.AppEnv == "production" ||

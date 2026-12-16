@@ -115,6 +115,7 @@ func TestLoad_ProductionRequiresPayoutEncryptionSecret(t *testing.T) {
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
 	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
+	_ = os.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 	_ = os.Setenv("APP_ENV", "production")
 	_ = os.Setenv("FIREBASE_PROJECT_ID", "firebase-project-id")
 	_ = os.Setenv("PAYOUT_CHECKSUM_SECRET", "checksum-secret-min-32-chars-long-abc")
@@ -164,6 +165,7 @@ func TestLoad_ProductionRequiresSMTPHost(t *testing.T) {
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
 	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
+	_ = os.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 	_ = os.Setenv("APP_ENV", "production")
 	_ = os.Setenv("FIREBASE_PROJECT_ID", "firebase-project-id")
 	_ = os.Setenv("PAYOUT_CHECKSUM_SECRET", "checksum-secret-min-32-chars-long-abc")
@@ -212,6 +214,7 @@ func TestLoad_CashfreePGBaseURL(t *testing.T) {
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
 	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
+	_ = os.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 	_ = os.Setenv("APP_ENV", "development")
 
 	// Case 1: Unset default returns empty string and succeeds
@@ -302,6 +305,7 @@ func TestLoad_CashfreePGBaseURL_ProductionGuard(t *testing.T) {
 		_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 		_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
 		_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
+	_ = os.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 		_ = os.Setenv("FIREBASE_PROJECT_ID", "firebase-project-id")
 		_ = os.Setenv("PAYOUT_ENCRYPTION_SECRET", "payout-secret-min-32-chars-long-abc")
 		_ = os.Setenv("PAYOUT_CHECKSUM_SECRET", "checksum-secret-min-32-chars-long-abc")
@@ -413,6 +417,7 @@ func TestLoadRejectsNonPositiveWebhookTimestampTolerance(t *testing.T) {
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
 	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
+	_ = os.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 	_ = os.Setenv("FIREBASE_PROJECT_ID", "firebase-project-id")
 	_ = os.Setenv("PAYOUT_ENCRYPTION_SECRET", "payout-secret-min-32-chars-long-abc")
 
@@ -562,6 +567,7 @@ func TestLoad_PublicAppURL(t *testing.T) {
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
 	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
+	_ = os.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 
 	// 1. FRONTEND_URL alone
 	_ = os.Setenv("FRONTEND_URL", "https://frontend.example.com")
@@ -792,6 +798,7 @@ func TestLoad_KYCIdentitySecrets_Wiring(t *testing.T) {
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
 	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
+	_ = os.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 
 	// Case 1: KYC_IDENTITY_SECRETS unset → field is nil, not an empty map
 	cfg, err := Load()
@@ -854,6 +861,7 @@ func TestLoad_AppEnvNormalization(t *testing.T) {
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
 	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
+	_ = os.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 
 	// Test 1: Mixed case and whitespace for development
 	_ = os.Setenv("APP_ENV", "  DeVeLoPmEnT  ")
@@ -898,6 +906,7 @@ func TestLoad_RefundWindowDays(t *testing.T) {
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
 	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
+	_ = os.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 
 	// 1. Default should be 120
 	_ = os.Unsetenv("REFUND_WINDOW_DAYS")
@@ -940,6 +949,7 @@ func TestWebhookAPIVersion_DefaultIs2026_01_01(t *testing.T) {
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
 	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
+	_ = os.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 	_ = os.Unsetenv("CASHFREE_API_VERSION")
 
 	cfg, err := Load()
@@ -987,6 +997,7 @@ func TestLoad_StrictVersionedApprovalKeysAndStagingDispatch(t *testing.T) {
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
 	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
+	_ = os.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 
 	// 1. Malformed PAYOUT_APPROVAL_KEYS (missing colon) must fail
 	_ = os.Setenv("PAYOUT_APPROVAL_KEYS", "v1_without_colon")
@@ -1049,6 +1060,7 @@ func TestLoad_ProductionRequiresHTTPSFrontendURLWhenPGEnabled(t *testing.T) {
 	_ = os.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
 	_ = os.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
 	_ = os.Setenv("AUTH_AUDIT_HMAC_SECRET", "audit-hmac-secret-min-32-chars-abc")
+	_ = os.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 	_ = os.Setenv("APP_ENV", "production")
 	_ = os.Setenv("FIREBASE_PROJECT_ID", "firebase-project-id")
 	_ = os.Setenv("PAYOUT_ENCRYPTION_SECRET", "payout-enc-secret-32-chars-long!!")
@@ -1094,6 +1106,7 @@ func TestLoad_ProductionRequiresIndependentAuthAuditHMACSecret(t *testing.T) {
 	t.Setenv("PAYOUT_ENCRYPTION_SECRET", "enc-secret-min-32-chars-long-abc")
 	t.Setenv("PAYOUT_CHECKSUM_SECRET", "chk-secret-min-32-chars-long-abc")
 	t.Setenv("PAYOUT_APPROVAL_SECRET", "app-secret-min-32-chars-long-abc")
+	t.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 	t.Setenv("SMTP_HOST", "smtp.example.com")
 	t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
 
@@ -1126,6 +1139,7 @@ func TestLoad_PayoutBatchMaxItems(t *testing.T) {
 	t.Setenv("PAYOUT_ENCRYPTION_SECRET", "enc-secret-min-32-chars-long-abc")
 	t.Setenv("PAYOUT_CHECKSUM_SECRET", "chk-secret-min-32-chars-long-abc")
 	t.Setenv("PAYOUT_APPROVAL_SECRET", "app-secret-min-32-chars-long-abc")
+	t.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
 	t.Setenv("SMTP_HOST", "smtp.example.com")
 	t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
 
@@ -1173,4 +1187,86 @@ func TestLoad_PayoutBatchMaxItems(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoad_JWTSecretMinLengthAndRefreshGraceKey(t *testing.T) {
+	setupBase := func(t *testing.T, env string) {
+		t.Helper()
+		t.Setenv("APP_ENV", env)
+		t.Setenv("DATABASE_URL", "postgres://localhost/db")
+		t.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
+		t.Setenv("REFRESH_GRACE_KEY", "refresh-grace-key-min-32-chars-abc")
+		t.Setenv("OTP_HMAC_SECRET", "otp-secret-min-32-chars-long-abc")
+		t.Setenv("MAGIC_LINK_HMAC_SECRET", "magic-secret-min-32-chars-long-abc")
+		t.Setenv("AUTH_AUDIT_HMAC_SECRET", "independent-audit-hmac-secret-32c")
+		t.Setenv("FIREBASE_PROJECT_ID", "proj-1")
+		t.Setenv("PAYOUT_ENCRYPTION_SECRET", "enc-secret-min-32-chars-long-abc")
+		t.Setenv("PAYOUT_CHECKSUM_SECRET", "chk-secret-min-32-chars-long-abc")
+		t.Setenv("PAYOUT_APPROVAL_SECRET", "app-secret-min-32-chars-long-abc")
+		t.Setenv("SMTP_HOST", "smtp.example.com")
+		t.Setenv("TRUSTED_PROXIES", "127.0.0.1")
+	}
+
+	for _, env := range []string{"production", "staging"} {
+		t.Run(env+"_rejects_short_jwt_secret", func(t *testing.T) {
+			setupBase(t, env)
+			t.Setenv("JWT_SECRET", "too-short-secret")
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected error for short JWT_SECRET in %s", env)
+			}
+		})
+		t.Run(env+"_rejects_missing_refresh_grace_key", func(t *testing.T) {
+			setupBase(t, env)
+			t.Setenv("REFRESH_GRACE_KEY", "")
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected error for missing REFRESH_GRACE_KEY in %s", env)
+			}
+		})
+		t.Run(env+"_rejects_short_refresh_grace_key", func(t *testing.T) {
+			setupBase(t, env)
+			t.Setenv("REFRESH_GRACE_KEY", "short-grace-key")
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected error for short REFRESH_GRACE_KEY in %s", env)
+			}
+		})
+		t.Run(env+"_rejects_refresh_grace_key_reusing_jwt_secret", func(t *testing.T) {
+			setupBase(t, env)
+			t.Setenv("REFRESH_GRACE_KEY", "jwt-secret-min-32-chars-long-abc")
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected error when REFRESH_GRACE_KEY == JWT_SECRET in %s", env)
+			}
+		})
+		t.Run(env+"_accepts_independent_32_byte_secrets", func(t *testing.T) {
+			setupBase(t, env)
+			if _, err := Load(); err != nil {
+				t.Fatalf("expected valid secrets to succeed in %s, got: %v", env, err)
+			}
+		})
+	}
+
+	t.Run("development_allows_short_jwt_and_empty_grace_key", func(t *testing.T) {
+		setupBase(t, "development")
+		t.Setenv("JWT_SECRET", "dev-short")
+		t.Setenv("REFRESH_GRACE_KEY", "")
+		if _, err := Load(); err != nil {
+			t.Fatalf("expected dev compatibility, got: %v", err)
+		}
+	})
+
+	t.Run("development_rejects_identical_refresh_grace_key", func(t *testing.T) {
+		setupBase(t, "development")
+		t.Setenv("JWT_SECRET", "jwt-secret-min-32-chars-long-abc")
+		t.Setenv("REFRESH_GRACE_KEY", "jwt-secret-min-32-chars-long-abc")
+		if _, err := Load(); err == nil {
+			t.Fatal("expected error when REFRESH_GRACE_KEY == JWT_SECRET in development")
+		}
+	})
+
+	t.Run("development_rejects_short_explicit_refresh_grace_key", func(t *testing.T) {
+		setupBase(t, "development")
+		t.Setenv("REFRESH_GRACE_KEY", "too-short")
+		if _, err := Load(); err == nil {
+			t.Fatal("expected error when explicit REFRESH_GRACE_KEY is < 32 bytes in development")
+		}
+	})
 }

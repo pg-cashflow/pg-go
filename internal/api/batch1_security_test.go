@@ -164,15 +164,12 @@ func TestBatch1_C2D01_MetricsAllowOpenDeniedInStagingAndProduction(t *testing.T)
 		t.Run(env, func(t *testing.T) {
 			r := gin.New()
 			h := &Handlers{}
-			r.GET("/metrics", metricsAuthForEnv(env, "test-secret-key-32-bytes-minimum!", ""), h.Metrics)
-			r.GET("/api/metrics", metricsAuthForEnv(env, "test-secret-key-32-bytes-minimum!", ""), h.Metrics)
-			for _, path := range []string{"/metrics", "/api/metrics"} {
-				req := httptest.NewRequest(http.MethodGet, path, nil)
-				w := httptest.NewRecorder()
-				r.ServeHTTP(w, req)
-				if w.Code != http.StatusUnauthorized {
-					t.Fatalf("env=%s path=%s: expected 401 when METRICS_ALLOW_OPEN=true and METRICS_SECRET empty, got %d", env, path, w.Code)
-				}
+			r.GET("/metrics", metricsAuthForEnv(env, ""), h.Metrics)
+			req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("env=%s path=/metrics: expected 401 when METRICS_ALLOW_OPEN=true and METRICS_SECRET empty, got %d", env, w.Code)
 			}
 		})
 	}

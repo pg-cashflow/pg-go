@@ -11,12 +11,11 @@ func registerAPIRoutes(r *gin.Engine, d Deps, h *Handlers, health gin.HandlerFun
 	api := r.Group("/api", NoStoreAPI())
 	api.GET("/healthz", health)
 	api.GET("/healthz/workers", workerHealthHandler(d.WorkerHealth))
-	api.GET("/metrics", metricsAuthForEnv(d.AppEnv, d.JWTSecret, d.MetricsSecret), h.Metrics)
 	api.GET("/push/vapid-public-key", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"public_key": d.VAPIDPublicKey})
 	})
 	api.GET("/join/invite/:code", ipRateLimit(60.0/60, 100), h.LookupInvite)
-	api.GET("/owner/calendar.ics", h.OwnerCalendarICS)
+	api.GET("/owner/calendar.ics", ipRateLimit(60.0/60, 20), h.OwnerCalendarICS)
 
 	// RequireSameOrigin is defense-in-depth behind SameSite=Strict cookies.
 	// It rejects browser-initiated cross-origin POSTs without preventing

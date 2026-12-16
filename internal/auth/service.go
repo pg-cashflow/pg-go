@@ -91,10 +91,12 @@ type Service struct {
 	refreshRepo    RefreshTokenRepository
 	inviteResolver InviteCodeResolver
 	phoneLimiter   PhoneLimiter
-	otpSecret      string
-	jwtSecret      string
-	auditHMACKey   string
-	cooldownWindow time.Duration
+	otpSecret             string
+	jwtSecret             string
+	refreshGraceKey       string
+	requireRefreshGrace   bool
+	auditHMACKey          string
+	cooldownWindow        time.Duration
 }
 
 // InviteCodeResolver resolves property vs slot invite codes (P0-B).
@@ -135,6 +137,17 @@ func (s *Service) SetMailer(m mailer.Mailer) {
 // SetRefreshTokenRepo enables refresh token family rotation and persistence.
 func (s *Service) SetRefreshTokenRepo(r RefreshTokenRepository) {
 	s.refreshRepo = r
+}
+
+// SetRefreshGraceKey sets the independent key used to protect refresh-token grace recovery payloads.
+func (s *Service) SetRefreshGraceKey(key string) {
+	s.refreshGraceKey = key
+}
+
+// SetRequireRefreshGraceKey enforces that an independent refresh grace key is configured
+// without falling back to jwtSecret (used in production and staging).
+func (s *Service) SetRequireRefreshGraceKey(require bool) {
+	s.requireRefreshGrace = require
 }
 
 // SetAuditHMACKey sets the independent HMAC key used for durable auth audit fingerprints.
@@ -917,6 +930,15 @@ func (s *Service) IssueSessionWithClient(ctx context.Context, user *domain.User,
 }
 
 func (s *Service) deriveGraceRecoveryKey() ([]byte, error) {
+	if s.refreshGraceKey != "" {
+		if s.refreshGraceKey == s.jwtSecret {
+			return nil, errors.New("auth: REFRESH_GRACE_KEY must not reuse JWT_SECRET")
+		}
+		return crypto.DeriveKeyHKDF([]byte(s.refreshGraceKey), nil, "pg-go:refresh-grace-recovery:v1")
+	}
+	if s.requireRefreshGrace {
+		return nil, errors.New("auth: REFRESH_GRACE_KEY is required")
+	}
 	if s.jwtSecret == "" {
 		return nil, nil
 	}

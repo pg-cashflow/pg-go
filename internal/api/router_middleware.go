@@ -48,13 +48,12 @@ func redactLogPath(rawPath string) string {
 	return basePath + "?" + vals.Encode()
 }
 
-// metricsAuth is the only gate for GET /metrics and GET /api/metrics.
-func metricsAuth(jwtSecret, metricsSecret string) gin.HandlerFunc {
-	return metricsAuthForEnv(os.Getenv("APP_ENV"), jwtSecret, metricsSecret)
+// metricsAuth is the only gate for GET /metrics.
+func metricsAuth(metricsSecret string) gin.HandlerFunc {
+	return metricsAuthForEnv(os.Getenv("APP_ENV"), metricsSecret)
 }
 
-func metricsAuthForEnv(appEnv, jwtSecret, metricsSecret string) gin.HandlerFunc {
-	_ = jwtSecret
+func metricsAuthForEnv(appEnv, metricsSecret string) gin.HandlerFunc {
 	isRestrictedEnv := strings.EqualFold(strings.TrimSpace(appEnv), "production") ||
 		strings.EqualFold(strings.TrimSpace(appEnv), "staging")
 	return func(c *gin.Context) {

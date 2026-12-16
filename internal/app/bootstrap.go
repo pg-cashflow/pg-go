@@ -156,6 +156,8 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	authSvc := auth.NewService(otpRepo, authIdentityRepo, tenantRepo, propertyRepo, gateway, cfg.OTPHMACSecret, cfg.JWTSecret)
 	authSvc.SetMailer(mail)
 	authSvc.SetRefreshTokenRepo(refreshRepo)
+	authSvc.SetRefreshGraceKey(cfg.RefreshGraceKey)
+	authSvc.SetRequireRefreshGraceKey(cfg.AppEnv == "production" || cfg.AppEnv == "staging")
 	authSvc.SetAuditHMACKey(cfg.AuthAuditHMACSecret)
 	authSvc.SetPhoneLimiter(api.NewFirebasePhoneLimiter(maintPool, cfg.OTPHMACSecret))
 	if cfg.FirebaseProjectID != "" {
