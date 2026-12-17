@@ -45,6 +45,10 @@ func (s *t4cGamificationStore) BeginTx(_ context.Context) (pgx.Tx, error) {
 	return nil, nil
 }
 
+func (s *t4cGamificationStore) LockTenantTx(_ context.Context, _ pgx.Tx, _ uuid.UUID) error {
+	return nil
+}
+
 func (s *t4cGamificationStore) GetSettings(_ context.Context, propID uuid.UUID) (*domain.PropertyGamificationSettings, error) {
 	return &domain.PropertyGamificationSettings{
 		PropertyID:          propID,
