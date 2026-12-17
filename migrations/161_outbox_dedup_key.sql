@@ -1,4 +1,6 @@
 -- Migration 161: Add optional dedup_key on outbox_events for idempotent domain-to-outbox enqueueing.
+SET lock_timeout = '5s';
+
 ALTER TABLE outbox_events
   ADD COLUMN IF NOT EXISTS dedup_key TEXT;
 

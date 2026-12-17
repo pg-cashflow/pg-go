@@ -41,12 +41,13 @@ func TestSettlement01_Live_FairQueueSelectionAndWorkerPermissions(t *testing.T) 
 		t.Fatalf("seed due: %v", err)
 	}
 
-	// Seed 55 paid Cashfree intents with settlement_next_attempt_at <= NOW().
+	// Seed 55 paid Cashfree intents with settlement_next_attempt_at well before any unrelated rows.
+	baseNextAt := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	orderIDs := make([]string, 55)
 	for i := 0; i < 55; i++ {
 		oid := fmt.Sprintf("s01-%s-%02d", uuid.NewString()[:8], i)
 		orderIDs[i] = oid
-		nextAt := time.Now().UTC().Add(-time.Duration(60-i) * time.Minute)
+		nextAt := baseNextAt.Add(time.Duration(i) * time.Minute)
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO payment_intents (id, due_id, provider, provider_order_id, cf_payment_id, amount_paise, status, expires_at, settlement_next_attempt_at)
 			VALUES ($1, $2, 'cashfree', $3, $4, 100000, 'paid', NOW() + interval '1 hour', $5)

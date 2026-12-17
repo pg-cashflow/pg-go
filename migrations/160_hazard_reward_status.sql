@@ -1,4 +1,6 @@
 -- Migration 160: Track explicit hazard reward_status for crash-safe reward recovery and DPDP eligibility holds.
+SET lock_timeout = '5s';
+
 ALTER TABLE hazards
   ADD COLUMN IF NOT EXISTS reward_status VARCHAR(32) NOT NULL DEFAULT 'pending';
 

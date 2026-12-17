@@ -1,4 +1,6 @@
 -- Migration 162: Durable settlement retry scheduling and fair candidate selection on payment_intents.
+SET lock_timeout = '5s';
+
 ALTER TABLE payment_intents
   ADD COLUMN IF NOT EXISTS settlement_sync_attempts INTEGER NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS settlement_next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
