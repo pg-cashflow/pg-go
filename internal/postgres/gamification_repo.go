@@ -1190,16 +1190,22 @@ func (r *GamificationRepo) ListHeldHazardIDsByTenant(ctx context.Context, proper
 	return ids, rows.Err()
 }
 
-// ListHeldHazardsBatch returns a bounded batch of resolved hazards awaiting age verification (uses idx_hazards_reward_held).
+// ListHeldHazardsBatch returns a bounded batch of actionable resolved hazards awaiting age verification
+// (excluding unknown-age tenants whose majority_date is still NULL and gamification is enabled).
 func (r *GamificationRepo) ListHeldHazardsBatch(ctx context.Context, limit int) ([]domain.HeldHazardRef, error) {
 	if limit <= 0 {
 		limit = 100
 	}
 	rows, err := r.pool.Query(ctx, `
-		SELECT property_id, id FROM hazards
-		WHERE status='resolved'
-		  AND reward_status='held_age_verification'
-		ORDER BY created_at ASC
+		SELECT h.property_id, h.id
+		FROM hazards h
+		JOIN tenants t
+		  ON t.id = h.reported_by_tenant_id
+		 AND t.property_id = h.property_id
+		WHERE h.status = 'resolved'
+		  AND h.reward_status = 'held_age_verification'
+		  AND (t.majority_date IS NOT NULL OR t.is_gamification_disabled = TRUE)
+		ORDER BY h.created_at ASC, h.id ASC
 		LIMIT $1`, limit)
 	if err != nil {
 		return nil, err

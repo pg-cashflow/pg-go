@@ -2,6 +2,8 @@ package finance
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"testing"
 	"time"
@@ -12,13 +14,13 @@ import (
 )
 
 type retryMockStore struct {
-	orderIDs     []string
-	attempts     map[string]int
-	nextAt       map[string]time.Time
-	errCodes     map[string]string
-	recordErr    error
-	upsertErr    error
-	upserted     []*domain.GatewaySettlement
+	orderIDs  []string
+	attempts  map[string]int
+	nextAt    map[string]time.Time
+	errCodes  map[string]string
+	recordErr error
+	upsertErr error
+	upserted  []*domain.GatewaySettlement
 }
 
 func newRetryMockStore(ids ...string) *retryMockStore {
@@ -72,6 +74,30 @@ type retryMockFetcher struct {
 
 func (f *retryMockFetcher) GetOrderSettlements(_ context.Context, orderID string) ([]cashfree.OrderSettlementRecord, error) {
 	return f.fn(orderID)
+}
+
+// settlementRetryBackoff mirrors the authoritative SQL backoff schedule for mock unit tests.
+func settlementRetryBackoff(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	shift := attempt - 1
+	if shift > 5 {
+		shift = 5
+	}
+	base := 15 * time.Minute * time.Duration(1<<shift)
+	if base > 480*time.Minute {
+		base = 480 * time.Minute
+	}
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		jitterMax := base / 10
+		if jitterMax > 0 {
+			j := time.Duration(binary.LittleEndian.Uint64(buf[:]) % uint64(jitterMax))
+			base += j
+		}
+	}
+	return base
 }
 
 func TestSettlement01_RetryStateMachine(t *testing.T) {

@@ -31,6 +31,7 @@ var (
 	ErrInvalidRewardValue     = errors.New("cash reward value is invalid or cannot be verified")
 	ErrRedemptionNotFound     = errors.New("redemption not found")
 	ErrRedemptionNotPending   = errors.New("cannot fulfil redemption: status is not pending")
+	ErrHazardReporterChanged  = errors.New("hazard reporter changed concurrently; retry")
 )
 
 // istZone is the fixed Indian Standard Time zone. Monthly caps and budgets use IST calendar months.
@@ -220,6 +221,10 @@ func (s *Service) awardPointsTx(
 	createdBy *uuid.UUID,
 	evalAt time.Time,
 ) (AwardResult, error) {
+	// Universal Lock Hierarchy step 1: lock tenant before property budget or ledger writes.
+	if err := s.store.LockTenantTx(ctx, tx, tenantID); err != nil {
+		return AwardResult{}, fmt.Errorf("lock tenant: %w", err)
+	}
 	tenant, err := s.tenants.GetByID(ctx, tenantID)
 	if err != nil {
 		return AwardResult{}, fmt.Errorf("%w: %v", ErrTenantNotFound, err)

@@ -2,8 +2,6 @@ package finance
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -264,29 +262,6 @@ func (r *SettlementReconciler) ReconcileWebhookSettlement(
 // OrderSettlementRetryStore persists durable exponential backoff state for unsettled paid orders.
 type OrderSettlementRetryStore interface {
 	RecordOrderSettlementAttempt(ctx context.Context, orderID string, errCode string, manualReview bool) (int, error)
-}
-
-func settlementRetryBackoff(attempt int) time.Duration {
-	if attempt < 1 {
-		attempt = 1
-	}
-	shift := attempt - 1
-	if shift > 5 {
-		shift = 5
-	}
-	base := 15 * time.Minute * time.Duration(1<<shift)
-	if base > 480*time.Minute {
-		base = 480 * time.Minute
-	}
-	var buf [8]byte
-	if _, err := rand.Read(buf[:]); err == nil {
-		jitterMax := base / 10
-		if jitterMax > 0 {
-			j := time.Duration(binary.LittleEndian.Uint64(buf[:]) % uint64(jitterMax))
-			base += j
-		}
-	}
-	return base
 }
 
 // SyncPendingOrderSettlements fetches order-level settlement records from Cashfree for paid

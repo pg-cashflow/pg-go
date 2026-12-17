@@ -195,14 +195,16 @@ func (s *Service) ResolveHazardWithRole(ctx context.Context, propertyID uuid.UUI
 	}
 
 	if status == "resolved" {
-		return s.processHazardReward(ctx, propertyID, hazardID, &resolvedBy)
+		_, _, err := s.processHazardReward(ctx, propertyID, hazardID, &resolvedBy)
+		return err
 	}
 	return nil
 }
 
 // RetryHeldHazardReward re-evaluates a previously held hazard reward (e.g. after age verification completes).
 func (s *Service) RetryHeldHazardReward(ctx context.Context, propertyID uuid.UUID, hazardID uuid.UUID) error {
-	return s.processHazardReward(ctx, propertyID, hazardID, nil)
+	_, _, err := s.processHazardReward(ctx, propertyID, hazardID, nil)
+	return err
 }
 
 // RetryHeldHazardRewardsForTenant recovers all resolved hazards held for age verification for a tenant.
@@ -213,85 +215,112 @@ func (s *Service) RetryHeldHazardRewardsForTenant(ctx context.Context, propertyI
 	}
 	var firstErr error
 	for _, hid := range ids {
-		if rErr := s.processHazardReward(ctx, propertyID, hid, nil); rErr != nil && firstErr == nil {
+		if _, _, rErr := s.processHazardReward(ctx, propertyID, hid, nil); rErr != nil && firstErr == nil {
 			firstErr = rErr
 		}
 	}
 	return firstErr
 }
 
-// RecoverHeldHazardRewardsBatch sweeps resolved hazards in held_age_verification status.
+// RecoverHeldHazardRewardsBatch sweeps actionable resolved hazards in held_age_verification status
+// and returns the count of rows that actually committed a state transition.
 func (s *Service) RecoverHeldHazardRewardsBatch(ctx context.Context, limit int) (int, error) {
 	refs, err := s.store.ListHeldHazardsBatch(ctx, limit)
 	if err != nil {
 		return 0, err
 	}
-	recovered := 0
+	transitionedCount := 0
 	var firstErr error
 	for _, ref := range refs {
-		if rErr := s.processHazardReward(ctx, ref.PropertyID, ref.HazardID, nil); rErr != nil {
+		_, transitioned, rErr := s.processHazardReward(ctx, ref.PropertyID, ref.HazardID, nil)
+		if rErr != nil {
 			if firstErr == nil {
 				firstErr = rErr
 			}
 			continue
 		}
-		recovered++
+		if transitioned {
+			transitionedCount++
+		}
 	}
-	return recovered, firstErr
+	return transitionedCount, firstErr
 }
 
-func (s *Service) processHazardReward(ctx context.Context, propertyID, hazardID uuid.UUID, resolvedBy *uuid.UUID) error {
+// processHazardReward executes Transaction B using Universal Lock Hierarchy (tenants -> hazards -> budget -> ledger -> streak):
+// 1. Non-locking GetHazardByID to obtain reported_by_tenant_id.
+// 2. BeginTx, LockTenantTx (step 1), GetHazardByIDForUpdateTx (step 2), verify reporter unchanged.
+// 3. Evaluate eligibility once under lock; skip DB write if outcome == h.RewardStatus; return (outcome, transitioned, err).
+func (s *Service) processHazardReward(ctx context.Context, propertyID, hazardID uuid.UUID, resolvedBy *uuid.UUID) (domain.HazardRewardStatus, bool, error) {
+	seed, err := s.store.GetHazardByID(ctx, hazardID)
+	if err != nil {
+		return "", false, err
+	}
+	if seed.PropertyID != propertyID || seed.ReportedByTenantID == uuid.Nil {
+		return "", false, domain.ErrNotFound
+	}
+
 	tx, err := s.store.BeginTx(ctx)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	if tx != nil {
 		defer func() { _ = tx.Rollback(ctx) }()
 	}
 
+	// Universal Lock Hierarchy step 1: lock tenant before hazard row.
+	if err := s.store.LockTenantTx(ctx, tx, seed.ReportedByTenantID); err != nil {
+		return "", false, fmt.Errorf("hazard resolved but lock tenant failed: %w", err)
+	}
+
+	// Universal Lock Hierarchy step 2: lock hazard row and verify reporter did not change.
 	h, err := s.store.GetHazardByIDForUpdateTx(ctx, tx, propertyID, hazardID)
 	if err != nil {
-		return err
+		return "", false, err
+	}
+	if h.ReportedByTenantID != seed.ReportedByTenantID {
+		return "", false, ErrHazardReporterChanged
 	}
 	if h.Status != "resolved" {
-		return nil
+		return h.RewardStatus, false, nil
 	}
 	// Terminal states: already awarded or permanently skipped.
 	if h.PointsAwarded || h.RewardStatus == domain.HazardRewardAwarded ||
 		h.RewardStatus == domain.HazardRewardSkippedMinor ||
 		h.RewardStatus == domain.HazardRewardSkippedOptOut ||
 		h.RewardStatus == domain.HazardRewardSkippedRejected {
-		return nil
-	}
-
-	if err := s.store.LockTenantTx(ctx, tx, h.ReportedByTenantID); err != nil {
-		return fmt.Errorf("hazard resolved but lock tenant failed: %w", err)
+		return h.RewardStatus, false, nil
 	}
 
 	tenant, err := s.tenants.GetByID(ctx, h.ReportedByTenantID)
 	if err != nil {
-		return fmt.Errorf("hazard resolved but tenant lookup failed: %w", err)
+		return "", false, fmt.Errorf("hazard resolved but tenant lookup failed: %w", err)
+	}
+	if tenant.PropertyID != propertyID {
+		return "", false, domain.ErrNotFound
 	}
 
 	// Evaluate DPDP eligibility once under tenant row lock at hazard creation date.
 	outcome := classifyEligibilityOutcome(tenant, h.CreatedAt)
 	if outcome != domain.HazardRewardAwarded {
+		if outcome == h.RewardStatus {
+			return outcome, false, nil
+		}
 		if markErr := s.store.MarkHazardRewardOutcomeTx(ctx, tx, propertyID, hazardID, outcome); markErr != nil {
-			return fmt.Errorf("mark hazard reward outcome %s: %w", outcome, markErr)
+			return "", false, fmt.Errorf("mark hazard reward outcome %s: %w", outcome, markErr)
 		}
 		if tx != nil {
 			if err := tx.Commit(ctx); err != nil {
-				return fmt.Errorf("commit hazard reward outcome tx: %w", err)
+				return "", false, fmt.Errorf("commit hazard reward outcome tx: %w", err)
 			}
 		}
-		return nil
+		return outcome, true, nil
 	}
 
 	refType := "hazard"
 	refID := h.ID.String()
 	res, awardErr := s.awardPointsForTenantTx(ctx, tx, tenant, "HAZARD_REPORT", &refType, &refID, resolvedBy, h.CreatedAt)
 	if awardErr != nil {
-		return fmt.Errorf("hazard resolved but reward award failed: %w", awardErr)
+		return "", false, fmt.Errorf("hazard resolved but reward award failed: %w", awardErr)
 	}
 	if res.Outcome != domain.HazardRewardAwarded || res.Entry == nil || res.Entry.ID == 0 {
 		// Never mark HazardRewardAwarded without a persisted ledger entry.
@@ -299,27 +328,30 @@ func (s *Service) processHazardReward(ctx context.Context, propertyID, hazardID 
 		if safeOutcome == "" || safeOutcome == domain.HazardRewardAwarded {
 			safeOutcome = domain.HazardRewardPending
 		}
+		if safeOutcome == h.RewardStatus {
+			return safeOutcome, false, nil
+		}
 		if markErr := s.store.MarkHazardRewardOutcomeTx(ctx, tx, propertyID, hazardID, safeOutcome); markErr != nil {
-			return fmt.Errorf("mark hazard reward outcome %s: %w", safeOutcome, markErr)
+			return "", false, fmt.Errorf("mark hazard reward outcome %s: %w", safeOutcome, markErr)
 		}
 		if tx != nil {
 			if err := tx.Commit(ctx); err != nil {
-				return fmt.Errorf("commit hazard reward outcome tx: %w", err)
+				return "", false, fmt.Errorf("commit hazard reward outcome tx: %w", err)
 			}
 		}
-		return nil
+		return safeOutcome, true, nil
 	}
 
 	if markErr := s.store.MarkHazardRewardOutcomeTx(ctx, tx, propertyID, hazardID, domain.HazardRewardAwarded); markErr != nil {
-		return fmt.Errorf("mark hazard reward awarded: %w", markErr)
+		return "", false, fmt.Errorf("mark hazard reward awarded: %w", markErr)
 	}
 
 	if tx != nil {
 		if err := tx.Commit(ctx); err != nil {
-			return fmt.Errorf("commit hazard reward tx: %w", err)
+			return "", false, fmt.Errorf("commit hazard reward tx: %w", err)
 		}
 	}
 
 	s.afterPointsAwarded(ctx, res)
-	return nil
+	return domain.HazardRewardAwarded, true, nil
 }

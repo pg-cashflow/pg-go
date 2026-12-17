@@ -435,3 +435,89 @@ func TestB4_U03_02_EligibilityConsistency_SingleLockedReadAndNoFalseAward(t *tes
 		t.Fatalf("expected consistent awarded state with 1 ledger entry, got hz=%+v entries=%d", hz, len(store.ledgerEntries))
 	}
 }
+
+type u0304BatchStore struct {
+	*u03RewardStore
+	heldRefs []domain.HeldHazardRef
+}
+
+func (s *u0304BatchStore) ListHeldHazardsBatch(_ context.Context, _ int) ([]domain.HeldHazardRef, error) {
+	return s.heldRefs, nil
+}
+
+func TestB4_U03_04_NoRedundantWriteWhenStillHeld_AndCountOnlyTransitions(t *testing.T) {
+	ctx := context.Background()
+	propID := uuid.New()
+	tid := uuid.New()
+	hid := uuid.New()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	store := &u0304BatchStore{
+		u03RewardStore: newU03RewardStore(),
+		heldRefs:       []domain.HeldHazardRef{{PropertyID: propID, HazardID: hid}},
+	}
+	store.hazards[hid] = domain.HazardReport{
+		ID:                 hid,
+		PropertyID:         propID,
+		ReportedByTenantID: tid,
+		Status:             "resolved",
+		RewardStatus:       domain.HazardRewardHeldAgeVerification,
+		CreatedAt:          now,
+	}
+	tenants := &memTenantRepo{tenants: map[uuid.UUID]*domain.Tenant{
+		tid: {ID: tid, PropertyID: propID, MajorityDate: nil},
+	}}
+	svc := NewService(store, tenants, &noopDueWriter{}, &u01EventRecorder{}, NewBlobStore())
+
+	recovered, err := svc.RecoverHeldHazardRewardsBatch(ctx, 100)
+	if err != nil {
+		t.Fatalf("RecoverHeldHazardRewardsBatch: %v", err)
+	}
+	if recovered != 0 {
+		t.Fatalf("expected 0 transitions when tenant remains unknown-age, got %d", recovered)
+	}
+	if store.markOutcomeCalls != 0 {
+		t.Fatalf("expected 0 redundant MarkHazardRewardOutcomeTx writes, got %d", store.markOutcomeCalls)
+	}
+}
+
+type reporterSwapStore struct {
+	*u03RewardStore
+	swappedTenantID uuid.UUID
+}
+
+func (s *reporterSwapStore) GetHazardByIDForUpdateTx(_ context.Context, _ pgx.Tx, propertyID, id uuid.UUID) (*domain.HazardReport, error) {
+	hz, ok := s.hazards[id]
+	if !ok || hz.PropertyID != propertyID {
+		return nil, domain.ErrNotFound
+	}
+	hz.ReportedByTenantID = s.swappedTenantID
+	return &hz, nil
+}
+
+func TestB4_U03_05_ReporterChangedAfterPreRead_AbortsSafely(t *testing.T) {
+	ctx := context.Background()
+	propID := uuid.New()
+	tid1 := uuid.New()
+	tid2 := uuid.New()
+	hid := uuid.New()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	store := &reporterSwapStore{
+		u03RewardStore:  newU03RewardStore(),
+		swappedTenantID: tid2,
+	}
+	store.hazards[hid] = domain.HazardReport{
+		ID:                 hid,
+		PropertyID:         propID,
+		ReportedByTenantID: tid1,
+		Status:             "resolved",
+		RewardStatus:       domain.HazardRewardPending,
+		CreatedAt:          now,
+	}
+	svc := NewService(store, &memTenantRepo{}, &noopDueWriter{}, &u01EventRecorder{}, NewBlobStore())
+
+	if err := svc.RetryHeldHazardReward(ctx, propID, hid); !errors.Is(err, ErrHazardReporterChanged) {
+		t.Fatalf("expected ErrHazardReporterChanged, got %v", err)
+	}
+}

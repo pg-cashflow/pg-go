@@ -1071,15 +1071,15 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 		_ = isDedupable
 		_ = majorityDate
 		ocrJSON, _ := json.Marshal(map[string]any{
-			"document_type":      "aadhaar",
-			"source":             "digilocker",
-			"name":               doc.Name,
-			"dob":                doc.DOB,
-			"gender":             doc.Gender,
-			"masked_uid":         doc.MaskedUID,
-			"name_mismatch":      nameMismatch,
-			"name_match_score":   nameCmp.Score,
-			"name_match_reason":  nameCmp.Reason,
+			"document_type":     "aadhaar",
+			"source":            "digilocker",
+			"name":              doc.Name,
+			"dob":               doc.DOB,
+			"gender":            doc.Gender,
+			"masked_uid":        doc.MaskedUID,
+			"name_mismatch":     nameMismatch,
+			"name_match_score":  nameCmp.Score,
+			"name_match_reason": nameCmp.Reason,
 		})
 		return s.repo.SubmitManualReviewTx(ctx, v.ID, doc.MaskedUID, identityHash, string(ocrJSON), "", doc.PhotoBytes, "image/jpeg", actor, "aadhaar")
 	}
