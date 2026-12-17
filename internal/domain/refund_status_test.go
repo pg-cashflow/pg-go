@@ -69,3 +69,22 @@ func TestMergeRefundStatus(t *testing.T) {
 		t.Error("IsTerminalRefundStatus wrong")
 	}
 }
+
+func TestMergeRefundStatus_PreservesLegitimateNonTerminalTransitions(t *testing.T) {
+	cases := []struct {
+		name string
+		cur  string
+		in   string
+		want string
+	}{
+		{"initiated -> needs_review", RefundStatusInitiated, RefundStatusNeedsReview, RefundStatusNeedsReview},
+		{"on_hold -> pending", RefundStatusOnHold, RefundStatusPending, RefundStatusPending},
+		{"needs_review -> pending", RefundStatusNeedsReview, RefundStatusPending, RefundStatusPending},
+		{"pending -> succeeded", RefundStatusPending, RefundStatusSucceeded, RefundStatusSucceeded},
+	}
+	for _, tc := range cases {
+		if got := MergeRefundStatus(tc.cur, tc.in); got != tc.want {
+			t.Errorf("%s: MergeRefundStatus(%q, %q) = %q, want %q", tc.name, tc.cur, tc.in, got, tc.want)
+		}
+	}
+}

@@ -988,6 +988,27 @@ func (r *PaymentRepo) CreateOrUpdateRefund(ctx context.Context, ref *domain.Gate
 	return err
 }
 
+// MarkRefundNeedsReviewIfInitiated transitions a refund to 'needs_review' only if it is
+// still 'initiated' in the database, preventing stale 404 poll observations from overwriting
+// newer gateway-confirmed states (such as 'pending', 'on_hold', or 'succeeded').
+func (r *PaymentRepo) MarkRefundNeedsReviewIfInitiated(ctx context.Context, refundID uuid.UUID) (bool, error) {
+	if refundID == uuid.Nil {
+		return false, errors.New("mark refund needs_review: invalid refund identity")
+	}
+	tag, err := r.db.Exec(ctx, `
+		UPDATE gateway_refunds
+		SET status = $2,
+		    updated_at = NOW()
+		WHERE id = $1
+		  AND status = $3`,
+		refundID, domain.RefundStatusNeedsReview, domain.RefundStatusInitiated,
+	)
+	if err != nil {
+		return false, fmt.Errorf("mark refund needs_review if initiated: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
 func (r *PaymentRepo) CreateRefundAllocation(ctx context.Context, alloc *domain.RefundAllocation) error {
 	dueID := uuid.Nil
 	if alloc.DueID != nil {

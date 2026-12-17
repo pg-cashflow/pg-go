@@ -26,12 +26,14 @@ func TestGetPaymentRefundHistory(t *testing.T) {
 	ownerID := uuid.New()
 
 	now := time.Now().UTC()
+	createdAt := now.Add(-10 * 24 * time.Hour)
 	basePayment := &domain.Payment{
-		ID:         paymentID,
-		PropertyID: &propID,
-		TenantID:   tenantID,
-		Amount:     5000,
-		CreatedAt:  now.Add(-10 * 24 * time.Hour),
+		ID:                paymentID,
+		PropertyID:        &propID,
+		TenantID:          tenantID,
+		Amount:            5000,
+		CreatedAt:         createdAt,
+		ProviderPaymentAt: &createdAt,
 	}
 
 	refRef1 := "rf_test_history_1"
@@ -159,7 +161,9 @@ func TestGetPaymentRefundHistory(t *testing.T) {
 		expiredID := uuid.New()
 		expired := *basePayment
 		expired.ID = expiredID
-		expired.CreatedAt = time.Now().UTC().Add(-121 * 24 * time.Hour)
+		expiredAt := time.Now().UTC().Add(-121 * 24 * time.Hour)
+		expired.CreatedAt = expiredAt
+		expired.ProviderPaymentAt = &expiredAt
 		repo.payments[expiredID] = &expired
 
 		req := httptest.NewRequest(http.MethodGet, "/api/owner/payments/"+expiredID.String()+"/refunds", nil)

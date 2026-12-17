@@ -114,10 +114,6 @@ const (
 	CodePreferencesInvalidLocale  Code = "preferences.invalidLocale"
 	CodePreferencesInvalidTheme   Code = "preferences.invalidTheme"
 	CodePreferencesNoFields       Code = "preferences.noFields"
-
-	// Push
-	CodePushEndpointInvalid  Code = "push.endpointInvalid"
-	CodePushEndpointConflict Code = "push.endpointConflict"
 )
 
 // AllCodes is the canonical slice of every error code.
@@ -211,9 +207,6 @@ var AllCodes = []Code{
 	CodePreferencesInvalidLocale,
 	CodePreferencesInvalidTheme,
 	CodePreferencesNoFields,
-
-	CodePushEndpointInvalid,
-	CodePushEndpointConflict,
 
 	CodeRefundReasonLength,
 	CodeRefundReasonCharacters,

@@ -136,3 +136,216 @@ func TestPaymentCommandWorker_RetryAgeAfterRequeue(t *testing.T) {
 		t.Fatalf("expected requeued command >48h past LastRequeuedAt to dead-letter (anchor=%v)", expiredAnchor)
 	}
 }
+
+func TestPaymentCommandWorker_RefundLeaseContentionDoesNotConsumeRetryBudget(t *testing.T) {
+	refundID := uuid.New()
+	propID := uuid.New()
+
+	payloadBytes, err := json.Marshal(domain.RefundDispatchPayload{
+		PropertyID: propID,
+		RefundID:   refundID,
+	})
+	if err != nil {
+		t.Fatalf("marshal payload error: %v", err)
+	}
+
+	rawOrder, _ := json.Marshal(map[string]any{"order_id": "order_c5_1"})
+	refRef := "rf_c5_1"
+	repo := &mockRefundRepo{
+		refunds: map[uuid.UUID]*domain.GatewayRefund{
+			refundID: {
+				ID:              refundID,
+				RefundReference: &refRef,
+				Status:          domain.RefundStatusInitiated,
+				AmountPaise:     50000,
+				RawPayload:      rawOrder,
+			},
+		},
+	}
+	cf := &mockCFRefundClient{}
+	locker := &mockLocker{acquired: false}
+	dispatcher := NewRefundGatewayDispatcher(repo, cf, locker)
+	w := NewPaymentCommandWorker(nil, nil, dispatcher)
+
+	cmd := &domain.PaymentCommand{
+		ID:          301,
+		CommandType: domain.PaymentCommandRefundDispatch,
+		PropertyID:  propID,
+		SourceID:    refundID,
+		Payload:     payloadBytes,
+		MaxAttempts: 5,
+	}
+
+	execErr := w.executeCommand(context.Background(), cmd)
+	if execErr == nil {
+		t.Fatal("expected non-nil deferral error when refund operation lease is held by another worker")
+	}
+	if cf.calls != 0 {
+		t.Fatalf("expected 0 Cashfree calls under lock contention, got %d", cf.calls)
+	}
+
+	// PaymentCommandWorker.ProcessSingleCommand treats any ordinary error as a failure that
+	// increments attempt_count and dead-letters at max_attempts (5). Only a typed lease-busy
+	// deferral can be rescheduled without consuming the retry budget.
+	if !errors.Is(execErr, ErrRefundLeaseBusy) {
+		t.Fatalf("C5-1: refund lock contention returned ordinary failure (%v), want ErrRefundLeaseBusy", execErr)
+	}
+}
+
+type fakePaymentCommandStore struct {
+	cmd              *domain.PaymentCommand
+	markCompletedHit int
+	recordFailureHit int
+}
+
+func (s *fakePaymentCommandStore) ListPendingCommandIDs(_ context.Context, _ int) ([]int64, error) {
+	if s.cmd == nil || s.cmd.Status != domain.PaymentCommandStatusPending {
+		return nil, nil
+	}
+	return []int64{s.cmd.ID}, nil
+}
+
+func (s *fakePaymentCommandStore) ClaimCommand(_ context.Context, id int64, leaseDuration time.Duration) (*domain.PaymentCommand, error) {
+	if s.cmd == nil || s.cmd.ID != id || s.cmd.Status != domain.PaymentCommandStatusPending {
+		return nil, nil
+	}
+	// Mirrors PaymentCommandRepo.LockAndClaimCommandTx: increments attempt_count and fence_token at claim time.
+	s.cmd.AttemptCount++
+	s.cmd.FenceToken++
+	s.cmd.Status = domain.PaymentCommandStatusProcessing
+	leaseEnd := time.Now().UTC().Add(leaseDuration)
+	s.cmd.LockedUntil = &leaseEnd
+
+	copyCmd := *s.cmd
+	return &copyCmd, nil
+}
+
+func (s *fakePaymentCommandStore) MarkCompleted(_ context.Context, id int64, fenceToken int64) error {
+	if s.cmd == nil || s.cmd.ID != id || s.cmd.FenceToken != fenceToken || s.cmd.Status != domain.PaymentCommandStatusProcessing {
+		return domain.ErrPaymentCommandLeaseLost
+	}
+	s.markCompletedHit++
+	s.cmd.Status = domain.PaymentCommandStatusCompleted
+	s.cmd.LockedUntil = nil
+	now := time.Now().UTC()
+	s.cmd.ProcessedAt = &now
+	return nil
+}
+
+func (s *fakePaymentCommandStore) Reschedule(_ context.Context, cmd *domain.PaymentCommand, retryDelay time.Duration) error {
+	if s.cmd == nil || s.cmd.ID != cmd.ID || s.cmd.FenceToken != cmd.FenceToken || s.cmd.Status != domain.PaymentCommandStatusProcessing {
+		return domain.ErrPaymentCommandLeaseLost
+	}
+	if s.cmd.AttemptCount > 0 {
+		s.cmd.AttemptCount--
+	}
+	s.cmd.Status = domain.PaymentCommandStatusPending
+	s.cmd.LockedUntil = nil
+	s.cmd.NextRetryAt = time.Now().UTC().Add(retryDelay)
+	return nil
+}
+
+func (s *fakePaymentCommandStore) RecordFailure(_ context.Context, cmd *domain.PaymentCommand, errorMsg string, retryDelay time.Duration) error {
+	if s.cmd == nil || s.cmd.ID != cmd.ID || s.cmd.FenceToken != cmd.FenceToken || s.cmd.Status != domain.PaymentCommandStatusProcessing {
+		return domain.ErrPaymentCommandLeaseLost
+	}
+	s.recordFailureHit++
+	s.cmd.LastError = &errorMsg
+	s.cmd.LockedUntil = nil
+	retryAnchor := cmd.RetryWindowStart()
+	if cmd.AttemptCount >= cmd.MaxAttempts || (!retryAnchor.IsZero() && time.Since(retryAnchor) > domain.MaxPaymentCommandRetryAge) {
+		s.cmd.Status = domain.PaymentCommandStatusDeadLetter
+		now := time.Now().UTC()
+		s.cmd.FailedAt = &now
+		return nil
+	}
+	s.cmd.Status = domain.PaymentCommandStatusPending
+	s.cmd.NextRetryAt = time.Now().UTC().Add(retryDelay)
+	return nil
+}
+
+type stubPaymentCommandAlerter struct {
+	calls int
+}
+
+func (a *stubPaymentCommandAlerter) NotifyPaymentCommandDeadLetter(_ context.Context, _ *domain.PaymentCommand, _ string) error {
+	a.calls++
+	return nil
+}
+
+func TestPaymentCommandWorker_ProcessSingleCommand_RefundLeaseContentionPreservesRetryBudget(t *testing.T) {
+	refundID := uuid.New()
+	propID := uuid.New()
+
+	payloadBytes, err := json.Marshal(domain.RefundDispatchPayload{
+		PropertyID: propID,
+		RefundID:   refundID,
+	})
+	if err != nil {
+		t.Fatalf("marshal payload error: %v", err)
+	}
+
+	rawOrder, _ := json.Marshal(map[string]any{"order_id": "order_c5_1_full"})
+	refRef := "rf_c5_1_full"
+	refundRepo := &mockRefundRepo{
+		refunds: map[uuid.UUID]*domain.GatewayRefund{
+			refundID: {
+				ID:              refundID,
+				RefundReference: &refRef,
+				Status:          domain.RefundStatusInitiated,
+				AmountPaise:     50000,
+				RawPayload:      rawOrder,
+			},
+		},
+	}
+	cf := &mockCFRefundClient{}
+	locker := &mockLocker{acquired: false}
+	dispatcher := NewRefundGatewayDispatcher(refundRepo, cf, locker)
+
+	const initialAttempts = 4
+	const initialFence = int64(1)
+	store := &fakePaymentCommandStore{
+		cmd: &domain.PaymentCommand{
+			ID:           302,
+			CommandType:  domain.PaymentCommandRefundDispatch,
+			PropertyID:   propID,
+			SourceID:     refundID,
+			Payload:      payloadBytes,
+			Status:       domain.PaymentCommandStatusPending,
+			AttemptCount: initialAttempts,
+			MaxAttempts:  5,
+			FenceToken:   initialFence,
+			CreatedAt:    time.Now().UTC(),
+		},
+	}
+	alerter := &stubPaymentCommandAlerter{}
+	w := newPaymentCommandWorkerWithStore(store, dispatcher, alerter)
+
+	before := time.Now().UTC()
+	procErr := w.ProcessSingleCommand(context.Background(), store.cmd.ID)
+	if procErr != nil {
+		t.Errorf("C5-1: ProcessSingleCommand returned error %v; lease contention should reschedule cleanly with nil", procErr)
+	}
+
+	if cf.calls != 0 {
+		t.Fatalf("expected 0 Cashfree calls under lock contention, got %d", cf.calls)
+	}
+	if alerter.calls != 0 {
+		t.Errorf("C5-1: expected 0 dead-letter alerts on lease contention, got %d", alerter.calls)
+	}
+	if store.cmd.Status != domain.PaymentCommandStatusPending {
+		t.Errorf("C5-1: expected command status %q after lease contention, got %q", domain.PaymentCommandStatusPending, store.cmd.Status)
+	}
+	if store.cmd.AttemptCount != initialAttempts {
+		t.Errorf("C5-1: expected attempt_count to remain %d after lease contention, got %d", initialAttempts, store.cmd.AttemptCount)
+	}
+	if store.cmd.LockedUntil != nil {
+		t.Errorf("C5-1: expected locked_until to be nil, got %v", store.cmd.LockedUntil)
+	}
+	if !store.cmd.NextRetryAt.After(before) {
+		t.Errorf("C5-1: expected next_retry_at (%v) to advance after %v", store.cmd.NextRetryAt, before)
+	}
+	if store.cmd.FenceToken != initialFence+1 {
+		t.Errorf("C5-1: expected valid incremented fence_token %d, got %d", initialFence+1, store.cmd.FenceToken)
+	}
+}

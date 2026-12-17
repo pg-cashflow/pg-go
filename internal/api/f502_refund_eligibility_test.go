@@ -225,10 +225,23 @@ func (r f502FakeRow) Scan(dest ...any) error {
 	return r.scanFn(dest...)
 }
 
+type f502FakeRows struct {
+	pgx.Rows
+}
+
+func (f502FakeRows) Next() bool        { return false }
+func (f502FakeRows) Err() error        { return nil }
+func (f502FakeRows) Close()            {}
+func (f502FakeRows) Scan(...any) error { return nil }
+
 type f502FakeTx struct {
 	pgx.Tx
 	providerPaymentAt *time.Time
 	insertsExecuted   int
+}
+
+func (tx *f502FakeTx) Query(_ context.Context, _ string, _ ...any) (pgx.Rows, error) {
+	return f502FakeRows{}, nil
 }
 
 func (tx *f502FakeTx) Exec(_ context.Context, sql string, _ ...any) (pgconn.CommandTag, error) {
@@ -242,7 +255,7 @@ func (tx *f502FakeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row 
 	switch {
 	case strings.Contains(sql, "FROM tenants WHERE id"):
 		return f502FakeRow{scanFn: func(dest ...any) error {
-			*(dest[0].(*string)) = "active"
+			*(dest[0].(*uuid.UUID)) = uuid.New()
 			return nil
 		}}
 	case strings.Contains(sql, "FROM dues WHERE"):

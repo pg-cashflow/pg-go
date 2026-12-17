@@ -26,6 +26,8 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
 
+func ptrTime(t time.Time) *time.Time { return &t }
+
 type mockCFClient struct {
 	mu                  sync.Mutex
 	refundCalls         int
@@ -572,6 +574,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 		_ = gwRepo.CreateAllocation(context.Background(), basePayment.ID, dueID, 550000)
@@ -644,6 +647,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 
@@ -700,6 +704,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 		_ = gwRepo.CreateAllocation(context.Background(), basePayment.ID, dueID, 550000)
@@ -816,6 +821,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 		_ = gwRepo.CreateAllocation(context.Background(), basePayment.ID, dueID, 550000)
@@ -903,6 +909,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 		_ = gwRepo.CreateAllocation(context.Background(), basePayment.ID, dueID, 550000)
@@ -1008,6 +1015,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 		_ = gwRepo.CreateAllocation(context.Background(), basePayment.ID, dueID, 550000)
@@ -1086,6 +1094,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 		_ = gwRepo.CreateAllocation(context.Background(), basePayment.ID, dueID, 550000)
@@ -1135,6 +1144,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 
@@ -1198,6 +1208,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 
@@ -1252,6 +1263,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 
@@ -1304,6 +1316,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 
@@ -1354,6 +1367,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 		_ = gwRepo.CreateAllocation(context.Background(), basePayment.ID, dueID, 550000)
@@ -1429,6 +1443,7 @@ func TestOwnerRefundPayment_UnitScenarios(t *testing.T) {
 			CFPaymentID:       &cfPayID,
 			ProviderPaymentID: &cfPayID,
 			CreatedAt:         time.Now(),
+			ProviderPaymentAt: ptrTime(time.Now().UTC()),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 		_ = gwRepo.CreateAllocation(context.Background(), basePayment.ID, dueID, 550000)
@@ -2064,6 +2079,7 @@ func TestManagerRefundPayment_ToggleAndCapability(t *testing.T) {
 			ProviderPaymentID: &cfPayID,
 			PropertyID:        &propID,
 			CreatedAt:         time.Now().Add(-1 * time.Hour),
+			ProviderPaymentAt: ptrTime(time.Now().UTC().Add(-1 * time.Hour)),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 		_ = gwRepo.CreateAllocation(context.Background(), basePayment.ID, dueID, 550000)
@@ -2159,6 +2175,7 @@ func TestOwnerRefundPayment_ReasonValidation(t *testing.T) {
 			ProviderPaymentID: &cfPayID,
 			PropertyID:        &propID,
 			CreatedAt:         time.Now().Add(-1 * time.Hour),
+			ProviderPaymentAt: ptrTime(time.Now().UTC().Add(-1 * time.Hour)),
 		}
 		_ = gwRepo.Create(context.Background(), basePayment)
 		_ = gwRepo.CreateAllocation(context.Background(), basePayment.ID, dueID, 550000)

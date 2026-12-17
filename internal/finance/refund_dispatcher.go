@@ -66,7 +66,7 @@ func (d *RefundGatewayDispatcher) DispatchRefund(ctx context.Context, refundID u
 			return fmt.Errorf("refund dispatcher: acquire lock for refund %s: %w", refundID, err)
 		}
 		if !acquired {
-			return fmt.Errorf("refund dispatcher: refund %s is busy with another operation", refundID)
+			return fmt.Errorf("%w: refund %s is busy with another operation", ErrRefundLeaseBusy, refundID)
 		}
 		defer unlock()
 	}

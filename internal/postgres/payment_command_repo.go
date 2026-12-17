@@ -250,3 +250,37 @@ func (r *PaymentCommandRepo) RecordCommandFailureTx(
 	}
 	return nil
 }
+
+// RescheduleCommandTx returns a claimed command to 'pending' without consuming retry budget,
+// reversing the claim-time attempt_count increment only while the fencing token and lease are still valid.
+func (r *PaymentCommandRepo) RescheduleCommandTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	cmd *domain.PaymentCommand,
+	retryDelay time.Duration,
+) error {
+	nextRetry := time.Now().UTC().Add(retryDelay)
+	var restoredAttempts int
+	err := tx.QueryRow(ctx, `
+		UPDATE payment_commands
+		SET status = 'pending',
+		    attempt_count = GREATEST(attempt_count - 1, 0),
+		    next_retry_at = $2,
+		    locked_until = NULL
+		WHERE id = $1
+		  AND fence_token = $3
+		  AND status = 'processing'
+		  AND locked_until > now()
+		RETURNING attempt_count`, cmd.ID, nextRetry, cmd.FenceToken).Scan(&restoredAttempts)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrPaymentCommandLeaseLost
+		}
+		return err
+	}
+	cmd.Status = domain.PaymentCommandStatusPending
+	cmd.AttemptCount = restoredAttempts
+	cmd.LockedUntil = nil
+	cmd.NextRetryAt = nextRetry
+	return nil
+}

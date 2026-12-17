@@ -82,8 +82,6 @@
   "preferences.invalidLocale",
   "preferences.invalidTheme",
   "preferences.noFields",
-  "push.endpointInvalid",
-  "push.endpointConflict",
   "payment.refundReasonLength",
   "payment.refundReasonCharacters",
   "payment.refundManagerLimitExceeded",
@@ -91,8 +89,8 @@
   "payment.refundDuplicateApprover",
   "payment.refundStaleApproval",
   "payment.refundDualControlRequired",
+  "payment.refundCancellationUnsupported",
   "payment.bankAccountInvalid",
   "payment.bankNameMismatch",
-  "payment.bankVerifierUnavailable",
-  "payment.refundCancellationUnsupported"
+  "payment.bankVerifierUnavailable"
 ]

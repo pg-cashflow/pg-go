@@ -2,7 +2,9 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -325,6 +327,7 @@ func TestCashfreePollReconcilesStuckRefund(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: refundClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 
@@ -361,6 +364,7 @@ func TestCashfreePollReconcilesOnHoldRefund(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: refundClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 
@@ -407,6 +411,21 @@ func (s *stubRefundReconciler) ReconcileRefundTransition(_ context.Context, ref 
 	return nil
 }
 
+func (s *stubRefundReconciler) MarkRefundNeedsReviewIfInitiated(_ context.Context, refundID uuid.UUID) (bool, error) {
+	for i := range s.list {
+		if s.list[i].ID == refundID {
+			if s.list[i].Status != domain.RefundStatusInitiated {
+				return false, nil
+			}
+			s.list[i].Status = domain.RefundStatusNeedsReview
+			s.reconciledID = refundID
+			s.reconciledStatus = domain.RefundStatusNeedsReview
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (s *stubRefundReconciler) GetRefundDueIDs(_ context.Context, refundID uuid.UUID) ([]uuid.UUID, error) {
 	return []uuid.UUID{uuid.MustParse("00000000-0000-0000-0000-000000000010")}, nil
 }
@@ -449,6 +468,7 @@ func TestCashfreePollReconcilesStuckRefundWithReconciler(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: refundClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 
@@ -492,6 +512,7 @@ func TestCashfreePollReconcilesStuckRefundClawsBackReferral(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: refundClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Referrals:    referralTracker,
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
@@ -528,6 +549,7 @@ func TestCashfreePollReconcilesStuckInitiatedRefundToOnHoldOn404(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: refundClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 
@@ -568,6 +590,7 @@ func TestCashfreePollIgnores500With404InBody(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: refundClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 
@@ -602,6 +625,7 @@ func TestCashfreePollLeavesInitiatedRefundWhenOrderIDEmpty(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: refundClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 
@@ -676,6 +700,7 @@ func TestCashfreePollInitiated404WithinGraceWindowDoesNotReconcile(t *testing.T)
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: resubmitClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 
@@ -737,6 +762,7 @@ func TestCashfreePollInitiated404BeyondGracePeriodReconcilesToNeedsReview(t *tes
 	job := &CashfreePollJob{
 		Refunds:       refundRepo,
 		RefundClient:  resubmitClient,
+		RefundLocker:  &c5SpyRefundLocker{},
 		RefundAlerter: alerter,
 		Now:           func() time.Time { return time.Now().UTC() },
 	}
@@ -786,6 +812,7 @@ func TestCashfreePollReconcilesRejectedRefundToFailed(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: client,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 
@@ -834,6 +861,7 @@ func TestCashfreePollStopsOn429RateLimit(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: countingClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 
@@ -870,6 +898,7 @@ func TestCashfreePoll_RejectsOrderIDMismatch(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: refundClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 	if err := job.Run(context.Background()); err != nil {
@@ -904,6 +933,7 @@ func TestCashfreePoll_RejectsRefundIDMismatch(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: refundClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 	if err := job.Run(context.Background()); err != nil {
@@ -938,6 +968,7 @@ func TestCashfreePoll_RejectsAmountMismatch(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: refundClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 	if err := job.Run(context.Background()); err != nil {
@@ -974,6 +1005,7 @@ func TestCashfreePoll_RejectsCFRefundIDMismatch(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: refundClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 	if err := job.Run(context.Background()); err != nil {
@@ -1007,6 +1039,7 @@ func TestCashfreePoll_PersistsDiscoveredCFRefundIDWhenStatusUnchanged(t *testing
 	job := &CashfreePollJob{
 		Refunds:      refundRepo,
 		RefundClient: refundClient,
+		RefundLocker: &c5SpyRefundLocker{},
 		Now:          func() time.Time { return time.Now().UTC() },
 	}
 	if err := job.Run(context.Background()); err != nil {
@@ -1047,6 +1080,7 @@ func TestCashfreePollStuckBeyond72HoursAlertsOperator(t *testing.T) {
 	job := &CashfreePollJob{
 		Refunds:       refundRepo,
 		RefundClient:  refundClient,
+		RefundLocker:  &c5SpyRefundLocker{},
 		RefundAlerter: alerter,
 		Now:           func() time.Time { return time.Now().UTC() },
 	}
@@ -1059,3 +1093,523 @@ func TestCashfreePollStuckBeyond72HoursAlertsOperator(t *testing.T) {
 }
 
 var _ GatewaySettler = (*payment.Service)(nil)
+
+type c5ConcurrentRefundRepo struct {
+	mu      sync.Mutex
+	refund  domain.GatewayRefund
+	history []string
+}
+
+func (r *c5ConcurrentRefundRepo) ListStaleNonTerminalRefunds(_ context.Context, _ time.Time) ([]domain.GatewayRefund, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return []domain.GatewayRefund{r.refund}, nil
+}
+
+func (r *c5ConcurrentRefundRepo) CreateOrUpdateRefund(_ context.Context, ref *domain.GatewayRefund) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	merged := domain.MergeRefundStatus(r.refund.Status, ref.Status)
+	r.refund.Status = merged
+	ref.Status = merged
+	r.history = append(r.history, merged)
+	return nil
+}
+
+func (r *c5ConcurrentRefundRepo) ReconcileRefundTransition(_ context.Context, ref *domain.GatewayRefund, newStatus string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Mirrors PaymentRepo.CreateOrUpdateRefund / domain.MergeRefundStatus:
+	// terminal statuses are protected, but non-terminal statuses accept incoming values.
+	merged := domain.MergeRefundStatus(r.refund.Status, newStatus)
+	r.refund.Status = merged
+	if ref.CFRefundID != nil {
+		idCopy := *ref.CFRefundID
+		r.refund.CFRefundID = &idCopy
+	}
+	ref.Status = merged
+	r.history = append(r.history, merged)
+	return nil
+}
+
+func (r *c5ConcurrentRefundRepo) status() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.refund.Status
+}
+
+func (r *c5ConcurrentRefundRepo) MarkRefundNeedsReviewIfInitiated(_ context.Context, refundID uuid.UUID) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.refund.ID != refundID || r.refund.Status != domain.RefundStatusInitiated {
+		return false, nil
+	}
+	r.refund.Status = domain.RefundStatusNeedsReview
+	r.history = append(r.history, domain.RefundStatusNeedsReview)
+	return true, nil
+}
+
+type c5SpyRefundLocker struct {
+	mu    sync.Mutex
+	held  bool
+	calls int
+}
+
+func (l *c5SpyRefundLocker) TryLockRefundOperation(_ context.Context, _ uuid.UUID) (bool, func(), error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls++
+	if l.held {
+		return false, func() {}, nil
+	}
+	l.held = true
+	return true, func() {
+		l.mu.Lock()
+		l.held = false
+		l.mu.Unlock()
+	}, nil
+}
+
+type c5Barrier404Client struct {
+	observed404   chan struct{}
+	allowContinue chan struct{}
+}
+
+func (c *c5Barrier404Client) FetchRefundStatus(_ context.Context, _, _ string) (*cashfree.RefundDetails, error) {
+	close(c.observed404)
+	<-c.allowContinue
+	return nil, &cashfree.APIError{StatusCode: http.StatusNotFound, Status: "404 Not Found", Body: "refund not found"}
+}
+
+func TestCashfreePoll_ConcurrentDispatchPreventsStaleNeedsReviewOverwrite(t *testing.T) {
+	refID := uuid.New()
+	refRef := "rf_c5_2"
+	now := time.Now().UTC()
+
+	repo := &c5ConcurrentRefundRepo{
+		refund: domain.GatewayRefund{
+			ID:              refID,
+			RefundReference: &refRef,
+			RawPayload:      []byte(`{"order_id":"order_c5_2"}`),
+			Status:          domain.RefundStatusInitiated,
+			AmountPaise:     200000,
+			CreatedAt:       now.Add(-45 * time.Minute),
+		},
+	}
+	locker := &c5SpyRefundLocker{}
+	client := &c5Barrier404Client{
+		observed404:   make(chan struct{}),
+		allowContinue: make(chan struct{}),
+	}
+
+	job := &CashfreePollJob{
+		Refunds:      repo,
+		RefundClient: client,
+		RefundLocker: locker,
+		Now:          func() time.Time { return now },
+	}
+
+	pollDone := make(chan error, 1)
+	go func() {
+		pollDone <- job.Run(context.Background())
+	}()
+
+	// Deterministic barrier: wait until poller has observed the stale 404 from Cashfree.
+	<-client.observed404
+
+	// Dispatcher or webhook completes and transitions the refund to 'pending' with a CFRefundID.
+	cfID := "cf_refund_accepted_1"
+	if err := repo.ReconcileRefundTransition(context.Background(), &domain.GatewayRefund{
+		ID:         refID,
+		CFRefundID: &cfID,
+	}, domain.RefundStatusPending); err != nil {
+		t.Fatalf("webhook/dispatcher reconcile failed: %v", err)
+	}
+
+	// Release poller to attempt its stale needs_review transition.
+	close(client.allowContinue)
+
+	if err := <-pollDone; err != nil {
+		t.Fatalf("poll job returned error: %v", err)
+	}
+
+	locker.mu.Lock()
+	lockCalls := locker.calls
+	locker.mu.Unlock()
+	if lockCalls == 0 {
+		t.Errorf("C5-2: CashfreePollJob.pollSingleRefund never called RefundLocker.TryLockRefundOperation")
+	}
+
+	if got := repo.status(); got != domain.RefundStatusPending {
+		t.Fatalf("C5-2: stale 404 poller overwrote newer %q state with %q (history=%v)",
+			domain.RefundStatusPending, got, repo.history)
+	}
+}
+
+type c5CountingFetchClient struct {
+	calls int
+}
+
+func (c *c5CountingFetchClient) FetchRefundStatus(_ context.Context, _, _ string) (*cashfree.RefundDetails, error) {
+	c.calls++
+	return nil, &cashfree.APIError{StatusCode: http.StatusNotFound, Status: "404 Not Found", Body: "refund not found"}
+}
+
+func TestCashfreePoll_SkipsRefundWhenLeaseHeld(t *testing.T) {
+	refID := uuid.New()
+	refRef := "rf_c5_2_lease_held"
+	now := time.Now().UTC()
+
+	repo := &c5ConcurrentRefundRepo{
+		refund: domain.GatewayRefund{
+			ID:              refID,
+			RefundReference: &refRef,
+			RawPayload:      []byte(`{"order_id":"order_c5_2_lease"}`),
+			Status:          domain.RefundStatusInitiated,
+			AmountPaise:     200000,
+			CreatedAt:       now.Add(-45 * time.Minute),
+		},
+	}
+	locker := &c5SpyRefundLocker{held: true}
+	client := &c5CountingFetchClient{}
+
+	job := &CashfreePollJob{
+		Refunds:      repo,
+		RefundClient: client,
+		RefundLocker: locker,
+		Now:          func() time.Time { return now },
+	}
+
+	if err := job.Run(context.Background()); err != nil {
+		t.Fatalf("poll job returned error: %v", err)
+	}
+
+	locker.mu.Lock()
+	lockCalls := locker.calls
+	locker.mu.Unlock()
+	if lockCalls != 1 {
+		t.Errorf("C5-2: expected 1 TryLockRefundOperation call, got %d", lockCalls)
+	}
+	if client.calls != 0 {
+		t.Errorf("C5-2: expected 0 Cashfree FetchRefundStatus calls when lease is held, got %d", client.calls)
+	}
+	if got := repo.status(); got != domain.RefundStatusInitiated {
+		t.Fatalf("C5-2: expected refund status to remain %q when lease is held, got %q (history=%v)",
+			domain.RefundStatusInitiated, got, repo.history)
+	}
+}
+
+func TestCashfreePoll_AllowsNeedsReviewToPendingFromProviderConfirmation(t *testing.T) {
+	refID := uuid.New()
+	refRef := "rf_c5_2_recover"
+	now := time.Now().UTC()
+
+	repo := &c5ConcurrentRefundRepo{
+		refund: domain.GatewayRefund{
+			ID:              refID,
+			RefundReference: &refRef,
+			RawPayload:      []byte(`{"order_id":"order_c5_2_recover"}`),
+			Status:          domain.RefundStatusNeedsReview,
+			AmountPaise:     200000,
+			CreatedAt:       now.Add(-45 * time.Minute),
+		},
+	}
+	locker := &c5SpyRefundLocker{}
+	client := stubRefundFetch{
+		details: &cashfree.RefundDetails{
+			OrderID:      "order_c5_2_recover",
+			RefundID:     refRef,
+			CFRefundID:   "cf_recover_1",
+			RefundStatus: "PENDING",
+			AmountPaise:  200000,
+		},
+	}
+
+	job := &CashfreePollJob{
+		Refunds:      repo,
+		RefundClient: client,
+		RefundLocker: locker,
+		Now:          func() time.Time { return now },
+	}
+
+	if err := job.Run(context.Background()); err != nil {
+		t.Fatalf("poll job returned error: %v", err)
+	}
+	if got := repo.status(); got != domain.RefundStatusPending {
+		t.Fatalf("C5-2: expected needs_review -> pending from provider confirmation, got %q", got)
+	}
+}
+
+func TestCashfreePoll_FailsClosedWhenRefundLockerMissing(t *testing.T) {
+	refID := uuid.New()
+	refRef := "rf_c5_2_no_locker"
+	now := time.Now().UTC()
+
+	repo := &c5ConcurrentRefundRepo{
+		refund: domain.GatewayRefund{
+			ID:              refID,
+			RefundReference: &refRef,
+			RawPayload:      []byte(`{"order_id":"order_c5_2_no_locker"}`),
+			Status:          domain.RefundStatusInitiated,
+			AmountPaise:     200000,
+			CreatedAt:       now.Add(-45 * time.Minute),
+		},
+	}
+	client := &c5CountingFetchClient{}
+
+	job := &CashfreePollJob{
+		Refunds:      repo,
+		RefundClient: client,
+		RefundLocker: nil,
+		Now:          func() time.Time { return now },
+	}
+
+	err := job.Run(context.Background())
+	if err == nil {
+		t.Fatal("C5-2-A: expected error when RefundLocker is nil")
+	}
+	if client.calls != 0 {
+		t.Fatalf("C5-2-A: expected 0 Cashfree FetchRefundStatus calls when RefundLocker is nil, got %d", client.calls)
+	}
+	if got := repo.status(); got != domain.RefundStatusInitiated {
+		t.Fatalf("C5-2-A: expected status to remain %q, got %q", domain.RefundStatusInitiated, got)
+	}
+}
+
+type c5RepoWithoutMarker struct {
+	list           []domain.GatewayRefund
+	reconcileCalls int
+}
+
+func (r *c5RepoWithoutMarker) ListStaleNonTerminalRefunds(_ context.Context, _ time.Time) ([]domain.GatewayRefund, error) {
+	return r.list, nil
+}
+
+func (r *c5RepoWithoutMarker) CreateOrUpdateRefund(_ context.Context, _ *domain.GatewayRefund) error {
+	r.reconcileCalls++
+	return nil
+}
+
+func (r *c5RepoWithoutMarker) ReconcileRefundTransition(_ context.Context, _ *domain.GatewayRefund, _ string) error {
+	r.reconcileCalls++
+	return nil
+}
+
+func TestCashfreePoll_FailsClosedWhenNeedsReviewMarkerMissing(t *testing.T) {
+	refID := uuid.New()
+	refRef := "rf_c5_2_no_marker"
+	now := time.Now().UTC()
+
+	repo := &c5RepoWithoutMarker{
+		list: []domain.GatewayRefund{
+			{
+				ID:              refID,
+				RefundReference: &refRef,
+				RawPayload:      []byte(`{"order_id":"order_c5_2_no_marker"}`),
+				Status:          domain.RefundStatusInitiated,
+				AmountPaise:     200000,
+				CreatedAt:       now.Add(-45 * time.Minute),
+			},
+		},
+	}
+	locker := &c5SpyRefundLocker{}
+	client := &c5CountingFetchClient{}
+
+	job := &CashfreePollJob{
+		Refunds:      repo,
+		RefundClient: client,
+		RefundLocker: locker,
+		Now:          func() time.Time { return now },
+	}
+
+	err := job.Run(context.Background())
+	if err == nil {
+		t.Fatal("C5-2-B: expected error when refund store does not implement RefundNeedsReviewMarker")
+	}
+	if repo.reconcileCalls != 0 {
+		t.Fatalf("C5-2-B: expected 0 fallback ReconcileRefundTransition/CreateOrUpdateRefund calls, got %d", repo.reconcileCalls)
+	}
+}
+
+type c5ErroringRefundLocker struct {
+	errByID map[uuid.UUID]error
+}
+
+func (l *c5ErroringRefundLocker) TryLockRefundOperation(_ context.Context, refundID uuid.UUID) (bool, func(), error) {
+	if err, ok := l.errByID[refundID]; ok {
+		return false, nil, err
+	}
+	return true, func() {}, nil
+}
+
+func TestCashfreePoll_ReturnsErrorOnLockerDatabaseError(t *testing.T) {
+	refID := uuid.New()
+	refRef := "rf_c5_2c_lock_err"
+	now := time.Now().UTC()
+
+	repo := &c5ConcurrentRefundRepo{
+		refund: domain.GatewayRefund{
+			ID:              refID,
+			RefundReference: &refRef,
+			RawPayload:      []byte(`{"order_id":"order_c5_2c"}`),
+			Status:          domain.RefundStatusInitiated,
+			AmountPaise:     200000,
+			CreatedAt:       now.Add(-45 * time.Minute),
+		},
+	}
+	dbErr := errors.New("db connection refused")
+	locker := &c5ErroringRefundLocker{errByID: map[uuid.UUID]error{refID: dbErr}}
+	client := &c5CountingFetchClient{}
+
+	job := &CashfreePollJob{
+		Refunds:      repo,
+		RefundClient: client,
+		RefundLocker: locker,
+		Now:          func() time.Time { return now },
+	}
+
+	err := job.Run(context.Background())
+	if !errors.Is(err, dbErr) {
+		t.Fatalf("C5-2-C: expected error wrapping %v, got %v", dbErr, err)
+	}
+	if client.calls != 0 {
+		t.Fatalf("C5-2-C: expected 0 Cashfree FetchRefundStatus calls on locker DB error, got %d", client.calls)
+	}
+}
+
+type c5MarkerErrorRepo struct {
+	list      []domain.GatewayRefund
+	markerErr error
+}
+
+func (r *c5MarkerErrorRepo) ListStaleNonTerminalRefunds(_ context.Context, _ time.Time) ([]domain.GatewayRefund, error) {
+	return r.list, nil
+}
+
+func (r *c5MarkerErrorRepo) CreateOrUpdateRefund(_ context.Context, _ *domain.GatewayRefund) error {
+	return nil
+}
+
+func (r *c5MarkerErrorRepo) MarkRefundNeedsReviewIfInitiated(_ context.Context, _ uuid.UUID) (bool, error) {
+	return false, r.markerErr
+}
+
+func TestCashfreePoll_MarkerDatabaseErrorDoesNotAlert(t *testing.T) {
+	refID := uuid.New()
+	refRef := "rf_c5_2c_marker_err"
+	now := time.Now().UTC()
+
+	markerErr := errors.New("marker update failed")
+	repo := &c5MarkerErrorRepo{
+		list: []domain.GatewayRefund{
+			{
+				ID:              refID,
+				RefundReference: &refRef,
+				RawPayload:      []byte(`{"order_id":"order_c5_2c_m"}`),
+				Status:          domain.RefundStatusInitiated,
+				AmountPaise:     200000,
+				CreatedAt:       now.Add(-45 * time.Minute),
+			},
+		},
+		markerErr: markerErr,
+	}
+	locker := &c5SpyRefundLocker{}
+	client := &c5CountingFetchClient{}
+	alerter := &stubRefundAlerter{}
+
+	job := &CashfreePollJob{
+		Refunds:       repo,
+		RefundClient:  client,
+		RefundLocker:  locker,
+		RefundAlerter: alerter,
+		Now:           func() time.Time { return now },
+	}
+
+	err := job.Run(context.Background())
+	if !errors.Is(err, markerErr) {
+		t.Fatalf("C5-2: expected error wrapping %v, got %v", markerErr, err)
+	}
+	if len(alerter.calls) != 0 {
+		t.Fatalf("C5-2: expected 0 stuck-refund alerts on marker DB error, got %d", len(alerter.calls))
+	}
+}
+
+type c5MultiRefundRepo struct {
+	list         []domain.GatewayRefund
+	reconciledID uuid.UUID
+	reconciledTo string
+}
+
+func (r *c5MultiRefundRepo) ListStaleNonTerminalRefunds(_ context.Context, _ time.Time) ([]domain.GatewayRefund, error) {
+	return r.list, nil
+}
+
+func (r *c5MultiRefundRepo) CreateOrUpdateRefund(_ context.Context, _ *domain.GatewayRefund) error {
+	return nil
+}
+
+func (r *c5MultiRefundRepo) ReconcileRefundTransition(_ context.Context, ref *domain.GatewayRefund, newStatus string) error {
+	r.reconciledID = ref.ID
+	r.reconciledTo = newStatus
+	return nil
+}
+
+func (r *c5MultiRefundRepo) MarkRefundNeedsReviewIfInitiated(_ context.Context, _ uuid.UUID) (bool, error) {
+	return true, nil
+}
+
+func TestCashfreePoll_FirstRefundErrorDoesNotStarveSecondRefund(t *testing.T) {
+	firstID := uuid.New()
+	secondID := uuid.New()
+	firstRef := "rf_c5_2d_first"
+	secondRef := "rf_c5_2d_second"
+	now := time.Now().UTC()
+
+	repo := &c5MultiRefundRepo{
+		list: []domain.GatewayRefund{
+			{
+				ID:              firstID,
+				RefundReference: &firstRef,
+				RawPayload:      []byte(`{"order_id":"order_first"}`),
+				Status:          domain.RefundStatusInitiated,
+				AmountPaise:     100000,
+				CreatedAt:       now.Add(-45 * time.Minute),
+			},
+			{
+				ID:              secondID,
+				RefundReference: &secondRef,
+				RawPayload:      []byte(`{"order_id":"order_second"}`),
+				Status:          domain.RefundStatusPending,
+				AmountPaise:     200000,
+				CreatedAt:       now.Add(-45 * time.Minute),
+			},
+		},
+	}
+	firstErr := errors.New("lease query timeout for first refund")
+	locker := &c5ErroringRefundLocker{errByID: map[uuid.UUID]error{firstID: firstErr}}
+	client := stubRefundFetch{
+		details: &cashfree.RefundDetails{
+			OrderID:      "order_second",
+			RefundID:     secondRef,
+			CFRefundID:   "cf_second_ok",
+			RefundStatus: "SUCCESS",
+			AmountPaise:  200000,
+		},
+	}
+
+	job := &CashfreePollJob{
+		Refunds:      repo,
+		RefundClient: client,
+		RefundLocker: locker,
+		Now:          func() time.Time { return now },
+	}
+
+	err := job.Run(context.Background())
+	if !errors.Is(err, firstErr) {
+		t.Fatalf("C5-2-D: expected joined error containing %v, got %v", firstErr, err)
+	}
+	if repo.reconciledID != secondID || repo.reconciledTo != domain.RefundStatusSucceeded {
+		t.Fatalf("C5-2-D: expected second refund %s to reconcile to %q despite first refund error, got id=%s status=%q",
+			secondID, domain.RefundStatusSucceeded, repo.reconciledID, repo.reconciledTo)
+	}
+}

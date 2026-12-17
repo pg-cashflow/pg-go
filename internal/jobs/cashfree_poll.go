@@ -63,6 +63,11 @@ type RefundReconciler interface {
 	ReconcileRefundTransition(ctx context.Context, ref *domain.GatewayRefund, newStatus string) error
 }
 
+// RefundNeedsReviewMarker conditionally transitions a refund from 'initiated' to 'needs_review'.
+type RefundNeedsReviewMarker interface {
+	MarkRefundNeedsReviewIfInitiated(ctx context.Context, refundID uuid.UUID) (bool, error)
+}
+
 type RefundDueLister interface {
 	GetRefundDueIDs(ctx context.Context, refundID uuid.UUID) ([]uuid.UUID, error)
 }
@@ -303,6 +308,9 @@ func (j *CashfreePollJob) runRefunds(ctx context.Context) error {
 	if log == nil {
 		log = slog.Default()
 	}
+	if j.RefundLocker == nil {
+		return errors.New("cashfree poll: refund locker is required")
+	}
 	staleAfter := j.RefundStaleAfter
 	if staleAfter <= 0 {
 		staleAfter = CashfreeRefundPollStale
@@ -315,14 +323,16 @@ func (j *CashfreePollJob) runRefunds(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, ref := range staleRefunds {
 		if err := j.pollSingleRefund(ctx, now, ref, log); err != nil {
 			if errors.Is(err, errPollRateLimited) {
-				return nil
+				return errors.Join(errs...)
 			}
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (j *CashfreePollJob) pollSingleRefund(ctx context.Context, now time.Time, ref domain.GatewayRefund, log *slog.Logger) error {
@@ -332,6 +342,22 @@ func (j *CashfreePollJob) pollSingleRefund(ctx context.Context, now time.Time, r
 		return nil
 	}
 	refundID := *ref.RefundReference
+	if j.RefundLocker == nil {
+		return errors.New("cashfree poll: refund locker is required")
+	}
+	acquired, unlock, lockErr := j.RefundLocker.TryLockRefundOperation(ctx, ref.ID)
+	if lockErr != nil {
+		log.Warn("cashfree poll refund failed to acquire operation lease",
+			"refund_id", refundID, "err", lockErr)
+		return fmt.Errorf("cashfree poll: acquire refund operation lease for %s: %w", refundID, lockErr)
+	}
+	if !acquired {
+		log.Debug("cashfree poll refund lease held by another worker; skipping",
+			"refund_id", refundID)
+		return nil
+	}
+	defer unlock()
+
 	orderID := ""
 	hasVerifiedOrderID := false
 	if len(ref.RawPayload) > 0 {
@@ -385,13 +411,24 @@ func (j *CashfreePollJob) pollSingleRefund(ctx context.Context, now time.Time, r
 			// If older than 15 minutes without visibility, transition to needs_review.
 			refundAge := now.Sub(ref.CreatedAt)
 			if refundAge > 15*time.Minute {
+				marker, ok := j.Refunds.(RefundNeedsReviewMarker)
+				if !ok {
+					log.Error("cashfree poll: refund store does not implement RefundNeedsReviewMarker; refusing unsafe needs_review transition",
+						"order_id", orderID, "refund_id", refundID)
+					return errors.New("cashfree poll: refund store must implement RefundNeedsReviewMarker")
+				}
+				marked, recErr := marker.MarkRefundNeedsReviewIfInitiated(ctx, ref.ID)
+				if recErr != nil {
+					log.Error("cashfree poll mark needs_review refund error", "refund_id", refundID, "err", recErr)
+					return recErr
+				}
+				if !marked {
+					log.Info("cashfree poll: refund moved out of initiated concurrently; skipping stale needs_review",
+						"order_id", orderID, "refund_id", refundID)
+					return nil
+				}
 				log.Warn("cashfree poll refund not found at gateway after grace period; marking needs_review for manual review",
 					"order_id", orderID, "refund_id", refundID, "created_at", ref.CreatedAt, "age_min", int(refundAge.Minutes()))
-				if reconciler, ok := j.Refunds.(RefundReconciler); ok {
-					if recErr := reconciler.ReconcileRefundTransition(ctx, &ref, domain.RefundStatusNeedsReview); recErr != nil {
-						log.Error("cashfree poll reconcile needs_review refund error", "refund_id", refundID, "err", recErr)
-					}
-				}
 				if j.RefundAlerter != nil {
 					_ = j.RefundAlerter.NotifyRefundStuck(ctx, refundID, orderID, ref.AmountPaise, "refund not found at gateway after 15m grace window; transitioned to needs_review", refundAge)
 				}

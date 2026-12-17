@@ -16,15 +16,108 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
 
+// ErrRefundLeaseBusy indicates another operation currently holds the refund operation lease.
+// Workers must reschedule the command without consuming retry budget or triggering dead-letter alerts.
+var ErrRefundLeaseBusy = errors.New("refund dispatcher: refund lease held by another operation")
+
 // PaymentCommandAlerter alerts operators when a payment command permanently fails.
 type PaymentCommandAlerter interface {
 	NotifyPaymentCommandDeadLetter(ctx context.Context, cmd *domain.PaymentCommand, failureErr string) error
 }
 
+// paymentCommandStore abstracts payment_commands persistence and transaction boundaries for unit testing.
+type paymentCommandStore interface {
+	ListPendingCommandIDs(ctx context.Context, limit int) ([]int64, error)
+	ClaimCommand(ctx context.Context, id int64, leaseDuration time.Duration) (*domain.PaymentCommand, error)
+	MarkCompleted(ctx context.Context, id int64, fenceToken int64) error
+	Reschedule(ctx context.Context, cmd *domain.PaymentCommand, retryDelay time.Duration) error
+	RecordFailure(ctx context.Context, cmd *domain.PaymentCommand, errorMsg string, retryDelay time.Duration) error
+}
+
+type postgresPaymentCommandStore struct {
+	pool *pgxpool.Pool
+	repo *postgres.PaymentCommandRepo
+}
+
+func (s *postgresPaymentCommandStore) ListPendingCommandIDs(ctx context.Context, limit int) ([]int64, error) {
+	return s.repo.ListPendingCommandIDs(ctx, limit)
+}
+
+func (s *postgresPaymentCommandStore) ClaimCommand(ctx context.Context, id int64, leaseDuration time.Duration) (*domain.PaymentCommand, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin payment command tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	cmd, err := s.repo.LockAndClaimCommandTx(ctx, tx, id, leaseDuration)
+	if err != nil {
+		return nil, fmt.Errorf("lock and claim payment command %d: %w", id, err)
+	}
+	if cmd == nil {
+		return nil, nil
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit claim payment command %d: %w", id, err)
+	}
+	return cmd, nil
+}
+
+func (s *postgresPaymentCommandStore) MarkCompleted(ctx context.Context, id int64, fenceToken int64) error {
+	updateTx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin post-execution tx: %w", err)
+	}
+	defer updateTx.Rollback(ctx)
+
+	if err := s.repo.MarkCompletedTx(ctx, updateTx, id, fenceToken); err != nil {
+		if errors.Is(err, domain.ErrPaymentCommandLeaseLost) {
+			slog.Warn("payment command lease lost; skipping completion write", "command_id", id, "fence_token", fenceToken)
+			return domain.ErrPaymentCommandLeaseLost
+		}
+		return fmt.Errorf("mark payment command %d completed: %w", id, err)
+	}
+	return updateTx.Commit(ctx)
+}
+
+func (s *postgresPaymentCommandStore) Reschedule(ctx context.Context, cmd *domain.PaymentCommand, retryDelay time.Duration) error {
+	updateTx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin reschedule tx: %w", err)
+	}
+	defer updateTx.Rollback(ctx)
+
+	if err := s.repo.RescheduleCommandTx(ctx, updateTx, cmd, retryDelay); err != nil {
+		if errors.Is(err, domain.ErrPaymentCommandLeaseLost) {
+			slog.Warn("payment command lease lost; skipping reschedule write", "command_id", cmd.ID, "fence_token", cmd.FenceToken)
+			return domain.ErrPaymentCommandLeaseLost
+		}
+		return fmt.Errorf("reschedule payment command %d: %w", cmd.ID, err)
+	}
+	return updateTx.Commit(ctx)
+}
+
+func (s *postgresPaymentCommandStore) RecordFailure(ctx context.Context, cmd *domain.PaymentCommand, errorMsg string, retryDelay time.Duration) error {
+	updateTx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin post-execution tx: %w", err)
+	}
+	defer updateTx.Rollback(ctx)
+
+	if err := s.repo.RecordCommandFailureTx(ctx, updateTx, cmd, errorMsg, retryDelay); err != nil {
+		if errors.Is(err, domain.ErrPaymentCommandLeaseLost) {
+			slog.Warn("payment command lease lost; skipping failure write", "command_id", cmd.ID, "fence_token", cmd.FenceToken)
+			return domain.ErrPaymentCommandLeaseLost
+		}
+		return fmt.Errorf("record payment command failure %d: %w", cmd.ID, err)
+	}
+	return updateTx.Commit(ctx)
+}
+
 // PaymentCommandWorker processes pending asynchronous payment gateway commands.
 type PaymentCommandWorker struct {
-	pool             *pgxpool.Pool
-	repo             *postgres.PaymentCommandRepo
+	store            paymentCommandStore
 	refundDispatcher RefundDispatcher
 	alerter          PaymentCommandAlerter
 }
@@ -35,13 +128,24 @@ func NewPaymentCommandWorker(
 	refundDispatcher RefundDispatcher,
 	alerter ...PaymentCommandAlerter,
 ) *PaymentCommandWorker {
+	var store paymentCommandStore
+	if pool != nil && repo != nil {
+		store = &postgresPaymentCommandStore{pool: pool, repo: repo}
+	}
+	return newPaymentCommandWorkerWithStore(store, refundDispatcher, alerter...)
+}
+
+func newPaymentCommandWorkerWithStore(
+	store paymentCommandStore,
+	refundDispatcher RefundDispatcher,
+	alerter ...PaymentCommandAlerter,
+) *PaymentCommandWorker {
 	var a PaymentCommandAlerter
 	if len(alerter) > 0 {
 		a = alerter[0]
 	}
 	return &PaymentCommandWorker{
-		pool:             pool,
-		repo:             repo,
+		store:            store,
 		refundDispatcher: refundDispatcher,
 		alerter:          a,
 	}
@@ -52,7 +156,7 @@ func (w *PaymentCommandWorker) ProcessBatch(ctx context.Context, limit int) (int
 	if limit <= 0 {
 		limit = 50
 	}
-	ids, err := w.repo.ListPendingCommandIDs(ctx, limit)
+	ids, err := w.store.ListPendingCommandIDs(ctx, limit)
 	if err != nil {
 		return 0, fmt.Errorf("list pending payment commands: %w", err)
 	}
@@ -75,58 +179,34 @@ func (w *PaymentCommandWorker) ProcessBatch(ctx context.Context, limit int) (int
 func (w *PaymentCommandWorker) ProcessSingleCommand(ctx context.Context, id int64) error {
 	leaseDuration := 2 * time.Minute
 
-	tx, err := w.pool.Begin(ctx)
+	cmd, err := w.store.ClaimCommand(ctx, id, leaseDuration)
 	if err != nil {
-		return fmt.Errorf("begin payment command tx: %w", err)
-	}
-	defer tx.Rollback(ctx)
-
-	cmd, err := w.repo.LockAndClaimCommandTx(ctx, tx, id, leaseDuration)
-	if err != nil {
-		return fmt.Errorf("lock and claim payment command %d: %w", id, err)
+		return err
 	}
 	if cmd == nil {
 		return nil // Already claimed or processed
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit claim payment command %d: %w", id, err)
-	}
-
 	// Execute command outside transaction to avoid holding locks during network I/O
 	execErr := w.executeCommand(ctx, cmd)
 
-	// Post-execution update in a new transaction
-	updateTx, err := w.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin post-execution tx: %w", err)
-	}
-	defer updateTx.Rollback(ctx)
-
 	if execErr == nil {
-		if err := w.repo.MarkCompletedTx(ctx, updateTx, cmd.ID, cmd.FenceToken); err != nil {
-			if errors.Is(err, domain.ErrPaymentCommandLeaseLost) {
-				slog.Warn("payment command lease lost; skipping completion write", "command_id", cmd.ID, "fence_token", cmd.FenceToken)
-				return domain.ErrPaymentCommandLeaseLost
-			}
-			return fmt.Errorf("mark payment command %d completed: %w", cmd.ID, err)
+		return w.store.MarkCompleted(ctx, cmd.ID, cmd.FenceToken)
+	}
+	if errors.Is(execErr, ErrRefundLeaseBusy) {
+		attemptForBackoff := cmd.AttemptCount - 1
+		if attemptForBackoff < 1 {
+			attemptForBackoff = 1
 		}
-		return updateTx.Commit(ctx)
+		retryDelay := w.computeBackoff(attemptForBackoff)
+		return w.store.Reschedule(ctx, cmd, retryDelay)
 	}
 
 	retryDelay := w.computeBackoff(cmd.AttemptCount)
 	retryAnchor := cmd.RetryWindowStart()
 	isDeadLetter := cmd.AttemptCount >= cmd.MaxAttempts || (!retryAnchor.IsZero() && time.Since(retryAnchor) > domain.MaxPaymentCommandRetryAge)
-	if err := w.repo.RecordCommandFailureTx(ctx, updateTx, cmd, execErr.Error(), retryDelay); err != nil {
-		if errors.Is(err, domain.ErrPaymentCommandLeaseLost) {
-			slog.Warn("payment command lease lost; skipping failure write", "command_id", cmd.ID, "fence_token", cmd.FenceToken)
-			return domain.ErrPaymentCommandLeaseLost
-		}
-		return fmt.Errorf("record payment command failure %d: %w", cmd.ID, err)
-	}
-
-	if err := updateTx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit post-execution failure %d: %w", cmd.ID, err)
+	if err := w.store.RecordFailure(ctx, cmd, execErr.Error(), retryDelay); err != nil {
+		return err
 	}
 
 	if isDeadLetter && w.alerter != nil {
