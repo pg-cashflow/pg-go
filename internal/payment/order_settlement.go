@@ -18,6 +18,7 @@ import (
 )
 
 type webhookEventIDContextKey struct{}
+type providerPaymentAtContextKey struct{}
 
 // WithWebhookEventID attaches a webhook_events.id to ctx so SettleGatewayOrder can
 // mark the audit row processed inside the same settlement database transaction.
@@ -32,6 +33,25 @@ func WithWebhookEventID(ctx context.Context, id uuid.UUID) context.Context {
 func WebhookEventIDFromContext(ctx context.Context) (uuid.UUID, bool) {
 	id, ok := ctx.Value(webhookEventIDContextKey{}).(uuid.UUID)
 	return id, ok && id != uuid.Nil
+}
+
+// WithProviderPaymentAt attaches the provider-reported payment completion timestamp to ctx.
+func WithProviderPaymentAt(ctx context.Context, at time.Time) context.Context {
+	if at.IsZero() {
+		return ctx
+	}
+	u := at.UTC()
+	return context.WithValue(ctx, providerPaymentAtContextKey{}, u)
+}
+
+// ProviderPaymentAtFromContext returns the provider-reported payment timestamp attached to ctx, if any.
+func ProviderPaymentAtFromContext(ctx context.Context) (*time.Time, bool) {
+	at, ok := ctx.Value(providerPaymentAtContextKey{}).(time.Time)
+	if !ok || at.IsZero() {
+		return nil, false
+	}
+	u := at.UTC()
+	return &u, true
 }
 
 // OrderGatewaySettler settles a captured provider order canonically and idempotently.
@@ -270,6 +290,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 					} else if lockedIntent.Status == domain.IntentSuperseded {
 						note = "late capture from a superseded Cashfree order: held for owner review, credit or refund"
 					}
+					providerPaymentAt, _ := ProviderPaymentAtFromContext(ctx)
 					p := &domain.Payment{
 						DueID:             snapshot[0].DueID,
 						TenantID:          tenantID,
@@ -279,6 +300,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 						Amount:            amountPaise,
 						MatchedBy:         domain.MatchedByCashfree,
 						MatchedAt:         at,
+						ProviderPaymentAt: providerPaymentAt,
 						IsUnapplied:       true,
 						RawNote:           &note,
 						SkipOutboxEnqueue: true,
@@ -329,6 +351,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 					return nil
 				}
 
+				providerPaymentAt, _ := ProviderPaymentAtFromContext(ctx)
 				p := &domain.Payment{
 					DueID:             snapshot[0].DueID,
 					TenantID:          tenantID,
@@ -338,6 +361,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 					Amount:            amountPaise,
 					MatchedBy:         domain.MatchedByCashfree,
 					MatchedAt:         at,
+					ProviderPaymentAt: providerPaymentAt,
 					IsUnapplied:       false,
 					SkipOutboxEnqueue: true,
 				}

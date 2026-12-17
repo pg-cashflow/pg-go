@@ -294,3 +294,86 @@ func TestManagerAuthoritativeAuth_DeactivatedManagerAndRevokedCapability(t *test
 		}
 	}
 }
+
+func TestAuthoritativeAuth_SensitiveFinancialGETRoutes(t *testing.T) {
+	fset := token.NewFileSet()
+
+	checkFile := func(filename, nonAuthGroup, authGroup string, requiredAuthPaths []string) {
+		t.Helper()
+		f, err := parser.ParseFile(fset, filename, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", filename, err)
+		}
+		foundAuth := make(map[string]bool)
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			recv, ok := sel.X.(*ast.Ident)
+			if !ok || sel.Sel.Name != "GET" || len(call.Args) == 0 {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok {
+				return true
+			}
+			routePath := strings.Trim(lit.Value, `"`)
+			if recv.Name == authGroup {
+				foundAuth[routePath] = true
+			}
+			if recv.Name == nonAuthGroup {
+				for _, reqPath := range requiredAuthPaths {
+					if routePath == reqPath {
+						t.Errorf("%s: sensitive financial GET %s must be registered on %s, not %s", filename, routePath, authGroup, nonAuthGroup)
+					}
+				}
+			}
+			return true
+		})
+		for _, reqPath := range requiredAuthPaths {
+			if !foundAuth[reqPath] {
+				t.Errorf("%s: expected sensitive financial GET %s on %s", filename, reqPath, authGroup)
+			}
+		}
+	}
+
+	checkFile("router_owner.go", "owner", "ownerAuth", []string{
+		"/dashboard/monthly-cashflow",
+		"/payment-reports",
+		"/statements/transactions",
+		"/payments",
+		"/payments/quarantine",
+		"/payments/unapplied-receipts",
+		"/payments/unapplied-receipts/:id",
+		"/payments/:id/refund/requests",
+		"/payments/:id/refunds",
+		"/payments/:id/refunds/:refund_id/provider-status",
+		"/reconciliation",
+	})
+	checkFile("router_tenant.go", "tenant", "tenantAuth", []string{
+		"/payments",
+		"/payments/:id/receipt",
+		"/refund-account",
+	})
+}
+
+func TestPublicPaymentPushSubscribeRemoved(t *testing.T) {
+	r := NewRouter(Deps{})
+	for _, ri := range r.Routes() {
+		if ri.Path == "/p/:token/push/subscribe" {
+			t.Fatalf("public route %s %s must be removed (C2-01)", ri.Method, ri.Path)
+		}
+	}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/p/some-token/push/subscribe", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for removed /p/:token/push/subscribe, got %d", w.Code)
+	}
+}

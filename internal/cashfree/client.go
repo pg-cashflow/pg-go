@@ -354,20 +354,20 @@ func (c *Client) FetchOrderPayments(ctx context.Context, orderID string) ([]Paym
 	return attempts, nil
 }
 
-func (c *Client) FetchSuccessfulPayment(ctx context.Context, orderID string) (cfPaymentID, bankRef string, amountPaise int64, ok bool, err error) {
+func (c *Client) FetchSuccessfulPaymentDetails(ctx context.Context, orderID string) (*PaymentAttempt, bool, error) {
 	attempts, err := c.FetchOrderPayments(ctx, orderID)
 	if err != nil {
-		return "", "", 0, false, err
+		return nil, false, err
 	}
 	var successes []PaymentAttempt
 	seen := make(map[string]struct{})
 	for _, p := range attempts {
 		if p.PaymentStatus == "SUCCESS" {
 			if p.CFPaymentID == "" {
-				return "", "", 0, false, fmt.Errorf("cashfree fetch: order %q has SUCCESS payment with missing or blank cf_payment_id", orderID)
+				return nil, false, fmt.Errorf("cashfree fetch: order %q has SUCCESS payment with missing or blank cf_payment_id", orderID)
 			}
 			if p.Currency != "INR" {
-				return "", "", 0, false, &NonINRCurrencyError{
+				return nil, false, &NonINRCurrencyError{
 					OrderID:     orderID,
 					CFPaymentID: p.CFPaymentID,
 					AmountPaise: p.AmountPaise,
@@ -381,15 +381,23 @@ func (c *Client) FetchSuccessfulPayment(ctx context.Context, orderID string) (cf
 		}
 	}
 	if len(successes) == 0 {
-		return "", "", 0, false, nil
+		return nil, false, nil
 	}
 	if len(successes) > 1 {
-		return "", "", 0, false, &AmbiguousMultiCaptureError{
+		return nil, false, &AmbiguousMultiCaptureError{
 			OrderID:  orderID,
 			Captures: successes,
 		}
 	}
 	s := successes[0]
+	return &s, true, nil
+}
+
+func (c *Client) FetchSuccessfulPayment(ctx context.Context, orderID string) (cfPaymentID, bankRef string, amountPaise int64, ok bool, err error) {
+	s, ok, err := c.FetchSuccessfulPaymentDetails(ctx, orderID)
+	if err != nil || !ok || s == nil {
+		return "", "", 0, ok, err
+	}
 	return s.CFPaymentID, s.BankReference, s.AmountPaise, true, nil
 }
 

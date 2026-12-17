@@ -24,7 +24,6 @@ func registerPublicRoutes(r *gin.Engine, d Deps, h *Handlers, healthHandler gin.
 	r.GET("/healthz", healthHandler)
 	r.GET("/metrics", metricsAuthForEnv(d.AppEnv, d.MetricsSecret), h.Metrics)
 	r.GET("/p/:token", h.PaymentPage)
-	r.POST("/p/:token/push/subscribe", h.PaymentPushSubscribe)
 	r.POST("/webhooks/cashfree", h.CashfreeWebhook)
 	r.POST("/webhooks/cashfree/payouts", h.CashfreePayoutWebhook)
 	r.POST("/webhooks/cashfree/settlements", h.CashfreeSettlementWebhook)

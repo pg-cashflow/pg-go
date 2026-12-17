@@ -10,6 +10,7 @@ import (
 
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/payment"
 )
 
 const PaymentIntentQuarantineLockName = "payment_intent_quarantine"
@@ -266,7 +267,17 @@ func (j *PaymentIntentQuarantineJob) settleIfPaidResult(ctx context.Context, ite
 			Status:          domain.IntentSuperseded,
 		}
 	}
-	if err := j.Settler.SettleGatewayOrder(ctx, item.ProviderOrderID, cfID, txnID, amount, &intent, nil); err != nil {
+	settleCtx := ctx
+	if detailFetcher, hasDetails := j.Gateway.(interface {
+		FetchSuccessfulPaymentDetails(ctx context.Context, orderID string) (*cashfree.PaymentAttempt, bool, error)
+	}); hasDetails {
+		if det, detOK, detErr := detailFetcher.FetchSuccessfulPaymentDetails(ctx, item.ProviderOrderID); detErr == nil && detOK && det != nil {
+			if pt, ok := cashfree.ParsePaymentTime(det.PaymentTime); ok {
+				settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
+			}
+		}
+	}
+	if err := j.Settler.SettleGatewayOrder(settleCtx, item.ProviderOrderID, cfID, txnID, amount, &intent, nil); err != nil {
 		return false, fmt.Errorf("settle quarantined Cashfree payment: %w", err)
 	}
 	return true, nil

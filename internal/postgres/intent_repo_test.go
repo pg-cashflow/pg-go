@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -134,5 +135,43 @@ func TestPaymentIntentRepo_ClaimInitiatingIntent_RejectsInvalidAmountSnapshot(t 
 	_, _, _, err = repo.ClaimInitiatingIntent(ctx, tenantID, []uuid.UUID{dueID, dueID}, []int64{500, 500}, 1000, "ord-2", 10)
 	if err == nil || !strings.Contains(err.Error(), "duplicate due") {
 		t.Fatalf("expected duplicate due error, got %v", err)
+	}
+}
+
+func TestIsExactReusableIntent(t *testing.T) {
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	dueA := uuid.New()
+	dueB := uuid.New()
+	sess := "sess_123"
+	future := now.Add(20 * time.Minute)
+	soon := now.Add(5 * time.Minute)
+
+	base := &domain.PaymentIntent{
+		ID:               uuid.New(),
+		DueID:            dueA,
+		PaymentSessionID: &sess,
+		AmountPaise:      5000,
+		Status:           domain.IntentCreated,
+		ExpiresAt:        &future,
+	}
+
+	if !isExactReusableIntent(base, []uuid.UUID{dueA}, []uuid.UUID{dueA}, 5000, 10*time.Minute, now) {
+		t.Fatalf("expected exact single-due intent to be reusable")
+	}
+	if !isExactReusableIntent(base, []uuid.UUID{dueA, dueB}, []uuid.UUID{dueB, dueA}, 5000, 10*time.Minute, now) {
+		t.Fatalf("expected exact multi-due set (order-independent) to be reusable")
+	}
+	if isExactReusableIntent(base, []uuid.UUID{dueA}, []uuid.UUID{dueA, dueB}, 5000, 10*time.Minute, now) {
+		t.Fatalf("single-due intent must NOT be reused for multi-due batch [dueA, dueB]")
+	}
+	if isExactReusableIntent(base, []uuid.UUID{dueA}, []uuid.UUID{dueA}, 3000, 10*time.Minute, now) {
+		t.Fatalf("stale amount intent (5000) must NOT be reused for new amount (3000)")
+	}
+	if isExactReusableIntent(base, []uuid.UUID{dueA}, []uuid.UUID{dueA}, 5000, 10*time.Minute, soon.Add(-1*time.Minute)) &&
+		isExactReusableIntent(&domain.PaymentIntent{ID: base.ID, PaymentSessionID: &sess, AmountPaise: 5000, Status: domain.IntentCreated, ExpiresAt: &soon}, []uuid.UUID{dueA}, []uuid.UUID{dueA}, 5000, 10*time.Minute, now) {
+		t.Fatalf("expiring intent within minRemaining must NOT be reused")
+	}
+	if isExactReusableIntent(&domain.PaymentIntent{ID: base.ID, PaymentSessionID: nil, AmountPaise: 5000, Status: domain.IntentCreated, ExpiresAt: &future}, []uuid.UUID{dueA}, []uuid.UUID{dueA}, 5000, 10*time.Minute, now) {
+		t.Fatalf("intent without payment_session_id must NOT be reused")
 	}
 }

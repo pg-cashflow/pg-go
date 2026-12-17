@@ -14,6 +14,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/collector"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/payment"
 )
 
 type verifyCacheEntry struct {
@@ -251,7 +252,11 @@ func (h *Handlers) verifyAndClassifyOrder(ctx context.Context, orderID string, i
 			if txn == "" {
 				txn = s.CFPaymentID
 			}
-			if err := h.SettleGatewayOrder(ctx, orderID, s.CFPaymentID, txn, s.AmountPaise, intent, nil); err != nil {
+			settleCtx := ctx
+			if pt, ok := cashfree.ParsePaymentTime(s.PaymentTime); ok {
+				settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
+			}
+			if err := h.SettleGatewayOrder(settleCtx, orderID, s.CFPaymentID, txn, s.AmountPaise, intent, nil); err != nil {
 				setVerifyCache(orderID, verifyCacheEntry{checkedAt: time.Now(), paid: false, status: "PENDING"})
 				return false, "PENDING"
 			}
@@ -298,7 +303,17 @@ func (h *Handlers) verifyAndClassifyOrder(ctx context.Context, orderID string, i
 	if txn == "" {
 		txn = cfID
 	}
-	if err := h.SettleGatewayOrder(ctx, orderID, cfID, txn, amount, intent, nil); err != nil {
+	settleCtx := ctx
+	if detailFetcher, hasDetails := h.CashfreeClient.(interface {
+		FetchSuccessfulPaymentDetails(ctx context.Context, orderID string) (*cashfree.PaymentAttempt, bool, error)
+	}); hasDetails {
+		if det, detOK, detErr := detailFetcher.FetchSuccessfulPaymentDetails(ctx, orderID); detErr == nil && detOK && det != nil {
+			if pt, ok := cashfree.ParsePaymentTime(det.PaymentTime); ok {
+				settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
+			}
+		}
+	}
+	if err := h.SettleGatewayOrder(settleCtx, orderID, cfID, txn, amount, intent, nil); err != nil {
 		setVerifyCache(orderID, verifyCacheEntry{checkedAt: time.Now(), paid: false, status: "PENDING"})
 		return false, "PENDING"
 	}

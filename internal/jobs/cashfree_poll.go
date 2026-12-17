@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/payment"
 )
 
 const (
@@ -242,7 +243,17 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 		}
 		bankRefTrimmed := strings.TrimSpace(bankRef)
 		intentCopy := intent
-		if err := j.OrderSettler.SettleGatewayOrder(ctx, intent.ProviderOrderID, cfID, bankRefTrimmed, amount, &intentCopy, nil); err != nil {
+		settleCtx := ctx
+		if detailFetcher, hasDetails := j.Client.(interface {
+			FetchSuccessfulPaymentDetails(ctx context.Context, orderID string) (*cashfree.PaymentAttempt, bool, error)
+		}); hasDetails {
+			if det, detOK, detErr := detailFetcher.FetchSuccessfulPaymentDetails(ctx, intent.ProviderOrderID); detErr == nil && detOK && det != nil {
+				if pt, ok := cashfree.ParsePaymentTime(det.PaymentTime); ok {
+					settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
+				}
+			}
+		}
+		if err := j.OrderSettler.SettleGatewayOrder(settleCtx, intent.ProviderOrderID, cfID, bankRefTrimmed, amount, &intentCopy, nil); err != nil {
 			log.Error("cashfree poll settle order", "order", intent.ProviderOrderID, "err", err)
 		}
 		if tErr := j.Intents.Touch(ctx, intent.ID); tErr != nil {

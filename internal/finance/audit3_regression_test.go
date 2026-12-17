@@ -89,8 +89,8 @@ func TestSyncPendingOrderSettlements_MultiPropertyAndIdempotency(t *testing.T) {
 	reconciler := &SettlementReconciler{
 		Store: reconStore,
 		Intents: &audit3IntentStore{byOrder: map[string]*domain.PaymentIntent{
-			"ord-A": {ID: uuid.New(), DueID: dueA, ProviderOrderID: "ord-A", AmountPaise: 10000},
-			"ord-B": {ID: uuid.New(), DueID: dueB, ProviderOrderID: "ord-B", AmountPaise: 20000},
+			"ord-A": {ID: uuid.New(), PropertyID: propA, DueID: dueA, ProviderOrderID: "ord-A", AmountPaise: 10000},
+			"ord-B": {ID: uuid.New(), PropertyID: propB, DueID: dueB, ProviderOrderID: "ord-B", AmountPaise: 20000},
 		}},
 		Dues: &audit3DueStore{byID: map[uuid.UUID]*domain.Due{
 			dueA: {ID: dueA, PropertyID: propA},

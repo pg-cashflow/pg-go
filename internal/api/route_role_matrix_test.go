@@ -61,7 +61,6 @@ type routeClass struct {
 var exactPublicPaths = map[string]bool{
 	"/healthz":                       true,
 	"/p/:token":                      true,
-	"/p/:token/push/subscribe":       true,
 	"/webhooks/cashfree":             true,
 	"/webhooks/cashfree/kyc":         true,
 	"/webhooks/cashfree/payouts":     true,

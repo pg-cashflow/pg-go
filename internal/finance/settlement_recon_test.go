@@ -129,6 +129,7 @@ func TestSettlementReconciler_Success(t *testing.T) {
 		intents: map[string]*domain.PaymentIntent{
 			orderID: {
 				ID:              intentID,
+				PropertyID:      pid,
 				DueID:           dueID,
 				ProviderOrderID: orderID,
 				AmountPaise:     550000,
@@ -218,6 +219,7 @@ func TestSettlementReconciler_Discrepancies(t *testing.T) {
 		intents: map[string]*domain.PaymentIntent{
 			orderID: {
 				ID:              uuid.New(),
+				PropertyID:      pid,
 				DueID:           dueID,
 				ProviderOrderID: orderID,
 				AmountPaise:     500000,
@@ -275,4 +277,351 @@ func TestSettlementReconciler_Discrepancies(t *testing.T) {
 	if res3.ReconciliationStatus != domain.ReconDiscrepancy {
 		t.Errorf("expected discrepancy on intent mismatch, got %s", res3.ReconciliationStatus)
 	}
+}
+
+type failingUpsertSettlementStore struct {
+	*mockSettlementStore
+	failNextUpsert bool
+	upsertErr      error
+}
+
+func (f *failingUpsertSettlementStore) UpsertSettlement(ctx context.Context, s *domain.GatewaySettlement) error {
+	if f.failNextUpsert {
+		f.failNextUpsert = false
+		return f.upsertErr
+	}
+	return f.mockSettlementStore.UpsertSettlement(ctx, s)
+}
+
+type failingLedgerStore struct {
+	Store
+	insertErr error
+}
+
+func (f *failingLedgerStore) InsertJournal(ctx context.Context, lines []domain.JournalLine) error {
+	if f.insertErr != nil {
+		return f.insertErr
+	}
+	return f.Store.InsertJournal(ctx, lines)
+}
+
+func TestSettlementReconciler_F501_Regressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("1_multi_due_intent_posts_journal", func(t *testing.T) {
+		st := NewMemoryStore()
+		financeSvc := NewService(st, nil)
+		store := newMockSettlementStore()
+		pid := uuid.New()
+		orderID := "order_batch_1"
+
+		intents := &mockIntentStore{
+			intents: map[string]*domain.PaymentIntent{
+				orderID: {
+					ID:              uuid.New(),
+					PropertyID:      pid,
+					DueID:           uuid.Nil, // Multi-due batch intents have DueID == uuid.Nil
+					ProviderOrderID: orderID,
+					AmountPaise:     300000,
+					Status:          domain.IntentPaid,
+				},
+			},
+		}
+
+		reconciler := NewSettlementReconciler(store, intents, &mockDueStore{}, &mockPaymentStore{}, financeSvc)
+		rec := cashfree.OrderSettlementRecord{
+			CFSettlementID:     "STLM_BATCH_1",
+			OrderID:            orderID,
+			GrossAmountPaise:   300000,
+			NetAmountPaise:     294000,
+			ServiceChargePaise: 5000,
+			ServiceTaxPaise:    1000,
+			UTR:                "UTRBATCH1",
+			Status:             "SUCCESS",
+		}
+
+		res, err := reconciler.ReconcileOrderSettlement(ctx, rec, domain.IngestionOrderFetch)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.ReconciliationStatus != domain.ReconMatched {
+			t.Fatalf("expected matched, got %s (reason=%v)", res.ReconciliationStatus, res.DiscrepancyReason)
+		}
+		if res.PropertyID == nil || *res.PropertyID != pid {
+			t.Fatalf("expected property_id %s, got %v", pid, res.PropertyID)
+		}
+		if res.JournalEntryID == nil {
+			t.Fatalf("expected non-nil journal_entry_id")
+		}
+		bankDr, _, _ := st.SumAccount(ctx, pid, domain.AcctBank, time.Time{}, time.Now().Add(24*time.Hour))
+		if bankDr != 294000 {
+			t.Fatalf("expected bank Dr 294000, got %d", bankDr)
+		}
+	})
+
+	t.Run("2_missing_property_is_discrepancy", func(t *testing.T) {
+		st := NewMemoryStore()
+		financeSvc := NewService(st, nil)
+		store := newMockSettlementStore()
+		orderID := "order_no_prop"
+
+		intents := &mockIntentStore{
+			intents: map[string]*domain.PaymentIntent{
+				orderID: {
+					ID:              uuid.New(),
+					PropertyID:      uuid.Nil,
+					DueID:           uuid.Nil,
+					ProviderOrderID: orderID,
+					AmountPaise:     100000,
+					Status:          domain.IntentPaid,
+				},
+			},
+		}
+
+		reconciler := NewSettlementReconciler(store, intents, &mockDueStore{}, &mockPaymentStore{}, financeSvc)
+		res, err := reconciler.ReconcileOrderSettlement(ctx, cashfree.OrderSettlementRecord{
+			CFSettlementID:     "STLM_NO_PROP",
+			OrderID:            orderID,
+			GrossAmountPaise:   100000,
+			NetAmountPaise:     98000,
+			ServiceChargePaise: 2000,
+			Status:             "SUCCESS",
+		}, domain.IngestionOrderFetch)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.ReconciliationStatus != domain.ReconDiscrepancy {
+			t.Fatalf("expected discrepancy, got %s", res.ReconciliationStatus)
+		}
+		if res.JournalEntryID != nil {
+			t.Fatalf("expected nil journal_entry_id, got %v", res.JournalEntryID)
+		}
+	})
+
+	t.Run("3_property_mismatch_is_discrepancy", func(t *testing.T) {
+		st := NewMemoryStore()
+		financeSvc := NewService(st, nil)
+		store := newMockSettlementStore()
+		intentPID := uuid.New()
+		duePID := uuid.New()
+		dueID := uuid.New()
+		orderID := "order_prop_mismatch"
+
+		dues := &mockDueStore{
+			dues: map[uuid.UUID]*domain.Due{
+				dueID: {ID: dueID, PropertyID: duePID},
+			},
+		}
+		intents := &mockIntentStore{
+			intents: map[string]*domain.PaymentIntent{
+				orderID: {
+					ID:              uuid.New(),
+					PropertyID:      intentPID,
+					DueID:           dueID,
+					ProviderOrderID: orderID,
+					AmountPaise:     100000,
+					Status:          domain.IntentPaid,
+				},
+			},
+		}
+
+		reconciler := NewSettlementReconciler(store, intents, dues, &mockPaymentStore{}, financeSvc)
+		res, err := reconciler.ReconcileOrderSettlement(ctx, cashfree.OrderSettlementRecord{
+			CFSettlementID:     "STLM_MISMATCH",
+			OrderID:            orderID,
+			GrossAmountPaise:   100000,
+			NetAmountPaise:     98000,
+			ServiceChargePaise: 2000,
+			Status:             "SUCCESS",
+		}, domain.IngestionOrderFetch)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.ReconciliationStatus != domain.ReconDiscrepancy {
+			t.Fatalf("expected discrepancy on property mismatch, got %s", res.ReconciliationStatus)
+		}
+		if res.JournalEntryID != nil {
+			t.Fatalf("expected nil journal_entry_id")
+		}
+	})
+
+	t.Run("4_missing_finance_dependency_is_discrepancy", func(t *testing.T) {
+		store := newMockSettlementStore()
+		pid := uuid.New()
+		orderID := "order_no_fin"
+
+		intents := &mockIntentStore{
+			intents: map[string]*domain.PaymentIntent{
+				orderID: {
+					ID:              uuid.New(),
+					PropertyID:      pid,
+					DueID:           uuid.Nil,
+					ProviderOrderID: orderID,
+					AmountPaise:     100000,
+					Status:          domain.IntentPaid,
+				},
+			},
+		}
+
+		reconciler := NewSettlementReconciler(store, intents, &mockDueStore{}, &mockPaymentStore{}, nil)
+		res, err := reconciler.ReconcileOrderSettlement(ctx, cashfree.OrderSettlementRecord{
+			CFSettlementID:     "STLM_NO_FIN",
+			OrderID:            orderID,
+			GrossAmountPaise:   100000,
+			NetAmountPaise:     98000,
+			ServiceChargePaise: 2000,
+			Status:             "SUCCESS",
+		}, domain.IngestionOrderFetch)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.ReconciliationStatus != domain.ReconDiscrepancy {
+			t.Fatalf("expected discrepancy when finance service is nil, got %s", res.ReconciliationStatus)
+		}
+		if res.JournalEntryID != nil {
+			t.Fatalf("expected nil journal_entry_id")
+		}
+	})
+
+	t.Run("5_ledger_posting_error_is_discrepancy", func(t *testing.T) {
+		baseStore := NewMemoryStore()
+		failStore := &failingLedgerStore{Store: baseStore, insertErr: context.DeadlineExceeded}
+		financeSvc := NewService(failStore, nil)
+		store := newMockSettlementStore()
+		pid := uuid.New()
+		orderID := "order_ledger_err"
+
+		intents := &mockIntentStore{
+			intents: map[string]*domain.PaymentIntent{
+				orderID: {
+					ID:              uuid.New(),
+					PropertyID:      pid,
+					DueID:           uuid.Nil,
+					ProviderOrderID: orderID,
+					AmountPaise:     100000,
+					Status:          domain.IntentPaid,
+				},
+			},
+		}
+
+		reconciler := NewSettlementReconciler(store, intents, &mockDueStore{}, &mockPaymentStore{}, financeSvc)
+		res, err := reconciler.ReconcileOrderSettlement(ctx, cashfree.OrderSettlementRecord{
+			CFSettlementID:     "STLM_LEDGER_ERR",
+			OrderID:            orderID,
+			GrossAmountPaise:   100000,
+			NetAmountPaise:     98000,
+			ServiceChargePaise: 2000,
+			Status:             "SUCCESS",
+		}, domain.IngestionOrderFetch)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if res.ReconciliationStatus != domain.ReconDiscrepancy {
+			t.Fatalf("expected discrepancy on ledger error, got %s", res.ReconciliationStatus)
+		}
+		if res.JournalEntryID != nil {
+			t.Fatalf("expected nil journal_entry_id")
+		}
+	})
+
+	t.Run("6_duplicate_settlement_idempotent", func(t *testing.T) {
+		st := NewMemoryStore()
+		financeSvc := NewService(st, nil)
+		store := newMockSettlementStore()
+		pid := uuid.New()
+		orderID := "order_dup"
+
+		intents := &mockIntentStore{
+			intents: map[string]*domain.PaymentIntent{
+				orderID: {
+					ID:              uuid.New(),
+					PropertyID:      pid,
+					DueID:           uuid.Nil,
+					ProviderOrderID: orderID,
+					AmountPaise:     200000,
+					Status:          domain.IntentPaid,
+				},
+			},
+		}
+
+		reconciler := NewSettlementReconciler(store, intents, &mockDueStore{}, &mockPaymentStore{}, financeSvc)
+		rec := cashfree.OrderSettlementRecord{
+			CFSettlementID:     "STLM_DUP",
+			OrderID:            orderID,
+			GrossAmountPaise:   200000,
+			NetAmountPaise:     196000,
+			ServiceChargePaise: 4000,
+			Status:             "SUCCESS",
+		}
+
+		res1, err := reconciler.ReconcileOrderSettlement(ctx, rec, domain.IngestionOrderFetch)
+		if err != nil || res1.ReconciliationStatus != domain.ReconMatched {
+			t.Fatalf("first call failed: res=%v err=%v", res1, err)
+		}
+		res2, err := reconciler.ReconcileOrderSettlement(ctx, rec, domain.IngestionOrderFetch)
+		if err != nil || res2.ReconciliationStatus != domain.ReconMatched {
+			t.Fatalf("second call failed: res=%v err=%v", res2, err)
+		}
+		if res2.JournalEntryID == nil || *res2.JournalEntryID != *res1.JournalEntryID {
+			t.Fatalf("expected identical journal_entry_id across duplicate settlements")
+		}
+		bankDr, _, _ := st.SumAccount(ctx, pid, domain.AcctBank, time.Time{}, time.Now().Add(24*time.Hour))
+		if bankDr != 196000 {
+			t.Fatalf("expected single ledger posting 196000, got %d", bankDr)
+		}
+	})
+
+	t.Run("7_upsert_failure_and_retry_idempotent", func(t *testing.T) {
+		st := NewMemoryStore()
+		financeSvc := NewService(st, nil)
+		baseStore := newMockSettlementStore()
+		flakyStore := &failingUpsertSettlementStore{
+			mockSettlementStore: baseStore,
+			failNextUpsert:      true,
+			upsertErr:           context.DeadlineExceeded,
+		}
+		pid := uuid.New()
+		orderID := "order_upsert_retry"
+
+		intents := &mockIntentStore{
+			intents: map[string]*domain.PaymentIntent{
+				orderID: {
+					ID:              uuid.New(),
+					PropertyID:      pid,
+					DueID:           uuid.Nil,
+					ProviderOrderID: orderID,
+					AmountPaise:     250000,
+					Status:          domain.IntentPaid,
+				},
+			},
+		}
+
+		reconciler := NewSettlementReconciler(flakyStore, intents, &mockDueStore{}, &mockPaymentStore{}, financeSvc)
+		rec := cashfree.OrderSettlementRecord{
+			CFSettlementID:     "STLM_RETRY",
+			OrderID:            orderID,
+			GrossAmountPaise:   250000,
+			NetAmountPaise:     245000,
+			ServiceChargePaise: 5000,
+			Status:             "SUCCESS",
+		}
+
+		if _, err := reconciler.ReconcileOrderSettlement(ctx, rec, domain.IngestionOrderFetch); err == nil {
+			t.Fatalf("expected error on first UpsertSettlement failure")
+		}
+		res, err := reconciler.ReconcileOrderSettlement(ctx, rec, domain.IngestionOrderFetch)
+		if err != nil {
+			t.Fatalf("expected retry to succeed, got %v", err)
+		}
+		if res.ReconciliationStatus != domain.ReconMatched {
+			t.Fatalf("expected matched on retry, got %s", res.ReconciliationStatus)
+		}
+		if res.JournalEntryID == nil {
+			t.Fatalf("expected non-nil journal_entry_id on retry")
+		}
+		bankDr, _, _ := st.SumAccount(ctx, pid, domain.AcctBank, time.Time{}, time.Now().Add(24*time.Hour))
+		if bankDr != 245000 {
+			t.Fatalf("expected single ledger posting 245000 after retry, got %d", bankDr)
+		}
+	})
 }

@@ -25,6 +25,65 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
+// GatewayRefundEligibilityResult describes whether a gateway payment is eligible for a new refund.
+type GatewayRefundEligibilityResult struct {
+	Eligible            bool
+	Reason              string
+	EffectivePaymentAt  *time.Time
+	OperationalDeadline *time.Time
+	ProviderDeadline    *time.Time
+}
+
+func addCalendarMonthsUTC(t time.Time, months int) time.Time {
+	t = t.UTC()
+	year, month, day := t.Date()
+	targetMonthZero := int(month) - 1 + months
+	targetYear := year + targetMonthZero/12
+	targetMonth := time.Month(targetMonthZero%12 + 1)
+	lastDay := time.Date(targetYear, targetMonth+1, 0, 0, 0, 0, 0, time.UTC).Day()
+	if day > lastDay {
+		day = lastDay
+	}
+	return time.Date(targetYear, targetMonth, day, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+}
+
+// EvalGatewayRefundEligibility enforces both the operational refund window (default 120 days)
+// and Cashfree's 6-calendar-month refund initiation limit against provider_payment_at.
+// Missing or zero provider_payment_at fails closed.
+func EvalGatewayRefundEligibility(now time.Time, providerPaymentAt *time.Time, windowDays int) GatewayRefundEligibilityResult {
+	if providerPaymentAt == nil || providerPaymentAt.IsZero() {
+		return GatewayRefundEligibilityResult{
+			Eligible: false,
+			Reason:   "provider payment timestamp is missing; gateway refund eligibility cannot be verified",
+		}
+	}
+	if windowDays <= 0 {
+		windowDays = 120
+	}
+	nowUTC := now.UTC()
+	ptUTC := providerPaymentAt.UTC()
+	opDeadline := ptUTC.Add(time.Duration(windowDays) * 24 * time.Hour)
+	providerDeadline := addCalendarMonthsUTC(ptUTC, 6)
+
+	res := GatewayRefundEligibilityResult{
+		EffectivePaymentAt:  &ptUTC,
+		OperationalDeadline: &opDeadline,
+		ProviderDeadline:    &providerDeadline,
+	}
+	if nowUTC.After(providerDeadline) {
+		res.Eligible = false
+		res.Reason = "payment is older than Cashfree's 6-month refund window and cannot be refunded via gateway"
+		return res
+	}
+	if nowUTC.After(opDeadline) {
+		res.Eligible = false
+		res.Reason = fmt.Sprintf("payment is older than %d days and cannot be refunded via gateway", windowDays)
+		return res
+	}
+	res.Eligible = true
+	return res
+}
+
 type refundAllocItem struct {
 	dueID       uuid.UUID
 	amountPaise int64
@@ -125,10 +184,11 @@ func prepareRefundTx(ctx context.Context, tx pgx.Tx, pid uuid.UUID, p *domain.Pa
 	// 6. Lock Payment (6)
 	var paymentAmt int
 	var isUnapplied bool
+	var providerPaymentAt *time.Time
 	if err := tx.QueryRow(ctx, `
-			SELECT amount, is_unapplied 
-			FROM payments 
-			WHERE id = $1 FOR UPDATE`, p.ID).Scan(&paymentAmt, &isUnapplied); err != nil {
+			SELECT amount, is_unapplied, provider_payment_at
+			FROM payments
+			WHERE id = $1 FOR UPDATE`, p.ID).Scan(&paymentAmt, &isUnapplied, &providerPaymentAt); err != nil {
 		return fmt.Errorf("lock payment: %w", err)
 	}
 
@@ -163,6 +223,12 @@ func prepareRefundTx(ctx context.Context, tx pgx.Tx, pid uuid.UUID, p *domain.Pa
 		if lookupErr != nil && !errors.Is(lookupErr, pgx.ErrNoRows) {
 			return fmt.Errorf("check refund idempotency under lock: %w", lookupErr)
 		}
+	}
+
+	// Transactional Eligibility Guard: runs after idempotency replay so existing
+	// replays still succeed, and before any refund/command rows are inserted.
+	if elig := EvalGatewayRefundEligibility(time.Now().UTC(), providerPaymentAt, 120); !elig.Eligible {
+		return &refundValidationErr{msg: elig.Reason, status: http.StatusBadRequest}
 	}
 
 	// Guard A: Settlement Terminal Boundary Guard
@@ -648,15 +714,11 @@ func (h *Handlers) GetPaymentRefundHistory(c *gin.Context) {
 
 	// Use the server clock and the same timestamp/window rules as the refund
 	// command handler. The browser displays this value; it never decides eligibility.
-	paymentTime := p.CreatedAt
-	if !p.MatchedAt.IsZero() {
-		paymentTime = p.MatchedAt
-	}
 	windowDays := h.RefundWindowDays
 	if windowDays <= 0 {
 		windowDays = 120
 	}
-	refundEligible := time.Now().UTC().Sub(paymentTime) <= time.Duration(windowDays)*24*time.Hour
+	refundEligible := EvalGatewayRefundEligibility(time.Now().UTC(), p.ProviderPaymentAt, windowDays).Eligible
 
 	c.JSON(http.StatusOK, gin.H{
 		"payment_id":                 p.ID,
@@ -1431,21 +1493,6 @@ func (h *Handlers) executePaymentRefund(c *gin.Context, pid, uid, paymentID uuid
 		return nil, errors.New("invalid provider")
 	}
 
-	// Eligibility window check (PG Cashflow 120-day operational window)
-	now := time.Now().UTC()
-	paymentTime := p.CreatedAt
-	if !p.MatchedAt.IsZero() {
-		paymentTime = p.MatchedAt
-	}
-	windowDays := h.RefundWindowDays
-	if windowDays <= 0 {
-		windowDays = 120
-	}
-	if now.Sub(paymentTime) > time.Duration(windowDays)*24*time.Hour {
-		apierr.RespondClientErr(c, http.StatusBadRequest, fmt.Sprintf("payment is older than %d days and cannot be refunded via gateway", windowDays), apierr.CodePaymentRefundNotEligible)
-		return nil, fmt.Errorf("older than %d days", windowDays)
-	}
-
 	// Idempotency key handling: standard Idempotency-Key with X-Idempotency-Key fallback
 	idempotencyKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
 	if idempotencyKey == "" {
@@ -1461,6 +1508,7 @@ func (h *Handlers) executePaymentRefund(c *gin.Context, pid, uid, paymentID uuid
 	}
 
 	// Unlocked Read 2: Check if already initiated/completed with this idempotency key
+	// Runs before eligibility window checks so idempotent replays still succeed after deadline.
 	existingRef, lookupErr := h.GatewayPaymentRepo.GetRefundByPaymentAndIdempotency(ctx, p.ID, idempotencyKey)
 	if lookupErr == nil && existingRef != nil {
 		if existingRef.AmountPaise != req.AmountPaise || norm.NFC.String(existingRef.Reason) != req.Reason {
@@ -1477,6 +1525,13 @@ func (h *Handlers) executePaymentRefund(c *gin.Context, pid, uid, paymentID uuid
 		slog.Error("refund idempotency lookup failed", "payment_id", p.ID, "error", lookupErr)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "refund service temporarily unavailable"})
 		return nil, lookupErr
+	}
+
+	// Eligibility window check (120-day operational window + Cashfree 6-calendar-month limit)
+	elig := EvalGatewayRefundEligibility(time.Now().UTC(), p.ProviderPaymentAt, h.RefundWindowDays)
+	if !elig.Eligible {
+		apierr.RespondClientErr(c, http.StatusBadRequest, elig.Reason, apierr.CodePaymentRefundNotEligible)
+		return nil, errors.New(elig.Reason)
 	}
 
 	// Threshold evaluation for maker-checker and high-value authorization

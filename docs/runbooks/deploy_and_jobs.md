@@ -103,9 +103,12 @@ GRANT pgapp_app TO pgapp_worker;
 Create the dedicated system user `pgapp`:
 
 ```bash
-sudo useradd -r -s /bin/false -d /opt/pg-app -m pgapp
-sudo mkdir -p /opt/pg-app
-sudo chown pgapp:pgapp /opt/pg-app
+sudo useradd -r -s /bin/false -d /var/lib/pg-app -m pgapp
+sudo mkdir -p /opt/pg-app /var/lib/pg-app
+sudo chown root:root /opt/pg-app
+sudo chmod 0755 /opt/pg-app
+sudo chown pgapp:pgapp /var/lib/pg-app
+sudo chmod 0750 /var/lib/pg-app
 ```
 
 ### 4.2 Environment File Installation

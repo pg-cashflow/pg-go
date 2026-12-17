@@ -18,7 +18,6 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/localization"
 	"github.com/pg-cashflow/pg-go/internal/magiclink"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
-	"github.com/pg-cashflow/pg-go/internal/push"
 	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
 
@@ -290,33 +289,6 @@ type pushSubBody struct {
 		P256dh string `json:"p256dh" binding:"required"`
 		Auth   string `json:"auth" binding:"required"`
 	} `json:"keys" binding:"required"`
-}
-
-// PaymentPushSubscribe registers push from the magic-link page.
-func (h *Handlers) PaymentPushSubscribe(c *gin.Context) {
-	view, err := h.MagicLink.ResolveToken(c.Request.Context(), c.Param("token"))
-	if err != nil {
-		apierr.RespondClientErr(c, http.StatusNotFound, "invalid token", apierr.CodeAuthInvalidToken)
-		return
-	}
-	var body pushSubBody
-	if err := c.ShouldBindJSON(&body); err != nil {
-		apierr.RespondBindErr(c, "invalid body", apierr.CodeRequestInvalidBody)
-		return
-	}
-	if err := h.Push.Subscribe(c.Request.Context(), view.Due.TenantID, body.Endpoint, body.Keys.P256dh, body.Keys.Auth); err != nil {
-		if errors.Is(err, push.ErrInvalidPushEndpoint) {
-			apierr.RespondClientErr(c, http.StatusBadRequest, "invalid push endpoint", apierr.CodePushEndpointInvalid)
-			return
-		}
-		if errors.Is(err, postgres.ErrPushEndpointOwned) {
-			apierr.RespondClientErr(c, http.StatusConflict, "push endpoint registered to another tenant", apierr.CodePushEndpointConflict)
-			return
-		}
-		c.JSON(http.StatusInternalServerError, apierr.ErrorEnvelope{Error: "subscribe failed"})
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
 // otpEndpointDisabledMsg is returned by the deprecated custom phone-OTP login

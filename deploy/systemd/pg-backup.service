@@ -15,4 +15,6 @@ ExecStart=/usr/bin/env bash /opt/pg-app/deploy/systemd/backup-db.sh
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
+ReadOnlyPaths=/opt/pg-app
+StateDirectory=pg-app
 PrivateTmp=true

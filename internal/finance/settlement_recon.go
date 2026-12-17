@@ -139,18 +139,42 @@ func (r *SettlementReconciler) ReconcileOrderSettlement(
 
 	stlm.PaymentIntentID = &intent.ID
 
-	// Resolve Property ID via Due
-	var propertyID uuid.UUID
+	// Resolve Property ID from intent.PropertyID and cross-check single-due property consistency.
+	propertyID := intent.PropertyID
 	if r.Dues != nil && intent.DueID != uuid.Nil {
 		due, err := r.Dues.GetByID(ctx, intent.DueID)
 		if err != nil {
 			return nil, fmt.Errorf("lookup due: %w", err)
 		}
-		if due != nil {
-			propertyID = due.PropertyID
-			stlm.PropertyID = &due.PropertyID
+		if due == nil {
+			reason := fmt.Sprintf("linked due %s not found for intent %s", intent.DueID, intent.ID)
+			stlm.ReconciliationStatus = domain.ReconDiscrepancy
+			stlm.DiscrepancyReason = &reason
+			if err := r.Store.UpsertSettlement(ctx, stlm); err != nil {
+				return nil, fmt.Errorf("upsert missing due discrepancy settlement: %w", err)
+			}
+			return stlm, nil
+		}
+		if propertyID == uuid.Nil || due.PropertyID != propertyID {
+			reason := fmt.Sprintf("property mismatch: intent property %s != due property %s", propertyID, due.PropertyID)
+			stlm.ReconciliationStatus = domain.ReconDiscrepancy
+			stlm.DiscrepancyReason = &reason
+			if err := r.Store.UpsertSettlement(ctx, stlm); err != nil {
+				return nil, fmt.Errorf("upsert property mismatch discrepancy settlement: %w", err)
+			}
+			return stlm, nil
 		}
 	}
+	if propertyID == uuid.Nil {
+		reason := fmt.Sprintf("missing property_id on payment intent %s", intent.ID)
+		stlm.ReconciliationStatus = domain.ReconDiscrepancy
+		stlm.DiscrepancyReason = &reason
+		if err := r.Store.UpsertSettlement(ctx, stlm); err != nil {
+			return nil, fmt.Errorf("upsert missing property discrepancy settlement: %w", err)
+		}
+		return stlm, nil
+	}
+	stlm.PropertyID = &propertyID
 
 	// 3. Assert Intent Amount Equality
 	if rec.GrossAmountPaise != int64(intent.AmountPaise) {
@@ -175,34 +199,40 @@ func (r *SettlementReconciler) ReconcileOrderSettlement(
 		}
 	}
 
-	// 5. Post to Double-Entry Ledger via pure ProcessSettlement
-	if r.Finance != nil && propertyID != uuid.Nil {
-		financeRec := SettlementRecord{
-			SettlementID:     rec.CFSettlementID,
-			OrderID:          rec.OrderID,
-			TransferUTR:      rec.UTR,
-			TransferTime:     rec.TransferTime,
-			GrossAmountPaise: rec.GrossAmountPaise,
-			NetAmountPaise:   rec.NetAmountPaise,
-			ServiceFeePaise:  rec.ServiceChargePaise,
-			ServiceTaxPaise:  rec.ServiceTaxPaise,
-			AdjustmentPaise:  rec.AdjustmentPaise,
+	// 5. Post to Double-Entry Ledger via pure ProcessSettlement (fail closed if finance is unconfigured)
+	if r.Finance == nil {
+		reason := "finance service not configured"
+		stlm.ReconciliationStatus = domain.ReconDiscrepancy
+		stlm.DiscrepancyReason = &reason
+		if upErr := r.Store.UpsertSettlement(ctx, stlm); upErr != nil {
+			return nil, fmt.Errorf("upsert missing finance discrepancy settlement: %w", upErr)
 		}
-		err := r.Finance.ProcessSettlement(ctx, propertyID, financeRec)
-		if err != nil && !errors.Is(err, ErrDuplicateSettlement) {
-			reason := fmt.Sprintf("ledger posting error: %v", err)
-			stlm.ReconciliationStatus = domain.ReconDiscrepancy
-			stlm.DiscrepancyReason = &reason
-			if upErr := r.Store.UpsertSettlement(ctx, stlm); upErr != nil {
-				return nil, fmt.Errorf("upsert ledger discrepancy settlement: %w", upErr)
-			}
-			return stlm, nil
-		}
-
-		// Deterministic primary journal entry UUID (line 0: settlement_bank_dr)
-		entryID := SettlementJournalEntryID(rec.CFSettlementID, rec.OrderID)
-		stlm.JournalEntryID = &entryID
+		return stlm, nil
 	}
+	financeRec := SettlementRecord{
+		SettlementID:     rec.CFSettlementID,
+		OrderID:          rec.OrderID,
+		TransferUTR:      rec.UTR,
+		TransferTime:     rec.TransferTime,
+		GrossAmountPaise: rec.GrossAmountPaise,
+		NetAmountPaise:   rec.NetAmountPaise,
+		ServiceFeePaise:  rec.ServiceChargePaise,
+		ServiceTaxPaise:  rec.ServiceTaxPaise,
+		AdjustmentPaise:  rec.AdjustmentPaise,
+	}
+	if err := r.Finance.ProcessSettlement(ctx, propertyID, financeRec); err != nil && !errors.Is(err, ErrDuplicateSettlement) {
+		reason := fmt.Sprintf("ledger posting error: %v", err)
+		stlm.ReconciliationStatus = domain.ReconDiscrepancy
+		stlm.DiscrepancyReason = &reason
+		if upErr := r.Store.UpsertSettlement(ctx, stlm); upErr != nil {
+			return nil, fmt.Errorf("upsert ledger discrepancy settlement: %w", upErr)
+		}
+		return stlm, nil
+	}
+
+	// Deterministic primary journal entry UUID (line 0: settlement_bank_dr)
+	entryID := SettlementJournalEntryID(rec.CFSettlementID, rec.OrderID)
+	stlm.JournalEntryID = &entryID
 
 	stlm.ReconciliationStatus = domain.ReconMatched
 	stlm.DiscrepancyReason = nil

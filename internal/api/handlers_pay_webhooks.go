@@ -434,7 +434,10 @@ func (h *Handlers) handlePaymentSuccessWebhook(c *gin.Context, succ cashfree.Suc
 	bankRef := succ.BankRef()
 	settleCtx := ctx
 	if evtRecord.ID != uuid.Nil {
-		settleCtx = payment.WithWebhookEventID(ctx, evtRecord.ID)
+		settleCtx = payment.WithWebhookEventID(settleCtx, evtRecord.ID)
+	}
+	if pt, ok := cashfree.ParsePaymentTime(succ.PaymentTime); ok {
+		settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
 	}
 	if err := h.SettleGatewayOrder(settleCtx, succ.OrderID, succ.CFPaymentID, bankRef, succ.AmountPaise, intent, evtRecord.RawPayload); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "settle failed"})

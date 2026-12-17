@@ -406,6 +406,7 @@ func (r *PaymentIntentRepo) ClaimInitiatingIntent(
 
 		// Also check for active 'created' intent whose expiry is in the future
 		var activeCreated *domain.PaymentIntent
+		var supersedeMismatchedID *uuid.UUID
 		row = txRepo.db.QueryRow(ctx, `
 			SELECT `+intentCols+` FROM payment_intents
 			WHERE status = 'created'
@@ -423,27 +424,46 @@ func (r *PaymentIntentRepo) ClaimInitiatingIntent(
 				// provider. Keep the current intent in flight; never create another.
 				return activeCreated, false, true, nil
 			}
-			if activeCreated.ExpiresAt == nil || activeCreated.ExpiresAt.After(time.Now().Add(minRemaining)) {
+			snap, snapErr := txRepo.GetDuesSnapshot(ctx, activeCreated.ID)
+			if snapErr != nil {
+				return nil, false, false, fmt.Errorf("load active intent dues snapshot: %w", snapErr)
+			}
+			activeDueIDs := make([]uuid.UUID, 0, len(snap))
+			for _, item := range snap {
+				activeDueIDs = append(activeDueIDs, item.DueID)
+			}
+			if len(activeDueIDs) == 0 && activeCreated.DueID != uuid.Nil {
+				activeDueIDs = []uuid.UUID{activeCreated.DueID}
+			}
+			if isExactReusableIntent(activeCreated, activeDueIDs, dueIDs, totalAmountPaise, minRemaining, time.Now().UTC()) {
 				return activeCreated, true, false, nil
 			}
-			// The session exists but has insufficient remaining lifetime. Fall
-			// through and supersede it; the DB trigger quarantines the provider order.
+			// Either the session has insufficient remaining lifetime, or the amount/due-set
+			// does not match the requested checkout. Supersede it so the DB trigger
+			// quarantines the provider order until Cashfree confirms it cannot collect.
+			idCopy := activeCreated.ID
+			supersedeMismatchedID = &idCopy
 		} else if err != nil && !isNoRows(err) {
 			return nil, false, false, fmt.Errorf("check active created intent: %w", err)
 		}
 
-		// 4. Supersede provider orders that are expired or do not have the
-		// required session lifetime. The trigger writes durable quarantine state.
+		// 4. Supersede provider orders that are expired, have insufficient session lifetime,
+		// or have a mismatched amount/due-set. The trigger writes durable quarantine state.
 		_, err = txRepo.db.Exec(ctx, `
 			UPDATE payment_intents
 			SET status='superseded', updated_at=NOW()
 			WHERE status = 'created'
-			  AND expires_at IS NOT NULL
-			  AND expires_at <= NOW() + $2::interval
 			  AND (
-				due_id = ANY($1)
-				OR id IN (SELECT payment_intent_id FROM payment_intent_dues WHERE due_id = ANY($1))
-			  )`, dueIDs, fmt.Sprintf("%d seconds", maxInt(0, int(minRemaining.Seconds()))))
+				(
+					expires_at IS NOT NULL
+					AND expires_at <= NOW() + $2::interval
+					AND (
+						due_id = ANY($1)
+						OR id IN (SELECT payment_intent_id FROM payment_intent_dues WHERE due_id = ANY($1))
+					)
+				)
+				OR ($3::uuid IS NOT NULL AND id = $3::uuid)
+			  )`, dueIDs, fmt.Sprintf("%d seconds", maxInt(0, int(minRemaining.Seconds()))), supersedeMismatchedID)
 		if err != nil {
 			return nil, false, false, fmt.Errorf("supersede expiring intents: %w", err)
 		}
@@ -599,6 +619,40 @@ func (r *PaymentIntentRepo) TransitionDispatchUnknown(ctx context.Context, inten
 		intentID,
 	)
 	return err
+}
+
+func isExactReusableIntent(
+	intent *domain.PaymentIntent,
+	intentDueIDs, requestedDueIDs []uuid.UUID,
+	totalAmountPaise int64,
+	minRemaining time.Duration,
+	now time.Time,
+) bool {
+	if intent == nil || intent.Status != domain.IntentCreated {
+		return false
+	}
+	if intent.PaymentSessionID == nil || *intent.PaymentSessionID == "" {
+		return false
+	}
+	if intent.AmountPaise != totalAmountPaise {
+		return false
+	}
+	if intent.ExpiresAt != nil && !intent.ExpiresAt.After(now.Add(minRemaining)) {
+		return false
+	}
+	if len(intentDueIDs) == 0 || len(intentDueIDs) != len(requestedDueIDs) {
+		return false
+	}
+	want := make(map[uuid.UUID]struct{}, len(requestedDueIDs))
+	for _, id := range requestedDueIDs {
+		want[id] = struct{}{}
+	}
+	for _, id := range intentDueIDs {
+		if _, ok := want[id]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func maxInt(a, b int) int {

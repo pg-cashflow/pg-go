@@ -33,6 +33,7 @@ type Payment struct {
 	MatchedBy         MatchedBy  `json:"matched_by"`
 	RecordedBy        *uuid.UUID `json:"recorded_by,omitempty"`
 	MatchedAt         time.Time  `json:"matched_at"`
+	ProviderPaymentAt *time.Time `json:"provider_payment_at,omitempty"`
 	RawNote           *string    `json:"raw_note,omitempty"`
 	IsUnapplied       bool       `json:"is_unapplied"`
 	CreatedAt         time.Time  `json:"created_at"`

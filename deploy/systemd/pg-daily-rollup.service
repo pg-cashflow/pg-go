@@ -15,5 +15,6 @@ ExecStart=/opt/pg-app/daily-rollup
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/pg-app
+ReadOnlyPaths=/opt/pg-app
+StateDirectory=pg-app
 PrivateTmp=true

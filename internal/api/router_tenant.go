@@ -34,9 +34,9 @@ func registerTenantRoutes(tenant, tenantAuth *gin.RouterGroup, h *Handlers) {
 	// even if KYC has expired or is under review, so tenants can see their balance.
 	tenant.GET("/dues", h.TenantDues)
 	tenant.GET("/dues/options", h.TenantDuesOptions)
-	tenant.GET("/payments", h.TenantPayments)
-	tenant.GET("/payments/:id/receipt", h.TenantPaymentReceipt)
-	tenant.GET("/refund-account", h.TenantGetRefundAccount)
+	tenantAuth.GET("/payments", h.TenantPayments)
+	tenantAuth.GET("/payments/:id/receipt", h.TenantPaymentReceipt)
+	tenantAuth.GET("/refund-account", h.TenantGetRefundAccount)
 	tenantAuth.POST("/refund-account", h.TenantIDRateLimit(5.0/60, 3), h.TenantRegisterRefundAccount)
 
 	// Order verification routes remain accessible without the new-payment KYC gate:
