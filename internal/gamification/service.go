@@ -111,6 +111,8 @@ type Store interface {
 	GetHazardByIDForUpdateTx(ctx context.Context, tx pgx.Tx, propertyID, id uuid.UUID) (*domain.HazardReport, error)
 	ResolveHazardTx(ctx context.Context, tx pgx.Tx, propertyID, id, resolvedBy uuid.UUID, status string) (*domain.HazardReport, error)
 	MarkHazardRewardOutcomeTx(ctx context.Context, tx pgx.Tx, propertyID, id uuid.UUID, outcome domain.HazardRewardStatus) error
+	ListHeldHazardIDsByTenant(ctx context.Context, propertyID, tenantID uuid.UUID) ([]uuid.UUID, error)
+	ListHeldHazardsBatch(ctx context.Context, limit int) ([]domain.HeldHazardRef, error)
 	InsertDomainEventTx(ctx context.Context, tx pgx.Tx, evt *domain.Event) error
 	InsertNotificationOutboxTx(ctx context.Context, tx pgx.Tx, evt *domain.OutboxEvent) error
 
@@ -178,6 +180,7 @@ func NewService(store Store, tenants TenantReader, dues DueWriter, pub events.Pu
 type AwardResult struct {
 	Points          int
 	Inserted        bool
+	Outcome         domain.HazardRewardStatus
 	Entry           *domain.PointsLedgerEntry
 	Tenant          *domain.Tenant
 	PointValuePaise int64
@@ -221,9 +224,42 @@ func (s *Service) awardPointsTx(
 	if err != nil {
 		return AwardResult{}, fmt.Errorf("%w: %v", ErrTenantNotFound, err)
 	}
+	return s.awardPointsForTenantTx(ctx, tx, tenant, ruleCode, refType, refID, createdBy, evalAt)
+}
+
+func classifyEligibilityOutcome(tenant *domain.Tenant, evalAt time.Time) domain.HazardRewardStatus {
+	switch {
+	case tenant == nil || tenant.IsGamificationDisabled:
+		return domain.HazardRewardSkippedOptOut
+	case tenant.AgeStatus(evalAt) == domain.AgeStateMinor:
+		return domain.HazardRewardSkippedMinor
+	case tenant.AgeStatus(evalAt) == domain.AgeStateUnknown:
+		return domain.HazardRewardHeldAgeVerification
+	default:
+		return domain.HazardRewardAwarded
+	}
+}
+
+func (s *Service) awardPointsForTenantTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenant *domain.Tenant,
+	ruleCode string,
+	refType, refID *string,
+	createdBy *uuid.UUID,
+	evalAt time.Time,
+) (AwardResult, error) {
+	if tenant == nil {
+		return AwardResult{}, ErrTenantNotFound
+	}
+	tenantID := tenant.ID
 
 	if !tenant.GamificationActive(evalAt) {
-		return AwardResult{Points: 0, Tenant: tenant}, nil // Gamification disabled for minors, unknown-age, or opted-out tenants
+		return AwardResult{
+			Points:  0,
+			Outcome: classifyEligibilityOutcome(tenant, evalAt),
+			Tenant:  tenant,
+		}, nil // Gamification disabled for minors, unknown-age, or opted-out tenants
 	}
 
 	settings, err := s.store.GetSettings(ctx, tenant.PropertyID)
@@ -331,6 +367,7 @@ func (s *Service) awardPointsTx(
 	return AwardResult{
 		Points:          entry.Delta,
 		Inserted:        inserted,
+		Outcome:         domain.HazardRewardAwarded,
 		Entry:           entry,
 		Tenant:          tenant,
 		PointValuePaise: settings.PointValuePaise,

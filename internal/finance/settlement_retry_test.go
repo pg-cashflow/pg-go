@@ -52,12 +52,16 @@ func (s *retryMockStore) ResolveDiscrepancy(_ context.Context, _, _ uuid.UUID, _
 func (s *retryMockStore) ListUnsettledPaidOrderIDs(_ context.Context, _ int) ([]string, error) {
 	return s.orderIDs, nil
 }
-func (s *retryMockStore) RecordOrderSettlementAttempt(_ context.Context, orderID string, nextAttemptAt time.Time, errCode string) (int, error) {
+func (s *retryMockStore) RecordOrderSettlementAttempt(_ context.Context, orderID string, errCode string, manualReview bool) (int, error) {
 	if s.recordErr != nil {
 		return 0, s.recordErr
 	}
 	s.attempts[orderID]++
-	s.nextAt[orderID] = nextAttemptAt
+	if manualReview {
+		s.nextAt[orderID] = time.Now().UTC().Add(3650 * 24 * time.Hour)
+	} else {
+		s.nextAt[orderID] = time.Now().UTC().Add(settlementRetryBackoff(s.attempts[orderID]))
+	}
 	s.errCodes[orderID] = errCode
 	return s.attempts[orderID], nil
 }
@@ -164,6 +168,27 @@ func TestSettlement01_RetryStateMachine(t *testing.T) {
 		}
 		if store.errCodes["ord_bad_math"] != "reconciliation_db_error" {
 			t.Fatalf("expected reconciliation_db_error, got %s", store.errCodes["ord_bad_math"])
+		}
+	})
+
+	t.Run("exponential backoff schedule and jitter bounds", func(t *testing.T) {
+		expectedBase := map[int]time.Duration{
+			1: 15 * time.Minute,
+			2: 30 * time.Minute,
+			3: 60 * time.Minute,
+			4: 120 * time.Minute,
+			5: 240 * time.Minute,
+			6: 480 * time.Minute,
+			7: 480 * time.Minute,
+		}
+		for attempt, base := range expectedBase {
+			maxDelay := base + base/10
+			for iter := 0; iter < 10; iter++ {
+				got := settlementRetryBackoff(attempt)
+				if got < base || got > maxDelay {
+					t.Fatalf("attempt %d: delay %v outside [%v, %v]", attempt, got, base, maxDelay)
+				}
+			}
 		}
 	})
 }

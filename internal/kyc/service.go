@@ -136,9 +136,15 @@ type digiLockerAccountVerifier interface {
 
 // Service is the top-level KYC orchestrator.
 type Service struct {
-	repo     KYCRepo
-	cashfree CashfreeKYCClient
-	cfg      Config
+	repo                    KYCRepo
+	cashfree                CashfreeKYCClient
+	cfg                     Config
+	onVerificationCompleted func(ctx context.Context, propertyID, tenantID uuid.UUID)
+}
+
+// SetOnVerificationCompleted registers a post-verification hook (e.g. to recover held gamification rewards).
+func (s *Service) SetOnVerificationCompleted(fn func(ctx context.Context, propertyID, tenantID uuid.UUID)) {
+	s.onVerificationCompleted = fn
 }
 
 // NewService constructs a ready-to-use KYC service.
@@ -652,7 +658,14 @@ func (s *Service) ListPendingReviews(ctx context.Context, propertyID uuid.UUID) 
 // operation to the calling owner's property — the repo must reject (not found)
 // if verificationID resolves to a tenant on a different property.
 func (s *Service) ApproveManualReview(ctx context.Context, verificationID, propertyID, reviewerID uuid.UUID, actor string) (*domain.KYCVerification, error) {
-	return s.repo.ApproveManualReviewTx(ctx, verificationID, propertyID, reviewerID, actor)
+	v, err := s.repo.ApproveManualReviewTx(ctx, verificationID, propertyID, reviewerID, actor)
+	if err != nil {
+		return nil, err
+	}
+	if v != nil && v.Status == domain.KYCStatusVerified && s.onVerificationCompleted != nil {
+		s.onVerificationCompleted(ctx, propertyID, v.TenantID)
+	}
+	return v, nil
 }
 
 // RejectManualReview rejects a pending manual review with a human reason.

@@ -374,3 +374,64 @@ func TestU03_EligibilityOutcomes_MinorOptOutUnknownAgeAndRecovery(t *testing.T) 
 		}
 	})
 }
+
+type flippingTenantReader struct {
+	reads int
+	first *domain.Tenant
+	next  *domain.Tenant
+}
+
+func (f *flippingTenantReader) GetByID(_ context.Context, _ uuid.UUID) (*domain.Tenant, error) {
+	f.reads++
+	if f.reads == 1 {
+		return f.first, nil
+	}
+	return f.next, nil
+}
+
+func (f *flippingTenantReader) Update(_ context.Context, _ *domain.Tenant) error { return nil }
+
+func TestB4_U03_02_EligibilityConsistency_SingleLockedReadAndNoFalseAward(t *testing.T) {
+	ctx := context.Background()
+	propID := uuid.New()
+	tid := uuid.New()
+	hid := uuid.New()
+	mgrID := uuid.New()
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	adultDate := now.AddDate(-2, 0, 0)
+
+	store := newU03RewardStore()
+	store.streaks[tid] = &domain.TenantStreak{TenantID: tid, PropertyID: propID}
+	store.hazards[hid] = domain.HazardReport{
+		ID:                 hid,
+		PropertyID:         propID,
+		ReportedByTenantID: tid,
+		Status:             "open",
+		CreatedAt:          now,
+	}
+
+	// Simulate a TenantReader that returns adult on read 1 and opted-out on read 2.
+	tenants := &flippingTenantReader{
+		first: &domain.Tenant{ID: tid, PropertyID: propID, MajorityDate: &adultDate, IsGamificationDisabled: false},
+		next:  &domain.Tenant{ID: tid, PropertyID: propID, MajorityDate: &adultDate, IsGamificationDisabled: true},
+	}
+	svc := NewService(store, tenants, &noopDueWriter{}, &u01EventRecorder{}, NewBlobStore())
+	svc.now = func() time.Time { return now }
+
+	if err := svc.ResolveHazard(ctx, propID, hid, mgrID, "resolved"); err != nil {
+		t.Fatalf("ResolveHazard: %v", err)
+	}
+
+	// Because processHazardReward locks tenant and reads once, reads must be 1,
+	// and points_awarded == true MUST match len(ledgerEntries) == 1.
+	if tenants.reads != 1 {
+		t.Fatalf("expected single tenant read under lock, got %d reads", tenants.reads)
+	}
+	hz := store.hazards[hid]
+	if hz.PointsAwarded && len(store.ledgerEntries) == 0 {
+		t.Fatalf("invariant violation: hazard marked awarded without ledger entry")
+	}
+	if !hz.PointsAwarded || hz.RewardStatus != domain.HazardRewardAwarded || len(store.ledgerEntries) != 1 {
+		t.Fatalf("expected consistent awarded state with 1 ledger entry, got hz=%+v entries=%d", hz, len(store.ledgerEntries))
+	}
+}

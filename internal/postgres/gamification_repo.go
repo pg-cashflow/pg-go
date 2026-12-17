@@ -1166,6 +1166,56 @@ func (r *GamificationRepo) MarkHazardRewardOutcomeTx(ctx context.Context, tx pgx
 	return nil
 }
 
+// ListHeldHazardIDsByTenant returns resolved hazard IDs awaiting age verification for a tenant (uses idx_hazards_reward_held).
+func (r *GamificationRepo) ListHeldHazardIDsByTenant(ctx context.Context, propertyID, tenantID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id FROM hazards
+		WHERE property_id=$1
+		  AND reported_by_tenant_id=$2
+		  AND status='resolved'
+		  AND reward_status='held_age_verification'
+		ORDER BY created_at ASC`, propertyID, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// ListHeldHazardsBatch returns a bounded batch of resolved hazards awaiting age verification (uses idx_hazards_reward_held).
+func (r *GamificationRepo) ListHeldHazardsBatch(ctx context.Context, limit int) ([]domain.HeldHazardRef, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT property_id, id FROM hazards
+		WHERE status='resolved'
+		  AND reward_status='held_age_verification'
+		ORDER BY created_at ASC
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var refs []domain.HeldHazardRef
+	for rows.Next() {
+		var ref domain.HeldHazardRef
+		if err := rows.Scan(&ref.PropertyID, &ref.HazardID); err != nil {
+			return nil, err
+		}
+		refs = append(refs, ref)
+	}
+	return refs, rows.Err()
+}
+
 // 7. Meter Readings
 func (r *GamificationRepo) GetLatestMeterReading(ctx context.Context, propertyID uuid.UUID, roomID *uuid.UUID, floorID *uuid.UUID, kind string) (*domain.MeterReading, error) {
 	q := `SELECT id, property_id, room_id, floor_id, kind, reading_value, reading_at, source, recorded_by, created_at

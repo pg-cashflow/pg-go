@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -68,9 +69,8 @@ func TestSettlement01_Live_FairQueueSelectionAndWorkerPermissions(t *testing.T) 
 	repo := NewSettlementRepo(pool)
 
 	// 1. Move first 50 intents into future backoff; verify the remaining 5 newer intents are selected!
-	futureAt := time.Now().UTC().Add(30 * time.Minute)
 	for i := 0; i < 50; i++ {
-		attempts, err := repo.RecordOrderSettlementAttempt(ctx, orderIDs[i], futureAt, "settlement_not_found")
+		attempts, err := repo.RecordOrderSettlementAttempt(ctx, orderIDs[i], "settlement_not_found", false)
 		if err != nil {
 			t.Fatalf("RecordOrderSettlementAttempt %d: %v", i, err)
 		}
@@ -98,7 +98,56 @@ func TestSettlement01_Live_FairQueueSelectionAndWorkerPermissions(t *testing.T) 
 		}
 	}
 
-	// 2. Verify pgapp_worker role can execute the retry UPDATE on payment_intents.
+	// 2. Verify persisted exponential backoff schedule across attempts 1..7 on a fresh intent.
+	expOID := orderIDs[51]
+	expectedMins := []int{15, 30, 60, 120, 240, 480, 480}
+	for idx, wantMin := range expectedMins {
+		var before time.Time
+		if err := pool.QueryRow(ctx, `SELECT NOW()`).Scan(&before); err != nil {
+			t.Fatalf("select now: %v", err)
+		}
+		attempts, err := repo.RecordOrderSettlementAttempt(ctx, expOID, "settlement_not_found", false)
+		if err != nil {
+			t.Fatalf("attempt %d failed: %v", idx+1, err)
+		}
+		if attempts != idx+1 {
+			t.Fatalf("expected attempts=%d, got %d", idx+1, attempts)
+		}
+		var nextAt time.Time
+		if err := pool.QueryRow(ctx, `SELECT settlement_next_attempt_at FROM payment_intents WHERE provider_order_id=$1`, expOID).Scan(&nextAt); err != nil {
+			t.Fatalf("query next_attempt_at: %v", err)
+		}
+		delay := nextAt.Sub(before)
+		minBound := time.Duration(wantMin)*time.Minute - 5*time.Second
+		maxBound := time.Duration(wantMin)*time.Minute*11/10 + 5*time.Second
+		if delay < minBound || delay > maxBound {
+			t.Fatalf("attempt %d: delay=%v outside [%v, %v]", idx+1, delay, minBound, maxBound)
+		}
+	}
+
+	// 3. Verify concurrent retry scheduling for one payment intent produces strictly monotonic attempts.
+	concOID := orderIDs[52]
+	var wg sync.WaitGroup
+	concAttempts := make([]int, 2)
+	concErrs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			concAttempts[slot], concErrs[slot] = repo.RecordOrderSettlementAttempt(ctx, concOID, "provider_fetch_error", false)
+		}(i)
+	}
+	wg.Wait()
+	for i, e := range concErrs {
+		if e != nil {
+			t.Fatalf("concurrent attempt %d failed: %v", i, e)
+		}
+	}
+	if !((concAttempts[0] == 1 && concAttempts[1] == 2) || (concAttempts[0] == 2 && concAttempts[1] == 1)) {
+		t.Fatalf("expected monotonic attempts {1,2}, got %v", concAttempts)
+	}
+
+	// 4. Verify pgapp_worker role can execute the retry UPDATE on payment_intents.
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin worker tx: %v", err)
@@ -111,12 +160,12 @@ func TestSettlement01_Live_FairQueueSelectionAndWorkerPermissions(t *testing.T) 
 	if err := tx.QueryRow(ctx, `
 		UPDATE payment_intents
 		SET settlement_sync_attempts = settlement_sync_attempts + 1,
-		    settlement_next_attempt_at = $2,
+		    settlement_next_attempt_at = NOW() + INTERVAL '15 minutes',
 		    settlement_last_attempt_at = NOW(),
 		    settlement_last_error_code = 'worker_probe'
 		WHERE provider = 'cashfree' AND provider_order_id = $1
 		RETURNING settlement_sync_attempts`,
-		orderIDs[50], futureAt,
+		orderIDs[50],
 	).Scan(&workerAttempts); err != nil {
 		t.Fatalf("pgapp_worker update payment_intents failed: %v", err)
 	}

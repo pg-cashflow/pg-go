@@ -261,21 +261,22 @@ func (r *SettlementReconciler) ReconcileWebhookSettlement(
 	return stlm, nil
 }
 
-// OrderSettlementRetryStore persists durable backoff state for unsettled paid orders.
+// OrderSettlementRetryStore persists durable exponential backoff state for unsettled paid orders.
 type OrderSettlementRetryStore interface {
-	RecordOrderSettlementAttempt(ctx context.Context, orderID string, nextAttemptAt time.Time, errCode string) (int, error)
+	RecordOrderSettlementAttempt(ctx context.Context, orderID string, errCode string, manualReview bool) (int, error)
 }
 
 func settlementRetryBackoff(attempt int) time.Duration {
-	if attempt < 0 {
-		attempt = 0
+	if attempt < 1 {
+		attempt = 1
 	}
-	if attempt > 5 {
-		attempt = 5
+	shift := attempt - 1
+	if shift > 5 {
+		shift = 5
 	}
-	base := 15 * time.Minute * time.Duration(1<<attempt)
-	if base > 24*time.Hour {
-		base = 24 * time.Hour
+	base := 15 * time.Minute * time.Duration(1<<shift)
+	if base > 480*time.Minute {
+		base = 480 * time.Minute
 	}
 	var buf [8]byte
 	if _, err := rand.Read(buf[:]); err == nil {
@@ -321,11 +322,7 @@ func (r *SettlementReconciler) SyncPendingOrderSettlements(
 		if retryStore == nil {
 			return
 		}
-		nextAt := time.Now().UTC().Add(settlementRetryBackoff(0))
-		if manualReview {
-			nextAt = time.Now().UTC().Add(3650 * 24 * time.Hour)
-		}
-		if _, rErr := retryStore.RecordOrderSettlementAttempt(ctx, orderID, nextAt, errCode); rErr != nil {
+		if _, rErr := retryStore.RecordOrderSettlementAttempt(ctx, orderID, errCode, manualReview); rErr != nil {
 			recordErr(fmt.Errorf("record settlement retry for %s: %w", orderID, rErr))
 		}
 	}

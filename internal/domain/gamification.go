@@ -249,6 +249,12 @@ type HazardReport struct {
 	CreatedAt          time.Time          `json:"created_at"`
 }
 
+// HeldHazardRef identifies a resolved hazard waiting on age verification recovery.
+type HeldHazardRef struct {
+	PropertyID uuid.UUID
+	HazardID   uuid.UUID
+}
+
 // MeterReading records a room electricity or floor water meter metric.
 type MeterReading struct {
 	ID           uuid.UUID  `json:"id"`

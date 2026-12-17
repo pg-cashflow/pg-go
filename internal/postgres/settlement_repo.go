@@ -2,10 +2,11 @@ package postgres
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -423,19 +424,37 @@ func (r *SettlementRepo) ListUnsettledPaidOrderIDs(ctx context.Context, limit in
 	return out, rows.Err()
 }
 
-// RecordOrderSettlementAttempt increments settlement_sync_attempts and schedules the next retry time.
-func (r *SettlementRepo) RecordOrderSettlementAttempt(ctx context.Context, orderID string, nextAttemptAt time.Time, errCode string) (int, error) {
+func settlementJitterFraction() float64 {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return 0
+	}
+	// Up to 10% positive jitter: [0, 0.10)
+	return float64(binary.LittleEndian.Uint64(buf[:])%1000) / 10000.0
+}
+
+// RecordOrderSettlementAttempt atomically increments settlement_sync_attempts and schedules the next retry
+// using persisted exponential backoff (15m, 30m, 60m, 120m, 240m, max 480m + up to 10% jitter).
+func (r *SettlementRepo) RecordOrderSettlementAttempt(ctx context.Context, orderID string, errCode string, manualReview bool) (int, error) {
 	var attempts int
+	jitter := settlementJitterFraction()
 	err := r.pool.QueryRow(ctx, `
 		UPDATE payment_intents
 		SET settlement_sync_attempts = settlement_sync_attempts + 1,
-		    settlement_next_attempt_at = $2,
+		    settlement_next_attempt_at = CASE
+		      WHEN $2 THEN NOW() + INTERVAL '3650 days'
+		      ELSE NOW() + (
+		        (LEAST(480, 15 * POWER(2, LEAST(settlement_sync_attempts, 5)))::double precision * 60.0)
+		        * (1.0 + ($4::double precision))
+		        * INTERVAL '1 second'
+		      )
+		    END,
 		    settlement_last_attempt_at = NOW(),
 		    settlement_last_error_code = $3
 		WHERE provider = 'cashfree'
 		  AND provider_order_id = $1
 		RETURNING settlement_sync_attempts`,
-		orderID, nextAttemptAt.UTC(), errCode,
+		orderID, manualReview, errCode, jitter,
 	).Scan(&attempts)
 	if err != nil {
 		return 0, err

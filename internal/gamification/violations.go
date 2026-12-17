@@ -205,6 +205,41 @@ func (s *Service) RetryHeldHazardReward(ctx context.Context, propertyID uuid.UUI
 	return s.processHazardReward(ctx, propertyID, hazardID, nil)
 }
 
+// RetryHeldHazardRewardsForTenant recovers all resolved hazards held for age verification for a tenant.
+func (s *Service) RetryHeldHazardRewardsForTenant(ctx context.Context, propertyID, tenantID uuid.UUID) error {
+	ids, err := s.store.ListHeldHazardIDsByTenant(ctx, propertyID, tenantID)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, hid := range ids {
+		if rErr := s.processHazardReward(ctx, propertyID, hid, nil); rErr != nil && firstErr == nil {
+			firstErr = rErr
+		}
+	}
+	return firstErr
+}
+
+// RecoverHeldHazardRewardsBatch sweeps resolved hazards in held_age_verification status.
+func (s *Service) RecoverHeldHazardRewardsBatch(ctx context.Context, limit int) (int, error) {
+	refs, err := s.store.ListHeldHazardsBatch(ctx, limit)
+	if err != nil {
+		return 0, err
+	}
+	recovered := 0
+	var firstErr error
+	for _, ref := range refs {
+		if rErr := s.processHazardReward(ctx, ref.PropertyID, ref.HazardID, nil); rErr != nil {
+			if firstErr == nil {
+				firstErr = rErr
+			}
+			continue
+		}
+		recovered++
+	}
+	return recovered, firstErr
+}
+
 func (s *Service) processHazardReward(ctx context.Context, propertyID, hazardID uuid.UUID, resolvedBy *uuid.UUID) error {
 	tx, err := s.store.BeginTx(ctx)
 	if err != nil {
@@ -229,24 +264,17 @@ func (s *Service) processHazardReward(ctx context.Context, propertyID, hazardID 
 		return nil
 	}
 
+	if err := s.store.LockTenantTx(ctx, tx, h.ReportedByTenantID); err != nil {
+		return fmt.Errorf("hazard resolved but lock tenant failed: %w", err)
+	}
+
 	tenant, err := s.tenants.GetByID(ctx, h.ReportedByTenantID)
 	if err != nil {
 		return fmt.Errorf("hazard resolved but tenant lookup failed: %w", err)
 	}
 
-	// Evaluate DPDP eligibility at hazard creation date so actions performed while minor are not retroactively rewarded.
-	var outcome domain.HazardRewardStatus
-	switch {
-	case tenant.IsGamificationDisabled:
-		outcome = domain.HazardRewardSkippedOptOut
-	case tenant.AgeStatus(h.CreatedAt) == domain.AgeStateMinor:
-		outcome = domain.HazardRewardSkippedMinor
-	case tenant.AgeStatus(h.CreatedAt) == domain.AgeStateUnknown:
-		outcome = domain.HazardRewardHeldAgeVerification
-	default:
-		outcome = domain.HazardRewardAwarded
-	}
-
+	// Evaluate DPDP eligibility once under tenant row lock at hazard creation date.
+	outcome := classifyEligibilityOutcome(tenant, h.CreatedAt)
 	if outcome != domain.HazardRewardAwarded {
 		if markErr := s.store.MarkHazardRewardOutcomeTx(ctx, tx, propertyID, hazardID, outcome); markErr != nil {
 			return fmt.Errorf("mark hazard reward outcome %s: %w", outcome, markErr)
@@ -261,9 +289,25 @@ func (s *Service) processHazardReward(ctx context.Context, propertyID, hazardID 
 
 	refType := "hazard"
 	refID := h.ID.String()
-	res, awardErr := s.awardPointsTx(ctx, tx, h.ReportedByTenantID, "HAZARD_REPORT", &refType, &refID, resolvedBy, h.CreatedAt)
+	res, awardErr := s.awardPointsForTenantTx(ctx, tx, tenant, "HAZARD_REPORT", &refType, &refID, resolvedBy, h.CreatedAt)
 	if awardErr != nil {
 		return fmt.Errorf("hazard resolved but reward award failed: %w", awardErr)
+	}
+	if res.Outcome != domain.HazardRewardAwarded || res.Entry == nil || res.Entry.ID == 0 {
+		// Never mark HazardRewardAwarded without a persisted ledger entry.
+		safeOutcome := res.Outcome
+		if safeOutcome == "" || safeOutcome == domain.HazardRewardAwarded {
+			safeOutcome = domain.HazardRewardPending
+		}
+		if markErr := s.store.MarkHazardRewardOutcomeTx(ctx, tx, propertyID, hazardID, safeOutcome); markErr != nil {
+			return fmt.Errorf("mark hazard reward outcome %s: %w", safeOutcome, markErr)
+		}
+		if tx != nil {
+			if err := tx.Commit(ctx); err != nil {
+				return fmt.Errorf("commit hazard reward outcome tx: %w", err)
+			}
+		}
+		return nil
 	}
 
 	if markErr := s.store.MarkHazardRewardOutcomeTx(ctx, tx, propertyID, hazardID, domain.HazardRewardAwarded); markErr != nil {

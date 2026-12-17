@@ -256,7 +256,9 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	collectorSvc := collector.New(intentRepo, cfOrders)
 
 	var kycSvc api.KYCService
+	var kycConcreteSvc *kycsvc.Service
 	var maintKYCSvc kycsvc.KYCCallbackProcessor
+	var maintConcreteKYCSvc *kycsvc.Service
 	var kycRepo *postgres.KYCRepo
 	var cfKYCAdapter kycsvc.CashfreeKYCClient
 	if cfg.KYCIdentitySecret != "" {
@@ -344,18 +346,20 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 			maintKYCRepo.SetIdentitySecrets(map[int16]string{1: cfg.KYCIdentitySecret})
 		}
 		kycRepo = maintKYCRepo
-		kycSvc = kycsvc.NewService(appKYCRepo, cfKYCAdapter, kycsvc.Config{
+		kycConcreteSvc = kycsvc.NewService(appKYCRepo, cfKYCAdapter, kycsvc.Config{
 			IdentitySecret:                   activeIdentitySecret,
 			HashKeyVersion:                   activeHashVersion,
 			VerificationValidityDays:         validityDays,
 			DigiLockerVerifyAccountPreflight: cfg.CashfreeKYCDigiLockerVerifyAccountPreflight,
 		})
-		maintKYCSvc = kycsvc.NewService(maintKYCRepo, cfKYCAdapter, kycsvc.Config{
+		kycSvc = kycConcreteSvc
+		maintConcreteKYCSvc = kycsvc.NewService(maintKYCRepo, cfKYCAdapter, kycsvc.Config{
 			IdentitySecret:                   activeIdentitySecret,
 			HashKeyVersion:                   activeHashVersion,
 			VerificationValidityDays:         validityDays,
 			DigiLockerVerifyAccountPreflight: cfg.CashfreeKYCDigiLockerVerifyAccountPreflight,
 		})
+		maintKYCSvc = maintConcreteKYCSvc
 	} else {
 		logger.Info("kyc service dormant (KYC_IDENTITY_SECRET not set)")
 	}
@@ -363,6 +367,18 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	gamificationSvc := gamification.NewService(gamificationRepo, tenantRepo, dueRepo, dispatchPub, gamification.NewBlobStore())
 	gamificationConsumer := gamification.NewEventConsumer(gamificationSvc)
 	dispatchPub.Subscribe(gamificationConsumer.ProcessEventAsync)
+
+	recoverHeldHook := func(hookCtx context.Context, propID, tenantID uuid.UUID) {
+		if rErr := gamificationSvc.RetryHeldHazardRewardsForTenant(hookCtx, propID, tenantID); rErr != nil {
+			logger.Warn("held hazard reward recovery after kyc verification failed", "property_id", propID, "tenant_id", tenantID, "err", rErr)
+		}
+	}
+	if kycConcreteSvc != nil {
+		kycConcreteSvc.SetOnVerificationCompleted(recoverHeldHook)
+	}
+	if maintConcreteKYCSvc != nil {
+		maintConcreteKYCSvc.SetOnVerificationCompleted(recoverHeldHook)
+	}
 
 	financeRepo := postgres.NewFinanceRepo(appPool, scopedDB)
 	financeSvc := finance.NewService(financeRepo, pub)
@@ -691,6 +707,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		referralSvc:          referralSvc,
 		kycRepo:              kycRepo,
 		kycSvc:               maintKYCSvc,
+		gamificationSvc:      gamificationSvc,
 		cfKYCAdapter:         cfKYCAdapter,
 		featureKYCDigiLocker: cfg.FeatureKYCDigiLocker,
 		workerHealth:         workerHealth,
@@ -740,6 +757,7 @@ type backgroundConfig struct {
 	referralSvc          *referral.Service
 	kycRepo              *postgres.KYCRepo
 	kycSvc               kycsvc.KYCCallbackProcessor
+	gamificationSvc      *gamification.Service
 	cfKYCAdapter         kycsvc.CashfreeKYCClient
 	featureKYCDigiLocker bool
 	workerHealth         *workerHealthRegistry
@@ -860,6 +878,33 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 			}()
 			bg.logger.Info("kyc: request_unknown reconciler background worker started", "interval", "60s")
 		}
+	}
+
+	if bg.gamificationSvc != nil {
+		go func() {
+			ticker := time.NewTicker(60 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, bg.maintPool, "held_hazard_reward_recovery")
+					if err != nil || !acquired {
+						continue
+					}
+					n, rErr := bg.gamificationSvc.RecoverHeldHazardRewardsBatch(jobCtx, 100)
+					relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = release(relCtx)
+					relCancel()
+					if rErr != nil && !errors.Is(rErr, context.Canceled) {
+						bg.logger.Warn("held hazard reward recovery sweep error", "recovered", n, "err", rErr)
+					} else if n > 0 {
+						bg.logger.Info("held hazard reward recovery sweep completed", "recovered", n)
+					}
+				}
+			}
+		}()
 	}
 
 	// Cashfree order quarantine is a payment-integrity control, not a ledger

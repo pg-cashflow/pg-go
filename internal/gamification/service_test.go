@@ -277,6 +277,14 @@ func (m *memStore) MarkHazardRewardOutcomeTx(_ context.Context, _ pgx.Tx, _, _ u
 	return nil
 }
 
+func (m *memStore) ListHeldHazardIDsByTenant(_ context.Context, _, _ uuid.UUID) ([]uuid.UUID, error) {
+	return nil, nil
+}
+
+func (m *memStore) ListHeldHazardsBatch(_ context.Context, _ int) ([]domain.HeldHazardRef, error) {
+	return nil, nil
+}
+
 func (m *memStore) ResolveHazardTx(_ context.Context, _ pgx.Tx, _, _, _ uuid.UUID, _ string) (*domain.HazardReport, error) {
 	return nil, domain.ErrNotFound
 }
