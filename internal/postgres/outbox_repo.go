@@ -29,6 +29,19 @@ func (r *OutboxRepo) InsertOutboxEventTx(ctx context.Context, tx pgx.Tx, evt *do
 	if evt.Payload == nil {
 		evt.Payload = json.RawMessage("{}")
 	}
+	if evt.DedupKey != nil {
+		err := tx.QueryRow(ctx, `
+			INSERT INTO outbox_events (event_type, property_id, tenant_id, actor_role, payload, dedup_key)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
+			RETURNING id, created_at`,
+			evt.EventType, evt.PropertyID, evt.TenantID, evt.ActorRole, evt.Payload, evt.DedupKey,
+		).Scan(&evt.ID, &evt.CreatedAt)
+		if err == pgx.ErrNoRows {
+			return nil
+		}
+		return err
+	}
 	return tx.QueryRow(ctx, `
 		INSERT INTO outbox_events (event_type, property_id, tenant_id, actor_role, payload)
 		VALUES ($1, $2, $3, $4, $5)

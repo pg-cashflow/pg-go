@@ -19,6 +19,15 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
 
+type fixtureSettlementStore struct {
+	finance.SettlementStore
+	orderIDs []string
+}
+
+func (s fixtureSettlementStore) ListUnsettledPaidOrderIDs(_ context.Context, _ int) ([]string, error) {
+	return s.orderIDs, nil
+}
+
 type toggleOrderSettlementFetcher struct {
 	fail bool
 	recs map[string][]cashfree.OrderSettlementRecord
@@ -102,6 +111,10 @@ func TestAudit3_Live_IndependentSettlementRecoveryAfterProcessedWebhook(t *testi
 	finRepo := postgres.NewFinanceRepo(pool)
 	finSvc := finance.NewService(finRepo, nil)
 	stlmRepo := postgres.NewSettlementRepo(pool)
+	fixtureStlmStore := fixtureSettlementStore{
+		SettlementStore: stlmRepo,
+		orderIDs:        []string{orderID},
+	}
 
 	fetcher := &toggleOrderSettlementFetcher{
 		fail: true,
@@ -120,7 +133,7 @@ func TestAudit3_Live_IndependentSettlementRecoveryAfterProcessedWebhook(t *testi
 		},
 	}
 
-	reconciler := finance.NewSettlementReconciler(stlmRepo, intentRepo, dueRepo, payRepo, finSvc)
+	reconciler := finance.NewSettlementReconciler(fixtureStlmStore, intentRepo, dueRepo, payRepo, finSvc)
 	reconciler.OrderFetcher = fetcher
 
 	router := NewRouter(Deps{

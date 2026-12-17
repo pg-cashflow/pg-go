@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -383,8 +384,9 @@ func scanSettlement(s rowScanner) (*domain.GatewaySettlement, error) {
 	return &item, nil
 }
 
-// ListUnsettledPaidOrderIDs returns Cashfree provider_order_ids for paid intents that do not yet
-// have an order-level gateway_settlements row with a posted journal_entry_id.
+// ListUnsettledPaidOrderIDs returns Cashfree provider_order_ids for paid intents that are
+// due for settlement sync (settlement_next_attempt_at <= NOW()) and do not yet have an
+// order-level gateway_settlements row with a posted journal_entry_id.
 func (r *SettlementRepo) ListUnsettledPaidOrderIDs(ctx context.Context, limit int) ([]string, error) {
 	if limit <= 0 {
 		limit = 50
@@ -394,12 +396,14 @@ func (r *SettlementRepo) ListUnsettledPaidOrderIDs(ctx context.Context, limit in
 		FROM payment_intents pi
 		WHERE pi.provider = 'cashfree'
 		  AND pi.status = 'paid'
+		  AND pi.settlement_next_attempt_at <= NOW()
+		  AND COALESCE(pi.settlement_last_error_code, '') <> 'discrepancy_manual_review'
 		  AND NOT EXISTS (
 			  SELECT 1 FROM gateway_settlements gs
 			  WHERE gs.order_id = pi.provider_order_id
 			    AND gs.journal_entry_id IS NOT NULL
 		  )
-		ORDER BY pi.updated_at ASC
+		ORDER BY pi.settlement_next_attempt_at ASC, pi.created_at ASC
 		LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
@@ -417,4 +421,24 @@ func (r *SettlementRepo) ListUnsettledPaidOrderIDs(ctx context.Context, limit in
 		}
 	}
 	return out, rows.Err()
+}
+
+// RecordOrderSettlementAttempt increments settlement_sync_attempts and schedules the next retry time.
+func (r *SettlementRepo) RecordOrderSettlementAttempt(ctx context.Context, orderID string, nextAttemptAt time.Time, errCode string) (int, error) {
+	var attempts int
+	err := r.pool.QueryRow(ctx, `
+		UPDATE payment_intents
+		SET settlement_sync_attempts = settlement_sync_attempts + 1,
+		    settlement_next_attempt_at = $2,
+		    settlement_last_attempt_at = NOW(),
+		    settlement_last_error_code = $3
+		WHERE provider = 'cashfree'
+		  AND provider_order_id = $1
+		RETURNING settlement_sync_attempts`,
+		orderID, nextAttemptAt.UTC(), errCode,
+	).Scan(&attempts)
+	if err != nil {
+		return 0, err
+	}
+	return attempts, nil
 }

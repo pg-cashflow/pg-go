@@ -800,7 +800,7 @@ func (h *Handlers) ManagerResolveHazard(c *gin.Context) {
 		return
 	}
 
-	if err := h.Gamification.ResolveHazard(c.Request.Context(), pid, hazardID, claims.UserID, body.Status); err != nil {
+	if err := h.Gamification.ResolveHazardWithRole(c.Request.Context(), pid, hazardID, claims.UserID, string(claims.Role), body.Status); err != nil {
 		if errors.Is(err, domain.ErrHazardAlreadyResolved) {
 			respondErr(c, clientErr(http.StatusConflict, err.Error()))
 			return

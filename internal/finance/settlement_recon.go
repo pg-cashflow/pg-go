@@ -2,6 +2,8 @@ package finance
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -111,7 +113,9 @@ func (r *SettlementReconciler) ReconcileOrderSettlement(
 			rec.GrossAmountPaise, rec.NetAmountPaise, rec.ServiceChargePaise, rec.ServiceTaxPaise, rec.AdjustmentPaise)
 		stlm.ReconciliationStatus = domain.ReconDiscrepancy
 		stlm.DiscrepancyReason = &reason
-		_ = r.Store.UpsertSettlement(ctx, stlm)
+		if err := r.Store.UpsertSettlement(ctx, stlm); err != nil {
+			return nil, fmt.Errorf("upsert discrepancy settlement: %w", err)
+		}
 		return stlm, nil
 	}
 
@@ -129,7 +133,9 @@ func (r *SettlementReconciler) ReconcileOrderSettlement(
 		reason := fmt.Sprintf("payment intent not found for order_id %q", rec.OrderID)
 		stlm.ReconciliationStatus = domain.ReconUnmatched
 		stlm.DiscrepancyReason = &reason
-		_ = r.Store.UpsertSettlement(ctx, stlm)
+		if err := r.Store.UpsertSettlement(ctx, stlm); err != nil {
+			return nil, fmt.Errorf("upsert unmatched settlement: %w", err)
+		}
 		return stlm, nil
 	}
 
@@ -154,7 +160,9 @@ func (r *SettlementReconciler) ReconcileOrderSettlement(
 			rec.GrossAmountPaise, intent.AmountPaise)
 		stlm.ReconciliationStatus = domain.ReconDiscrepancy
 		stlm.DiscrepancyReason = &reason
-		_ = r.Store.UpsertSettlement(ctx, stlm)
+		if err := r.Store.UpsertSettlement(ctx, stlm); err != nil {
+			return nil, fmt.Errorf("upsert discrepancy settlement: %w", err)
+		}
 		return stlm, nil
 	}
 
@@ -187,7 +195,9 @@ func (r *SettlementReconciler) ReconcileOrderSettlement(
 			reason := fmt.Sprintf("ledger posting error: %v", err)
 			stlm.ReconciliationStatus = domain.ReconDiscrepancy
 			stlm.DiscrepancyReason = &reason
-			_ = r.Store.UpsertSettlement(ctx, stlm)
+			if upErr := r.Store.UpsertSettlement(ctx, stlm); upErr != nil {
+				return nil, fmt.Errorf("upsert ledger discrepancy settlement: %w", upErr)
+			}
 			return stlm, nil
 		}
 
@@ -251,6 +261,33 @@ func (r *SettlementReconciler) ReconcileWebhookSettlement(
 	return stlm, nil
 }
 
+// OrderSettlementRetryStore persists durable backoff state for unsettled paid orders.
+type OrderSettlementRetryStore interface {
+	RecordOrderSettlementAttempt(ctx context.Context, orderID string, nextAttemptAt time.Time, errCode string) (int, error)
+}
+
+func settlementRetryBackoff(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt > 5 {
+		attempt = 5
+	}
+	base := 15 * time.Minute * time.Duration(1<<attempt)
+	if base > 24*time.Hour {
+		base = 24 * time.Hour
+	}
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		jitterMax := base / 10
+		if jitterMax > 0 {
+			j := time.Duration(binary.LittleEndian.Uint64(buf[:]) % uint64(jitterMax))
+			base += j
+		}
+	}
+	return base
+}
+
 // SyncPendingOrderSettlements fetches order-level settlement records from Cashfree for paid
 // payment_intents that have not yet been posted to the general ledger and reconciles each one.
 func (r *SettlementReconciler) SyncPendingOrderSettlements(
@@ -265,6 +302,7 @@ func (r *SettlementReconciler) SyncPendingOrderSettlements(
 	if !ok || lister == nil {
 		return 0, nil
 	}
+	retryStore, _ := r.Store.(OrderSettlementRetryStore)
 	if limit <= 0 {
 		limit = 50
 	}
@@ -274,22 +312,48 @@ func (r *SettlementReconciler) SyncPendingOrderSettlements(
 	}
 	var synced int
 	var firstErr error
+	recordErr := func(e error) {
+		if e != nil && firstErr == nil {
+			firstErr = e
+		}
+	}
+	scheduleRetry := func(orderID, errCode string, manualReview bool) {
+		if retryStore == nil {
+			return
+		}
+		nextAt := time.Now().UTC().Add(settlementRetryBackoff(0))
+		if manualReview {
+			nextAt = time.Now().UTC().Add(3650 * 24 * time.Hour)
+		}
+		if _, rErr := retryStore.RecordOrderSettlementAttempt(ctx, orderID, nextAt, errCode); rErr != nil {
+			recordErr(fmt.Errorf("record settlement retry for %s: %w", orderID, rErr))
+		}
+	}
+
 	for _, orderID := range orderIDs {
 		recs, fetchErr := r.OrderFetcher.GetOrderSettlements(ctx, orderID)
 		if fetchErr != nil {
 			if errors.Is(fetchErr, cashfree.ErrSettlementNotFound) {
+				scheduleRetry(orderID, "settlement_not_found", false)
 				continue
 			}
-			if firstErr == nil {
-				firstErr = fmt.Errorf("fetch order settlements for %s: %w", orderID, fetchErr)
-			}
+			scheduleRetry(orderID, "provider_fetch_error", false)
+			recordErr(fmt.Errorf("fetch order settlements for %s: %w", orderID, fetchErr))
+			continue
+		}
+		if len(recs) == 0 {
+			scheduleRetry(orderID, "empty_settlement_response", false)
 			continue
 		}
 		for _, rec := range recs {
-			if _, recErr := r.ReconcileOrderSettlement(ctx, rec, source); recErr != nil {
-				if firstErr == nil {
-					firstErr = recErr
-				}
+			stlm, recErr := r.ReconcileOrderSettlement(ctx, rec, source)
+			if recErr != nil {
+				scheduleRetry(orderID, "reconciliation_db_error", false)
+				recordErr(recErr)
+				continue
+			}
+			if stlm != nil && (stlm.ReconciliationStatus == domain.ReconDiscrepancy || stlm.ReconciliationStatus == domain.ReconUnmatched) {
+				scheduleRetry(orderID, "discrepancy_manual_review", true)
 				continue
 			}
 			synced++

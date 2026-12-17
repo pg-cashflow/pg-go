@@ -2,6 +2,7 @@ package gamification
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -122,33 +123,73 @@ func (s *Service) ReportHazard(ctx context.Context, tenantID uuid.UUID, category
 	return h, nil
 }
 
-// ResolveHazard marks a hazard resolved/rejected and runs crash-safe transactional reward processing.
+// ResolveHazard marks a hazard resolved/rejected and runs crash-safe transactional event + reward processing.
 func (s *Service) ResolveHazard(ctx context.Context, propertyID uuid.UUID, hazardID uuid.UUID, resolvedBy uuid.UUID, status string) error {
+	return s.ResolveHazardWithRole(ctx, propertyID, hazardID, resolvedBy, "manager", status)
+}
+
+// ResolveHazardWithRole atomically transitions a hazard and persists EvtHazardResolved to events + outbox_events
+// in Transaction A, then evaluates/awards points in Transaction B.
+func (s *Service) ResolveHazardWithRole(ctx context.Context, propertyID uuid.UUID, hazardID uuid.UUID, resolvedBy uuid.UUID, actorRole string, status string) error {
 	if status != "resolved" && status != "rejected" {
 		return errors.New("hazard resolution status must be 'resolved' or 'rejected'")
 	}
-	h, err := s.store.GetHazardByID(ctx, hazardID)
+	if actorRole == "" {
+		actorRole = "manager"
+	}
+
+	txA, err := s.store.BeginTx(ctx)
 	if err != nil {
 		return err
 	}
-	if h.PropertyID != propertyID {
-		return domain.ErrNotFound
+	if txA != nil {
+		defer func() { _ = txA.Rollback(ctx) }()
 	}
 
-	err = s.store.ResolveHazard(ctx, propertyID, hazardID, resolvedBy, status)
+	h, err := s.store.ResolveHazardTx(ctx, txA, propertyID, hazardID, resolvedBy, status)
 	switch {
 	case err == nil:
 		if status == "resolved" {
-			_ = s.pub.Publish(ctx, domain.Event{
+			if h.ReportedByTenantID == uuid.Nil {
+				return errors.New("cannot resolve hazard without reported_by_tenant_id")
+			}
+			now := s.now().UTC()
+			payload, pErr := json.Marshal(map[string]string{"hazard_id": hazardID.String()})
+			if pErr != nil {
+				return fmt.Errorf("marshal hazard resolved payload: %w", pErr)
+			}
+			if evErr := s.store.InsertDomainEventTx(ctx, txA, &domain.Event{
 				TenantID:   &h.ReportedByTenantID,
 				PropertyID: h.PropertyID,
 				EventType:  domain.EvtHazardResolved,
-				OccurredAt: s.now().UTC(),
-			})
+				OccurredAt: now,
+				Payload:    payload,
+			}); evErr != nil {
+				return fmt.Errorf("persist hazard resolved domain event: %w", evErr)
+			}
+			dedupKey := "hazard.resolved:" + hazardID.String()
+			if obErr := s.store.InsertNotificationOutboxTx(ctx, txA, &domain.OutboxEvent{
+				EventType:  string(domain.EvtHazardResolved),
+				PropertyID: h.PropertyID,
+				TenantID:   &h.ReportedByTenantID,
+				ActorRole:  actorRole,
+				Payload:    payload,
+				DedupKey:   &dedupKey,
+			}); obErr != nil {
+				return fmt.Errorf("persist hazard resolved outbox event: %w", obErr)
+			}
 		}
-	case errors.Is(err, domain.ErrHazardAlreadyResolved) && status == "resolved" && h.Status == "resolved" && (h.RewardStatus == "" || h.RewardStatus == domain.HazardRewardPending || h.RewardStatus == domain.HazardRewardHeldAgeVerification) && !h.PointsAwarded:
+		if txA != nil {
+			if cErr := txA.Commit(ctx); cErr != nil {
+				return fmt.Errorf("commit hazard resolution tx: %w", cErr)
+			}
+		}
+	case errors.Is(err, domain.ErrHazardAlreadyResolved) && status == "resolved" && h != nil && h.Status == "resolved" && (h.RewardStatus == "" || h.RewardStatus == domain.HazardRewardPending || h.RewardStatus == domain.HazardRewardHeldAgeVerification) && !h.PointsAwarded:
 		// Hazard already transitioned on an earlier attempt whose reward failed or was held;
 		// allow retrying Transaction B without overwriting resolution or re-publishing.
+		if txA != nil {
+			_ = txA.Rollback(ctx)
+		}
 	default:
 		return err
 	}

@@ -1099,33 +1099,53 @@ func (r *GamificationRepo) GetHazardByIDForUpdateTx(ctx context.Context, tx pgx.
 	return &h, nil
 }
 
-func (r *GamificationRepo) ResolveHazard(ctx context.Context, propertyID uuid.UUID, id uuid.UUID, resolvedBy uuid.UUID, status string) error {
+func (r *GamificationRepo) ResolveHazardTx(ctx context.Context, tx pgx.Tx, propertyID, id, resolvedBy uuid.UUID, status string) (*domain.HazardReport, error) {
+	h, err := r.GetHazardByIDForUpdateTx(ctx, tx, propertyID, id)
+	if err != nil {
+		return nil, err
+	}
+	if h.Status != "open" && h.Status != "in_progress" {
+		return h, domain.ErrHazardAlreadyResolved
+	}
 	now := time.Now().UTC()
 	rewardStatus := domain.HazardRewardPending
 	if status == "rejected" {
 		rewardStatus = domain.HazardRewardSkippedRejected
 	}
-	tag, err := r.pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		UPDATE hazards
 		SET status=$2, resolved_at=$3, resolved_by=$4, reward_status=$6
 		WHERE id=$1 AND property_id=$5 AND status IN ('open', 'in_progress')`,
 		id, status, now, resolvedBy, propertyID, string(rewardStatus),
-	)
+	); err != nil {
+		return nil, err
+	}
+	h.Status = status
+	h.ResolvedAt = &now
+	h.ResolvedBy = &resolvedBy
+	h.RewardStatus = rewardStatus
+	return h, nil
+}
+
+// ResolveHazard runs ResolveHazardTx in a standalone transaction (primarily for direct repo tests).
+func (r *GamificationRepo) ResolveHazard(ctx context.Context, propertyID uuid.UUID, id uuid.UUID, resolvedBy uuid.UUID, status string) error {
+	tx, err := r.BeginTx(ctx)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		var currentStatus string
-		checkErr := r.pool.QueryRow(ctx, `SELECT status FROM hazards WHERE id=$1 AND property_id=$2`, id, propertyID).Scan(&currentStatus)
-		if errors.Is(checkErr, pgx.ErrNoRows) {
-			return domain.ErrNotFound
-		}
-		if checkErr != nil {
-			return checkErr
-		}
-		return domain.ErrHazardAlreadyResolved
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := r.ResolveHazardTx(ctx, tx, propertyID, id, resolvedBy, status); err != nil {
+		return err
 	}
-	return nil
+	return tx.Commit(ctx)
+}
+
+func (r *GamificationRepo) InsertDomainEventTx(ctx context.Context, tx pgx.Tx, evt *domain.Event) error {
+	return NewEventRepo(tx).Insert(ctx, evt)
+}
+
+func (r *GamificationRepo) InsertNotificationOutboxTx(ctx context.Context, tx pgx.Tx, evt *domain.OutboxEvent) error {
+	return NewOutboxRepo(tx).InsertOutboxEventTx(ctx, tx, evt)
 }
 
 // MarkHazardRewardOutcomeTx records the durable reward outcome inside Transaction B.

@@ -109,8 +109,10 @@ type Store interface {
 	ListHazards(ctx context.Context, propertyID uuid.UUID, status string) ([]domain.HazardReport, error)
 	GetHazardByID(ctx context.Context, id uuid.UUID) (*domain.HazardReport, error)
 	GetHazardByIDForUpdateTx(ctx context.Context, tx pgx.Tx, propertyID, id uuid.UUID) (*domain.HazardReport, error)
-	ResolveHazard(ctx context.Context, propertyID uuid.UUID, id uuid.UUID, resolvedBy uuid.UUID, status string) error
+	ResolveHazardTx(ctx context.Context, tx pgx.Tx, propertyID, id, resolvedBy uuid.UUID, status string) (*domain.HazardReport, error)
 	MarkHazardRewardOutcomeTx(ctx context.Context, tx pgx.Tx, propertyID, id uuid.UUID, outcome domain.HazardRewardStatus) error
+	InsertDomainEventTx(ctx context.Context, tx pgx.Tx, evt *domain.Event) error
+	InsertNotificationOutboxTx(ctx context.Context, tx pgx.Tx, evt *domain.OutboxEvent) error
 
 	// Meter Readings
 	GetLatestMeterReading(ctx context.Context, propertyID uuid.UUID, roomID *uuid.UUID, floorID *uuid.UUID, kind string) (*domain.MeterReading, error)

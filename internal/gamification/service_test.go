@@ -277,6 +277,18 @@ func (m *memStore) MarkHazardRewardOutcomeTx(_ context.Context, _ pgx.Tx, _, _ u
 	return nil
 }
 
+func (m *memStore) ResolveHazardTx(_ context.Context, _ pgx.Tx, _, _, _ uuid.UUID, _ string) (*domain.HazardReport, error) {
+	return nil, domain.ErrNotFound
+}
+
+func (m *memStore) InsertDomainEventTx(_ context.Context, _ pgx.Tx, _ *domain.Event) error {
+	return nil
+}
+
+func (m *memStore) InsertNotificationOutboxTx(_ context.Context, _ pgx.Tx, _ *domain.OutboxEvent) error {
+	return nil
+}
+
 func (m *memStore) GetStreak(ctx context.Context, tenantID uuid.UUID) (*domain.TenantStreak, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1270,13 +1282,13 @@ func (m *f1f2MemStore) GetHazardByID(_ context.Context, id uuid.UUID) (*domain.H
 	return &hz, nil
 }
 
-func (m *f1f2MemStore) ResolveHazard(_ context.Context, propertyID uuid.UUID, id uuid.UUID, _ uuid.UUID, status string) error {
+func (m *f1f2MemStore) ResolveHazardTx(_ context.Context, _ pgx.Tx, propertyID, id, _ uuid.UUID, status string) (*domain.HazardReport, error) {
 	hz, ok := m.hazards[id]
 	if !ok || hz.PropertyID != propertyID {
-		return domain.ErrNotFound
+		return nil, domain.ErrNotFound
 	}
 	if hz.Status != "" && hz.Status != "open" && hz.Status != "in_progress" {
-		return domain.ErrHazardAlreadyResolved
+		return &hz, domain.ErrHazardAlreadyResolved
 	}
 	hz.Status = status
 	if status == "rejected" {
@@ -1286,7 +1298,7 @@ func (m *f1f2MemStore) ResolveHazard(_ context.Context, propertyID uuid.UUID, id
 	}
 	m.hazards[id] = hz
 	m.resolvedHaz[id] = status
-	return nil
+	return &hz, nil
 }
 
 func (m *f1f2MemStore) GetHazardByIDForUpdateTx(_ context.Context, _ pgx.Tx, propertyID, id uuid.UUID) (*domain.HazardReport, error) {

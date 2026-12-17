@@ -19,6 +19,7 @@ type OutboxEvent struct {
 	TenantID     *uuid.UUID      `json:"tenant_id,omitempty"`
 	ActorRole    string          `json:"actor_role"`
 	Payload      json.RawMessage `json:"payload"`
+	DedupKey     *string         `json:"dedup_key,omitempty"`
 	AttemptCount int             `json:"attempt_count"`
 	LastError    *string         `json:"last_error,omitempty"`
 	NextRetryAt  *time.Time      `json:"next_retry_at,omitempty"`
