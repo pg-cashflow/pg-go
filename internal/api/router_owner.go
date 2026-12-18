@@ -148,6 +148,7 @@ func registerOwnerRoutes(owner, ownerAuth *gin.RouterGroup, h *Handlers) {
 	ownerAuth.POST("/managers/:id/reactivate", h.OwnerReactivateManager)
 	ownerAuth.POST("/managers/:id/reset-credentials", h.OwnerResetManagerCredentials)
 	ownerAuth.POST("/managers/:id/repair", h.OwnerRepairManager)
+	ownerAuth.POST("/managers/:id/mfa-bootstrap", h.UserOrIPRateLimit(6.0/60, 3), h.OwnerIssueManagerMFABootstrap)
 	owner.GET("/gamification/redemptions", h.OwnerListRedemptions)
 	ownerAuth.POST("/gamification/redemptions/:id/fulfil", h.OwnerFulfilRedemption)
 

@@ -87,9 +87,11 @@ type Deps struct {
 	GamificationStore gamification.Store
 
 	AuthTenantRepo auth.TenantRepository // for RequireTenant live check
-	AuthUserRepo   auth.SessionStore     // for token_version session checks + revoke
-	AuthAudit      AuthAuditStore        // durable append-only auth_audit_events ledger
-	AuthAuditHMAC  string                // keyed HMAC secret for IP/identity fingerprints
+	AuthUserRepo     auth.SessionStore     // for token_version session checks + revoke
+	AuthAudit        AuthAuditStore        // durable append-only auth_audit_events ledger
+	AuthAuditHMAC    string                // keyed HMAC secret for IP/identity fingerprints
+	AppCheckVerifier auth.AppCheckVerifier // Firebase Admin SDK App Check verifier
+	AppCheckRequired bool                  // true in production/staging (fail-closed)
 
 	OutboxEvents    OutboxStore         // notification outbox (best-effort from handlers)
 	NotificationSvc NotificationService // in-app notification read-side
@@ -183,7 +185,7 @@ func NewRouter(d Deps) *gin.Engine {
 		r.Use(cors.New(cors.Config{
 			AllowOrigins:     d.CORSAllowedOrigins,
 			AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-			AllowHeaders:     []string{"Authorization", "Content-Type", "Idempotency-Key", "X-Idempotency-Key", "Accept-Language", "X-Request-ID", "X-Correlation-ID", "X-Property-ID"},
+			AllowHeaders:     []string{"Authorization", "Content-Type", "Idempotency-Key", "X-Idempotency-Key", "Accept-Language", "X-Request-ID", "X-Correlation-ID", "X-Property-ID", AppCheckHeader},
 			AllowCredentials: true,
 			MaxAge:           12 * time.Hour,
 		}))

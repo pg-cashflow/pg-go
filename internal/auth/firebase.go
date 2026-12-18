@@ -7,6 +7,7 @@ import (
 	"time"
 
 	firebase "firebase.google.com/go/v4"
+	"firebase.google.com/go/v4/appcheck"
 	fbauth "firebase.google.com/go/v4/auth"
 	"google.golang.org/api/option"
 )
@@ -22,13 +23,19 @@ type FirebaseIdentity struct {
 	AuthTime      time.Time
 }
 
-// FirebaseVerifier validates Firebase ID tokens and extracts UID + phone/email.
+// AppCheckVerifier validates Firebase App Check tokens on custom backend requests.
+type AppCheckVerifier interface {
+	VerifyAppCheckToken(ctx context.Context, token string) error
+}
+
+// FirebaseVerifier validates Firebase ID tokens and App Check tokens via the official Admin SDK.
 type FirebaseVerifier struct {
 	client    *fbauth.Client
+	appCheck  *appcheck.Client
 	projectID string
 }
 
-// NewFirebaseVerifier initializes Firebase Admin SDK for token verification.
+// NewFirebaseVerifier initializes Firebase Admin SDK for ID-token and App Check verification.
 func NewFirebaseVerifier(ctx context.Context, projectID, credentialsPath string) (*FirebaseVerifier, error) {
 	if projectID == "" {
 		return nil, fmt.Errorf("firebase project id is required")
@@ -45,7 +52,23 @@ func NewFirebaseVerifier(ctx context.Context, projectID, credentialsPath string)
 	if err != nil {
 		return nil, fmt.Errorf("firebase auth client: %w", err)
 	}
-	return &FirebaseVerifier{client: client, projectID: projectID}, nil
+	acClient, err := app.AppCheck(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("firebase appcheck client: %w", err)
+	}
+	return &FirebaseVerifier{client: client, appCheck: acClient, projectID: projectID}, nil
+}
+
+// VerifyAppCheckToken verifies an X-Firebase-AppCheck token using the Firebase Admin SDK.
+func (v *FirebaseVerifier) VerifyAppCheckToken(ctx context.Context, token string) error {
+	if v == nil || v.appCheck == nil {
+		return fmt.Errorf("appcheck client not initialized")
+	}
+	if strings.TrimSpace(token) == "" {
+		return fmt.Errorf("missing appcheck token")
+	}
+	_, err := v.appCheck.VerifyToken(token)
+	return err
 }
 
 // IdentityFromIDToken verifies a Firebase ID token and returns UID plus normalized phone and/or email.

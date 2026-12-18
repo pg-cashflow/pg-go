@@ -250,10 +250,57 @@ func (r *MFARepo) RevokeAllUserElevations(ctx context.Context, userID uuid.UUID)
 	})
 }
 
+// CreateBootstrapToken stores a hashed, single-use, time-limited MFA enrollment bootstrap token.
+func (r *MFARepo) CreateBootstrapToken(ctx context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash, issuedBy string, approvedBy *string, expiresAt time.Time) error {
+	txCtx := mfaCtx(ctx, userID)
+	if propertyID != nil && *propertyID != uuid.Nil {
+		txCtx = requestscope.WithPropertyID(txCtx, *propertyID)
+	}
+	return WithinTx(txCtx, r.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO user_mfa_bootstrap_tokens (user_id, target_role, property_id, token_hash, issued_by, approved_by, expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
+		`, userID, targetRole, propertyID, tokenHash, issuedBy, approvedBy, expiresAt)
+		return err
+	})
+}
+
+// ConsumeBootstrapToken atomically validates and marks a bootstrap token as consumed for (userID, targetRole, propertyID).
+func (r *MFARepo) ConsumeBootstrapToken(ctx context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash string) (bool, error) {
+	var consumed bool
+	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE user_mfa_bootstrap_tokens
+			SET consumed_at = NOW()
+			WHERE token_hash = $1
+			  AND user_id = $2
+			  AND target_role = $3
+			  AND ($3 <> 'manager' OR property_id = $4)
+			  AND consumed_at IS NULL
+			  AND revoked_at IS NULL
+			  AND expires_at > NOW()
+		`, tokenHash, userID, targetRole, propertyID)
+		if err != nil {
+			return err
+		}
+		consumed = tag.RowsAffected() == 1
+		return nil
+	})
+	return consumed, err
+}
+
 // IsFamilyMFAElevated satisfies auth.MFAElevationLookup on UserRepo for authoritative middleware checks.
+// Always establishes transaction-scoped pgapp_app + app.current_user_id context for FORCE RLS.
 func (r *UserRepo) IsFamilyMFAElevated(ctx context.Context, userID, familyID uuid.UUID) (bool, error) {
+	if r.db == nil {
+		return false, fmt.Errorf("mfa: nil db")
+	}
+	scopedCtx := requestscope.WithUserID(ctx, userID)
+	if pool, ok := r.db.(*pgxpool.Pool); ok {
+		return NewMFARepo(pool).IsFamilyMFAElevated(scopedCtx, userID, familyID)
+	}
 	var elevated bool
-	err := r.db.QueryRow(requestscope.WithUserID(ctx, userID), `
+	err := r.db.QueryRow(scopedCtx, `
 		SELECT EXISTS (
 			SELECT 1
 			FROM session_mfa_elevations

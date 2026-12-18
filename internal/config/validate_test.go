@@ -28,6 +28,8 @@ func validConfig() *Config {
 		CashfreeWebhookSecret: "",
 		AdminEmail:            "admin@example.com",
 		FrontendURL:           "https://pg.example.com",
+		CORSAllowedOrigins:    []string{"https://pg.example.com"},
+		FirebaseProjectID:     "pg-cashflow-test",
 		AppEnv:                "development",
 		FinanceEnabled:        true,
 		AuthAPIReplicaCount:   1,

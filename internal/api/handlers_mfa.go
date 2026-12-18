@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pg-cashflow/pg-go/internal/apierr"
@@ -35,6 +36,8 @@ func mapMFAError(c *gin.Context, err error) {
 		apierr.Abort(c, http.StatusBadRequest, "mfa not enrolled", apierr.CodeAuthMFARequired)
 	case errors.Is(err, auth.ErrMFASessionMissing):
 		apierr.Abort(c, http.StatusUnauthorized, "active session required for mfa", apierr.CodeAuthUnauthorized)
+	case errors.Is(err, auth.ErrMFABootstrapInvalid):
+		apierr.Abort(c, http.StatusForbidden, "valid enrollment bootstrap token required", apierr.CodeAuthForbidden)
 	case errors.Is(err, auth.ErrMFANotConfigured):
 		apierr.Abort(c, http.StatusServiceUnavailable, "mfa service not configured", apierr.Code("service.unavailable"))
 	default:
@@ -61,7 +64,12 @@ func (h *Handlers) MFAStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, st)
 }
 
-// MFAEnrollBegin starts TOTP enrollment for a privileged user and returns the secret and otpauth URI.
+type mfaEnrollBeginReq struct {
+	BootstrapToken string `json:"bootstrap_token" binding:"required"`
+}
+
+// MFAEnrollBegin starts TOTP enrollment for a privileged user using a single-use bootstrap token
+// and returns the secret and otpauth URI.
 func (h *Handlers) MFAEnrollBegin(c *gin.Context) {
 	claims, ok := auth.ClaimsFromContext(c)
 	if !ok {
@@ -72,28 +80,83 @@ func (h *Handlers) MFAEnrollBegin(c *gin.Context) {
 		apierr.Abort(c, http.StatusForbidden, "mfa enrollment is only for privileged roles", apierr.CodeAuthForbidden)
 		return
 	}
+	var req mfaEnrollBeginReq
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.BootstrapToken) == "" {
+		apierr.Abort(c, http.StatusBadRequest, "bootstrap_token is required", apierr.Code("validation.invalidRequest"))
+		return
+	}
 	svc, ok := h.mfaService(c)
 	if !ok {
 		return
 	}
-	account := claims.UserID.String()
-	if h.AuthUserRepo != nil {
-		if u, err := h.AuthUserRepo.GetByID(c.Request.Context(), claims.UserID); err == nil && u != nil {
-			if u.Email != "" {
-				account = u.Email
-			} else if u.Phone != "" {
-				account = u.Phone
-			}
-		}
+	if h.AuthUserRepo == nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "user repository unavailable", apierr.Code("service.unavailable"))
+		return
 	}
-	secret, uri, err := svc.BeginTOTPEnrollment(c.Request.Context(), claims.UserID, account)
+	user, err := h.AuthUserRepo.GetByID(c.Request.Context(), claims.UserID)
+	if err != nil || user == nil {
+		apierr.Abort(c, http.StatusUnauthorized, "user not found", apierr.CodeAuthUnauthorized)
+		return
+	}
+	account := claims.UserID.String()
+	if user.Email != "" {
+		account = user.Email
+	} else if user.Phone != "" {
+		account = user.Phone
+	}
+	secret, uri, err := svc.BeginTOTPEnrollment(c.Request.Context(), user, account, strings.TrimSpace(req.BootstrapToken))
 	if err != nil {
+		h.recordMFAAudit(c, "auth.mfa.enroll_begin", "failure", claims.UserID)
 		mapMFAError(c, err)
 		return
 	}
+	h.recordMFAAudit(c, "auth.mfa.enroll_begin", "success", claims.UserID)
 	c.JSON(http.StatusOK, gin.H{
 		"secret":      secret,
 		"otpauth_uri": uri,
+	})
+}
+
+// OwnerIssueManagerMFABootstrap issues a single-use, 15-minute TOTP enrollment bootstrap token
+// for a manager belonging to the MFA-verified owner's property.
+func (h *Handlers) OwnerIssueManagerMFABootstrap(c *gin.Context) {
+	claims, ok := auth.ClaimsFromContext(c)
+	if !ok {
+		apierr.Abort(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
+		return
+	}
+	propID, ok := propertyIDFromClaims(c)
+	if !ok {
+		return
+	}
+	mgrID, ok := ParseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	svc, ok := h.mfaService(c)
+	if !ok {
+		return
+	}
+	if h.AuthUserRepo == nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "user repository unavailable", apierr.Code("service.unavailable"))
+		return
+	}
+	mgr, err := h.AuthUserRepo.GetByID(c.Request.Context(), mgrID)
+	if err != nil || mgr == nil {
+		apierr.Abort(c, http.StatusNotFound, "manager not found", apierr.Code("resource.notFound"))
+		return
+	}
+	token, expiresAt, err := svc.IssueManagerBootstrapToken(c.Request.Context(), claims.UserID, propID, mgr)
+	if err != nil {
+		h.recordMFAAudit(c, "auth.mfa.bootstrap_issue", "failure", mgrID)
+		mapMFAError(c, err)
+		return
+	}
+	h.recordMFAAudit(c, "auth.mfa.bootstrap_issue", "success", mgrID)
+	c.JSON(http.StatusOK, gin.H{
+		"bootstrap_token": token,
+		"expires_at":      expiresAt,
+		"manager_id":      mgrID,
 	})
 }
 

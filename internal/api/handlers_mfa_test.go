@@ -18,11 +18,20 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
+type memBootstrap struct {
+	userID     uuid.UUID
+	role       string
+	propertyID *uuid.UUID
+	expiresAt  time.Time
+	consumed   bool
+}
+
 type memMFARepo struct {
 	mu         sync.Mutex
 	totp       map[uuid.UUID]*postgres.TOTPState
 	recovery   map[uuid.UUID]map[string]bool // userID -> hash -> used
 	elevations map[uuid.UUID]uuid.UUID       // familyID -> userID
+	bootstrap  map[string]*memBootstrap      // tokenHash -> rec
 }
 
 func newMemMFARepo() *memMFARepo {
@@ -30,6 +39,7 @@ func newMemMFARepo() *memMFARepo {
 		totp:       make(map[uuid.UUID]*postgres.TOTPState),
 		recovery:   make(map[uuid.UUID]map[string]bool),
 		elevations: make(map[uuid.UUID]uuid.UUID),
+		bootstrap:  make(map[string]*memBootstrap),
 	}
 }
 
@@ -156,6 +166,35 @@ func (m *memMFARepo) RevokeAllUserElevations(_ context.Context, userID uuid.UUID
 		}
 	}
 	return nil
+}
+
+func (m *memMFARepo) CreateBootstrapToken(_ context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash, _ string, _ *string, expiresAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.bootstrap[tokenHash] = &memBootstrap{
+		userID:     userID,
+		role:       targetRole,
+		propertyID: propertyID,
+		expiresAt:  expiresAt,
+	}
+	return nil
+}
+
+func (m *memMFARepo) ConsumeBootstrapToken(_ context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.bootstrap[tokenHash]
+	if !ok || b.consumed || !b.expiresAt.After(time.Now().UTC()) {
+		return false, nil
+	}
+	if b.userID != userID || b.role != targetRole {
+		return false, nil
+	}
+	if targetRole == "manager" && (propertyID == nil || b.propertyID == nil || *b.propertyID != *propertyID) {
+		return false, nil
+	}
+	b.consumed = true
+	return true, nil
 }
 
 type mfaUserLookup struct {
@@ -292,13 +331,51 @@ func TestPrivilegedTOTP_Enforcement_ReplayProtection_Recovery_And_Lockout(t *tes
 		t.Fatalf("expected 403 for tenant MFA enroll, got %d", wTenEnroll.Code)
 	}
 
-	// 3. Owner enrolls and confirms TOTP -> receives recovery codes + elevated privileged token.
-	reqEnroll := httptest.NewRequest(http.MethodPost, "/api/auth/mfa/enroll", nil)
+	// 3. First-factor-only enrollment WITHOUT a valid bootstrap token is rejected (400 missing / 403 invalid).
+	reqNoBoot := httptest.NewRequest(http.MethodPost, "/api/auth/mfa/enroll", bytes.NewReader([]byte(`{}`)))
+	reqNoBoot.Header.Set("Authorization", "Bearer "+preOwnerTok)
+	reqNoBoot.Header.Set("Content-Type", "application/json")
+	wNoBoot := httptest.NewRecorder()
+	r.ServeHTTP(wNoBoot, reqNoBoot)
+	if wNoBoot.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for enrollment without bootstrap_token, got %d (%s)", wNoBoot.Code, wNoBoot.Body.String())
+	}
+
+	// Issue a valid single-use bootstrap token for ownerID; verify another user cannot consume it.
+	bootPlain, bootHash, err := auth.GenerateBootstrapToken()
+	if err != nil {
+		t.Fatalf("generate bootstrap token: %v", err)
+	}
+	_ = mfaRepo.CreateBootstrapToken(context.Background(), ownerID, string(domain.RoleOwner), &propID, bootHash, "admin:test", nil, time.Now().UTC().Add(15*time.Minute))
+
+	bootBody, _ := json.Marshal(map[string]string{"bootstrap_token": bootPlain})
+	reqWrongUser := httptest.NewRequest(http.MethodPost, "/api/auth/mfa/enroll", bytes.NewReader(bootBody))
+	reqWrongUser.Header.Set("Authorization", "Bearer "+preMgrTok)
+	reqWrongUser.Header.Set("Content-Type", "application/json")
+	wWrongUser := httptest.NewRecorder()
+	r.ServeHTTP(wWrongUser, reqWrongUser)
+	if wWrongUser.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when wrong user attempts to consume owner bootstrap token, got %d", wWrongUser.Code)
+	}
+
+	// Owner enrolls with valid bootstrap token and confirms TOTP -> receives recovery codes + elevated privileged token.
+	reqEnroll := httptest.NewRequest(http.MethodPost, "/api/auth/mfa/enroll", bytes.NewReader(bootBody))
 	reqEnroll.Header.Set("Authorization", "Bearer "+preOwnerTok)
+	reqEnroll.Header.Set("Content-Type", "application/json")
 	wEnroll := httptest.NewRecorder()
 	r.ServeHTTP(wEnroll, reqEnroll)
 	if wEnroll.Code != http.StatusOK {
 		t.Fatalf("enroll failed: %d %s", wEnroll.Code, wEnroll.Body.String())
+	}
+
+	// Reusing the same bootstrap token fails (403).
+	reqReuseBoot := httptest.NewRequest(http.MethodPost, "/api/auth/mfa/enroll", bytes.NewReader(bootBody))
+	reqReuseBoot.Header.Set("Authorization", "Bearer "+preOwnerTok)
+	reqReuseBoot.Header.Set("Content-Type", "application/json")
+	wReuseBoot := httptest.NewRecorder()
+	r.ServeHTTP(wReuseBoot, reqReuseBoot)
+	if wReuseBoot.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on reused bootstrap token, got %d", wReuseBoot.Code)
 	}
 	var enrollResp struct {
 		Secret string `json:"secret"`

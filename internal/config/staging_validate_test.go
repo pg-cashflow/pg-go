@@ -16,6 +16,7 @@ func validStagingConfig() *Config {
 		TOTPEncryptionKey:   strings.Repeat("e", 32),
 		FrontendURL:         "https://staging.example.com",
 		CORSAllowedOrigins:  []string{"https://staging.example.com"},
+		FirebaseProjectID:   "pg-cashflow-staging",
 		TrustedProxies:      []string{"127.0.0.1/32"},
 		AuthAPIReplicaCount: 2,
 		AuthCacheMode:       "disabled",
@@ -55,6 +56,21 @@ func TestValidate_StagingHardening(t *testing.T) {
 			want:   "CORS_ALLOWED_ORIGINS is restricted in staging",
 		},
 		{
+			name:   "empty CORS_ALLOWED_ORIGINS rejected",
+			mutate: func(c *Config) { c.CORSAllowedOrigins = nil },
+			want:   "CORS_ALLOWED_ORIGINS must contain exactly one approved origin in staging (got 0)",
+		},
+		{
+			name:   "blank CORS_ALLOWED_ORIGINS rejected",
+			mutate: func(c *Config) { c.CORSAllowedOrigins = []string{"   "} },
+			want:   "CORS_ALLOWED_ORIGINS must contain exactly one approved origin in staging (got 0)",
+		},
+		{
+			name:   "duplicate CORS_ALLOWED_ORIGINS rejected",
+			mutate: func(c *Config) { c.CORSAllowedOrigins = []string{"https://staging.example.com", "https://staging.example.com"} },
+			want:   "CORS_ALLOWED_ORIGINS must contain exactly one approved origin in staging (got 2)",
+		},
+		{
 			name:   "missing AUTH_API_REPLICA_COUNT rejected",
 			mutate: func(c *Config) { c.AuthAPIReplicaCount = 0 },
 			want:   "AUTH_API_REPLICA_COUNT is required in staging",
@@ -73,6 +89,11 @@ func TestValidate_StagingHardening(t *testing.T) {
 			name:   "missing TRUSTED_PROXIES rejected",
 			mutate: func(c *Config) { c.TrustedProxies = nil },
 			want:   "TRUSTED_PROXIES must be explicitly configured in staging",
+		},
+		{
+			name:   "missing FIREBASE_PROJECT_ID rejected",
+			mutate: func(c *Config) { c.FirebaseProjectID = "" },
+			want:   "FIREBASE_PROJECT_ID is required in staging",
 		},
 	}
 

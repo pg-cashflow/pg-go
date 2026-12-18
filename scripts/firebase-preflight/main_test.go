@@ -46,12 +46,48 @@ func TestValidateProjectConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects AUDIT reCAPTCHA enforcement", func(t *testing.T) {
+		c := valid()
+		c.RecaptchaConfig.PhoneEnforcementState = "AUDIT"
+		errs := ValidateProjectConfig(c, policy)
+		if len(errs) == 0 || !strings.Contains(strings.Join(errs, ";"), "must be ENFORCE") {
+			t.Fatalf("expected ENFORCE error for AUDIT, got: %v", errs)
+		}
+	})
+
 	t.Run("rejects disabled reCAPTCHA enforcement", func(t *testing.T) {
 		c := valid()
 		c.RecaptchaConfig.PhoneEnforcementState = "OFF"
 		errs := ValidateProjectConfig(c, policy)
 		if len(errs) == 0 || !strings.Contains(strings.Join(errs, ";"), "phoneEnforcementState") {
 			t.Fatalf("expected recaptcha error, got: %v", errs)
+		}
+	})
+
+	t.Run("rejects missing approved domains", func(t *testing.T) {
+		p := policy
+		p.ApprovedDomains = nil
+		errs := ValidateProjectConfig(valid(), p)
+		if len(errs) == 0 || !strings.Contains(strings.Join(errs, ";"), "approved-domains must not be empty") {
+			t.Fatalf("expected approved-domains error, got: %v", errs)
+		}
+	})
+
+	t.Run("rejects unapproved domain", func(t *testing.T) {
+		c := valid()
+		c.AuthorizedDomains = append(c.AuthorizedDomains, "evil.example.com")
+		errs := ValidateProjectConfig(c, policy)
+		if len(errs) == 0 || !strings.Contains(strings.Join(errs, ";"), "unapproved domain") {
+			t.Fatalf("expected unapproved domain error, got: %v", errs)
+		}
+	})
+
+	t.Run("rejects invalid env", func(t *testing.T) {
+		p := policy
+		p.Env = "dev"
+		errs := ValidateProjectConfig(valid(), p)
+		if len(errs) == 0 || !strings.Contains(strings.Join(errs, ";"), "invalid -env") {
+			t.Fatalf("expected invalid env error, got: %v", errs)
 		}
 	})
 

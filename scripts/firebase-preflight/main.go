@@ -52,7 +52,11 @@ type Policy struct {
 // ValidateProjectConfig checks a fetched Identity Platform ProjectConfig against policy.
 func ValidateProjectConfig(cfg ProjectConfig, policy Policy) []string {
 	var errs []string
-	isDeployed := strings.EqualFold(policy.Env, "production") || strings.EqualFold(policy.Env, "staging")
+	env := strings.ToLower(strings.TrimSpace(policy.Env))
+	if env != "production" && env != "staging" {
+		return []string{fmt.Sprintf("invalid -env %q: must be 'production' or 'staging'", policy.Env)}
+	}
+	isDeployed := true
 
 	// 1. Phone sign-in must be enabled, and testPhoneNumbers must be empty in production/staging.
 	if !cfg.SignIn.PhoneNumber.Enabled {
@@ -62,12 +66,15 @@ func ValidateProjectConfig(cfg ProjectConfig, policy Policy) []string {
 		errs = append(errs, fmt.Sprintf("signIn.phoneNumber.testPhoneNumbers must be empty in %s (found %d)", policy.Env, len(cfg.SignIn.PhoneNumber.TestPhoneNumbers)))
 	}
 
-	// 2. Authorized domains: only approved domains, never localhost/127.0.0.1 in production/staging.
+	// 2. Authorized domains: approved domains are mandatory; only approved domains allowed, never localhost/127.0.0.1.
 	approvedSet := make(map[string]bool, len(policy.ApprovedDomains))
 	for _, d := range policy.ApprovedDomains {
 		if t := strings.ToLower(strings.TrimSpace(d)); t != "" {
 			approvedSet[t] = true
 		}
+	}
+	if len(approvedSet) == 0 {
+		errs = append(errs, "approved-domains must not be empty")
 	}
 	if len(cfg.AuthorizedDomains) == 0 {
 		errs = append(errs, "authorizedDomains must not be empty")
@@ -99,11 +106,11 @@ func ValidateProjectConfig(cfg ProjectConfig, policy Policy) []string {
 		}
 	}
 
-	// 4. reCAPTCHA SMS protection enforcement.
+	// 4. reCAPTCHA SMS protection enforcement: require ENFORCE (AUDIT does not enforce).
 	if policy.RequireRecaptcha {
 		state := strings.ToUpper(strings.TrimSpace(cfg.RecaptchaConfig.PhoneEnforcementState))
-		if state != "ENFORCE" && state != "AUDIT" {
-			errs = append(errs, fmt.Sprintf("recaptchaConfig.phoneEnforcementState must be ENFORCE or AUDIT (got %q)", cfg.RecaptchaConfig.PhoneEnforcementState))
+		if state != "ENFORCE" {
+			errs = append(errs, fmt.Sprintf("recaptchaConfig.phoneEnforcementState must be ENFORCE in %s (got %q)", env, cfg.RecaptchaConfig.PhoneEnforcementState))
 		}
 	}
 

@@ -234,8 +234,8 @@ func (c *Config) ValidateForRealDeployment() error {
 				errs = append(errs, fmt.Sprintf("CORS_ALLOWED_ORIGINS is restricted in %s: origin %q does not match PUBLIC_APP_URL %q (single-origin deployment required)", c.AppEnv, trimmed, frontendURL))
 			}
 		}
-		if nonEmptyOrigins > 1 {
-			errs = append(errs, fmt.Sprintf("CORS_ALLOWED_ORIGINS must contain at most one approved origin in %s (got %d)", c.AppEnv, nonEmptyOrigins))
+		if nonEmptyOrigins != 1 {
+			errs = append(errs, fmt.Sprintf("CORS_ALLOWED_ORIGINS must contain exactly one approved origin in %s (got %d)", c.AppEnv, nonEmptyOrigins))
 		}
 		if c.AppEnv == "staging" && len(c.TrustedProxies) == 0 {
 			errs = append(errs, "TRUSTED_PROXIES must be explicitly configured in staging")
@@ -302,6 +302,14 @@ func (c *Config) ValidateForRealDeployment() error {
 	}
 	if c.AppEnv == "staging" && strings.TrimSpace(c.TOTPEncryptionKey) != "" && len(strings.TrimSpace(c.TOTPEncryptionKey)) < 32 {
 		errs = append(errs, fmt.Sprintf("TOTP_ENCRYPTION_KEY must be at least 32 characters (got %d)", len(strings.TrimSpace(c.TOTPEncryptionKey))))
+	}
+	if isDeployedEnv {
+		if strings.TrimSpace(c.FirebaseProjectID) == "" {
+			errs = append(errs, fmt.Sprintf("FIREBASE_PROJECT_ID is required in %s (for Firebase Auth and App Check verification)", c.AppEnv))
+		}
+		if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_CHECK_ENABLED")), "false") {
+			errs = append(errs, fmt.Sprintf("APP_CHECK_ENABLED=false is disallowed in %s", c.AppEnv))
+		}
 	}
 
 	if len(errs) > 0 {

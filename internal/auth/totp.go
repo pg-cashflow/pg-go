@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -137,5 +138,21 @@ func HashRecoveryCode(code string) string {
 	norm = strings.ReplaceAll(norm, "-", "")
 	norm = strings.ReplaceAll(norm, " ", "")
 	sum := sha256.Sum256([]byte("pg-cashflow-mfa-recovery:" + norm))
+	return hex.EncodeToString(sum[:])
+}
+
+// GenerateBootstrapToken generates a 256-bit cryptographically random URL-safe bootstrap token and its SHA-256 hash.
+func GenerateBootstrapToken() (plain string, hash string, err error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", "", fmt.Errorf("totp: generate bootstrap token: %w", err)
+	}
+	plain = base64.RawURLEncoding.EncodeToString(raw)
+	return plain, HashBootstrapToken(plain), nil
+}
+
+// HashBootstrapToken returns the SHA-256 hex digest of a bootstrap token.
+func HashBootstrapToken(token string) string {
+	sum := sha256.Sum256([]byte("pg-cashflow-mfa-bootstrap:" + strings.TrimSpace(token)))
 	return hex.EncodeToString(sum[:])
 }

@@ -166,6 +166,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		totpEncKey = cfg.RefreshGraceKey
 	}
 	authSvc.SetMFARepo(mfaRepo, totpEncKey)
+	var appCheckVerifier auth.AppCheckVerifier
 	if cfg.FirebaseProjectID != "" {
 		if cfg.FirebaseCredentials != "" {
 			if _, err := os.Stat(cfg.FirebaseCredentials); err != nil {
@@ -174,13 +175,14 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		}
 		fbVerifier, err := auth.NewFirebaseVerifier(ctx, cfg.FirebaseProjectID, cfg.FirebaseCredentials)
 		if err != nil {
-			if cfg.AppEnv == "production" {
+			if cfg.AppEnv == "production" || cfg.AppEnv == "staging" {
 				return nil, fmt.Errorf("firebase: %w", err)
 			}
 			logger.Error("firebase auth disabled", "err", err, "credentials", cfg.FirebaseCredentials)
 		} else {
 			authSvc.SetFirebaseVerifier(fbVerifier)
-			logger.Info("firebase phone auth enabled", "project", cfg.FirebaseProjectID)
+			appCheckVerifier = fbVerifier
+			logger.Info("firebase phone auth and app check enabled", "project", cfg.FirebaseProjectID)
 		}
 	}
 	billingSvc := billing.NewServiceWithPool(appPool, dueRepo, tenantRepo, eventRepo)
@@ -648,6 +650,8 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		AuthUserRepo:                    authIdentityRepo,
 		AuthAudit:                       authAuditRepo,
 		AuthAuditHMAC:                   authAuditHMACKey,
+		AppCheckVerifier:                appCheckVerifier,
+		AppCheckRequired:                cfg.AppEnv == "production" || cfg.AppEnv == "staging" || cfg.AppCheckEnabled,
 		OutboxEvents:                    outboxRepo,
 		NotificationSvc:                 notifSvc,
 		Events:                          pub,

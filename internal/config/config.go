@@ -37,6 +37,7 @@ type Config struct {
 	FrontendURL                  string
 	FirebaseProjectID            string
 	FirebaseCredentials          string
+	AppCheckEnabled              bool
 	CashfreeAppID                string // Deprecated: alias for CashfreePGAppID
 	CashfreeSecretKey            string // Deprecated: alias for CashfreePGSecretKey
 	CashfreePGAppID              string
@@ -157,6 +158,7 @@ func Load() (*Config, error) {
 		FrontendURL:                       envFirst("PUBLIC_APP_URL", "FRONTEND_URL"),
 		FirebaseProjectID:                 os.Getenv("FIREBASE_PROJECT_ID"),
 		FirebaseCredentials:               os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"),
+		AppCheckEnabled:                   envBoolDefaultFalse("APP_CHECK_ENABLED"),
 		CashfreePGAppID:                   envFirst("CASHFREE_PG_APP_ID", "CASHFREE_APP_ID"),
 		CashfreePGSecretKey:               envFirst("CASHFREE_PG_SECRET_KEY", "CASHFREE_SECRET_KEY"),
 		CashfreeKYCAppID:                  os.Getenv("CASHFREE_KYC_APP_ID"),
