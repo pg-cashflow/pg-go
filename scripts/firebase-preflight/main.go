@@ -43,10 +43,9 @@ type ProjectConfig struct {
 
 // Policy defines the expected Firebase security posture for a deployment environment.
 type Policy struct {
-	Env               string
-	ApprovedDomains   []string
+	Env                string
+	ApprovedDomains    []string
 	ApprovedSMSRegions []string
-	RequireRecaptcha  bool
 }
 
 // ValidateProjectConfig checks a fetched Identity Platform ProjectConfig against policy.
@@ -106,12 +105,10 @@ func ValidateProjectConfig(cfg ProjectConfig, policy Policy) []string {
 		}
 	}
 
-	// 4. reCAPTCHA SMS protection enforcement: require ENFORCE (AUDIT does not enforce).
-	if policy.RequireRecaptcha {
-		state := strings.ToUpper(strings.TrimSpace(cfg.RecaptchaConfig.PhoneEnforcementState))
-		if state != "ENFORCE" {
-			errs = append(errs, fmt.Sprintf("recaptchaConfig.phoneEnforcementState must be ENFORCE in %s (got %q)", env, cfg.RecaptchaConfig.PhoneEnforcementState))
-		}
+	// 4. reCAPTCHA SMS protection enforcement: always require ENFORCE in deployed environments (no override).
+	state := strings.ToUpper(strings.TrimSpace(cfg.RecaptchaConfig.PhoneEnforcementState))
+	if state != "ENFORCE" {
+		errs = append(errs, fmt.Sprintf("recaptchaConfig.phoneEnforcementState must be ENFORCE in %s (got %q)", env, cfg.RecaptchaConfig.PhoneEnforcementState))
 	}
 
 	return errs
@@ -159,7 +156,6 @@ func main() {
 	env := flag.String("env", "production", "Target deployment environment (production or staging)")
 	domains := flag.String("approved-domains", "", "Comma-separated list of approved authorizedDomains")
 	regions := flag.String("approved-sms-regions", "IN", "Comma-separated list of approved ISO-3166-1 alpha-2 SMS regions")
-	requireRecaptcha := flag.Bool("require-recaptcha", true, "Require recaptchaConfig.phoneEnforcementState ENFORCE or AUDIT")
 	flag.Parse()
 
 	if strings.TrimSpace(*projectID) == "" {
@@ -180,7 +176,6 @@ func main() {
 		Env:                *env,
 		ApprovedDomains:    strings.Split(*domains, ","),
 		ApprovedSMSRegions: strings.Split(*regions, ","),
-		RequireRecaptcha:   *requireRecaptcha,
 	}
 	if errs := ValidateProjectConfig(cfg, policy); len(errs) > 0 {
 		fmt.Fprintln(os.Stderr, "firebase-preflight FAILED:")

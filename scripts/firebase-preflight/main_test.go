@@ -10,7 +10,6 @@ func TestValidateProjectConfig(t *testing.T) {
 		Env:                "production",
 		ApprovedDomains:    []string{"app.example.com", "pg-prod.firebaseapp.com"},
 		ApprovedSMSRegions: []string{"IN"},
-		RequireRecaptcha:   true,
 	}
 
 	valid := func() ProjectConfig {

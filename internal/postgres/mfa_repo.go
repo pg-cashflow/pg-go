@@ -250,26 +250,65 @@ func (r *MFARepo) RevokeAllUserElevations(ctx context.Context, userID uuid.UUID)
 	})
 }
 
-// CreateBootstrapToken stores a hashed, single-use, time-limited MFA enrollment bootstrap token.
-func (r *MFARepo) CreateBootstrapToken(ctx context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash, issuedBy string, approvedBy *string, expiresAt time.Time) error {
-	txCtx := mfaCtx(ctx, userID)
-	if propertyID != nil && *propertyID != uuid.Nil {
-		txCtx = requestscope.WithPropertyID(txCtx, *propertyID)
+// BootstrapTokenInput captures authoritative identity metadata for CLI-issued bootstrap tokens.
+type BootstrapTokenInput struct {
+	UserID        uuid.UUID
+	TargetRole    string
+	PropertyID    *uuid.UUID
+	TokenHash     string
+	IssuerUID     string
+	IssuerEmail   string
+	ApproverUID   *string
+	ApproverEmail *string
+	ExpiresAt     time.Time
+}
+
+// CreateAdminBootstrapToken stores an admin/CLI-issued bootstrap token with authoritative UID/email records.
+func (r *MFARepo) CreateAdminBootstrapToken(ctx context.Context, in BootstrapTokenInput) error {
+	var approvedBy *string
+	if in.ApproverUID != nil && *in.ApproverUID != "" {
+		v := *in.ApproverUID
+		approvedBy = &v
 	}
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO user_mfa_bootstrap_tokens (
+			user_id, target_role, property_id, token_hash,
+			issued_by, approved_by, issuer_uid, issuer_email, approver_uid, approver_email, expires_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	`, in.UserID, in.TargetRole, in.PropertyID, in.TokenHash,
+		in.IssuerUID, approvedBy, in.IssuerUID, in.IssuerEmail, in.ApproverUID, in.ApproverEmail, in.ExpiresAt)
+	return err
+}
+
+// CreateManagerBootstrapToken issues a manager bootstrap token via the SECURITY DEFINER DB function
+// while keeping user_mfa_bootstrap_tokens RLS strictly restricted to target user_id.
+func (r *MFARepo) CreateManagerBootstrapToken(ctx context.Context, ownerID, ownerPropID, managerID uuid.UUID, tokenHash, issuedBy string, expiresAt time.Time) error {
+	txCtx := requestscope.WithUserID(ctx, ownerID)
+	txCtx = requestscope.WithPropertyID(txCtx, ownerPropID)
+	txCtx = requestscope.WithRole(txCtx, "owner")
 	return WithinTx(txCtx, r.pool, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-			INSERT INTO user_mfa_bootstrap_tokens (user_id, target_role, property_id, token_hash, issued_by, approved_by, expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
-		`, userID, targetRole, propertyID, tokenHash, issuedBy, approvedBy, expiresAt)
+		_, err := tx.Exec(txCtx, `SELECT mfa_create_manager_bootstrap_token($1, $2, $3, $4, $5)`,
+			managerID, ownerPropID, tokenHash, issuedBy, expiresAt)
 		return err
 	})
 }
 
-// ConsumeBootstrapToken atomically validates and marks a bootstrap token as consumed for (userID, targetRole, propertyID).
-func (r *MFARepo) ConsumeBootstrapToken(ctx context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash string) (bool, error) {
+// ConsumeBootstrapAndUpsertPendingTOTP atomically validates and consumes a bootstrap token
+// and persists the pending TOTP secret within a single PostgreSQL transaction (C2-AUTH-01-F).
+func (r *MFARepo) ConsumeBootstrapAndUpsertPendingTOTP(ctx context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash string, secretCiphertext []byte) (bool, error) {
 	var consumed bool
-	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `
+	txCtx := mfaCtx(ctx, userID)
+	err := WithinTx(txCtx, r.pool, func(tx pgx.Tx) error {
+		var enabled bool
+		err := tx.QueryRow(txCtx, `SELECT enabled FROM user_mfa_totp WHERE user_id = $1 FOR UPDATE`, userID).Scan(&enabled)
+		if err == nil && enabled {
+			return ErrMFAAlreadyEnrolled
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+
+		tag, err := tx.Exec(txCtx, `
 			UPDATE user_mfa_bootstrap_tokens
 			SET consumed_at = NOW()
 			WHERE token_hash = $1
@@ -283,7 +322,23 @@ func (r *MFARepo) ConsumeBootstrapToken(ctx context.Context, userID uuid.UUID, t
 		if err != nil {
 			return err
 		}
-		consumed = tag.RowsAffected() == 1
+		if tag.RowsAffected() != 1 {
+			consumed = false
+			return nil
+		}
+
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO user_mfa_totp (user_id, secret_ciphertext, enabled)
+			VALUES ($1, $2, false)
+			ON CONFLICT (user_id) DO UPDATE
+			SET secret_ciphertext = EXCLUDED.secret_ciphertext,
+			    failed_attempts = 0,
+			    locked_until = NULL,
+			    updated_at = NOW()
+		`, userID, secretCiphertext); err != nil {
+			return err
+		}
+		consumed = true
 		return nil
 	})
 	return consumed, err

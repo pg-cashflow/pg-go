@@ -30,9 +30,11 @@ type AppCheckVerifier interface {
 
 // FirebaseVerifier validates Firebase ID tokens and App Check tokens via the official Admin SDK.
 type FirebaseVerifier struct {
-	client    *fbauth.Client
-	appCheck  *appcheck.Client
-	projectID string
+	client             *fbauth.Client
+	appCheck           *appcheck.Client
+	projectID          string
+	allowedAppIDs      map[string]bool
+	requireAppIDStrict bool
 }
 
 // NewFirebaseVerifier initializes Firebase Admin SDK for ID-token and App Check verification.
@@ -59,7 +61,34 @@ func NewFirebaseVerifier(ctx context.Context, projectID, credentialsPath string)
 	return &FirebaseVerifier{client: client, appCheck: acClient, projectID: projectID}, nil
 }
 
-// VerifyAppCheckToken verifies an X-Firebase-AppCheck token using the Firebase Admin SDK.
+// SetAllowedAppIDs configures the exact Firebase App IDs accepted by VerifyAppCheckToken.
+func (v *FirebaseVerifier) SetAllowedAppIDs(appIDs []string, required bool) {
+	v.requireAppIDStrict = required
+	if len(appIDs) == 0 {
+		v.allowedAppIDs = nil
+		return
+	}
+	m := make(map[string]bool, len(appIDs))
+	for _, id := range appIDs {
+		if t := strings.TrimSpace(id); t != "" {
+			m[t] = true
+		}
+	}
+	v.allowedAppIDs = m
+}
+
+func (v *FirebaseVerifier) checkAllowedAppID(appID string) error {
+	if v.requireAppIDStrict && len(v.allowedAppIDs) == 0 {
+		return fmt.Errorf("firebase allowed app ids not configured")
+	}
+	if len(v.allowedAppIDs) > 0 && !v.allowedAppIDs[strings.TrimSpace(appID)] {
+		return fmt.Errorf("unapproved firebase app id")
+	}
+	return nil
+}
+
+// VerifyAppCheckToken verifies an X-Firebase-AppCheck token using the Firebase Admin SDK
+// and enforces the configured Firebase App ID allowlist.
 func (v *FirebaseVerifier) VerifyAppCheckToken(ctx context.Context, token string) error {
 	if v == nil || v.appCheck == nil {
 		return fmt.Errorf("appcheck client not initialized")
@@ -67,8 +96,14 @@ func (v *FirebaseVerifier) VerifyAppCheckToken(ctx context.Context, token string
 	if strings.TrimSpace(token) == "" {
 		return fmt.Errorf("missing appcheck token")
 	}
-	_, err := v.appCheck.VerifyToken(token)
-	return err
+	decoded, err := v.appCheck.VerifyToken(token)
+	if err != nil {
+		return err
+	}
+	if decoded == nil {
+		return fmt.Errorf("appcheck decoded token nil")
+	}
+	return v.checkAllowedAppID(decoded.AppID)
 }
 
 // IdentityFromIDToken verifies a Firebase ID token and returns UID plus normalized phone and/or email.

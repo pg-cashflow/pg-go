@@ -16,8 +16,9 @@ func validStagingConfig() *Config {
 		TOTPEncryptionKey:   strings.Repeat("e", 32),
 		FrontendURL:         "https://staging.example.com",
 		CORSAllowedOrigins:  []string{"https://staging.example.com"},
-		FirebaseProjectID:   "pg-cashflow-staging",
-		TrustedProxies:      []string{"127.0.0.1/32"},
+		FirebaseProjectID:     "pg-cashflow-staging",
+		FirebaseAllowedAppIDs: []string{"1:346938352769:web:8c827d9c4c38b523845980"},
+		TrustedProxies:        []string{"127.0.0.1/32"},
 		AuthAPIReplicaCount: 2,
 		AuthCacheMode:       "disabled",
 	}
@@ -94,6 +95,21 @@ func TestValidate_StagingHardening(t *testing.T) {
 			name:   "missing FIREBASE_PROJECT_ID rejected",
 			mutate: func(c *Config) { c.FirebaseProjectID = "" },
 			want:   "FIREBASE_PROJECT_ID is required in staging",
+		},
+		{
+			name:   "missing FIREBASE_ALLOWED_APP_IDS rejected",
+			mutate: func(c *Config) { c.FirebaseAllowedAppIDs = nil; c.FirebaseAllowedAppIDsRaw = "" },
+			want:   "FIREBASE_ALLOWED_APP_IDS is required in staging",
+		},
+		{
+			name:   "empty FIREBASE_ALLOWED_APP_IDS entry rejected",
+			mutate: func(c *Config) { c.FirebaseAllowedAppIDsRaw = "1:1:web:a,,1:1:web:b" },
+			want:   "must not contain empty entries",
+		},
+		{
+			name:   "duplicate FIREBASE_ALLOWED_APP_IDS rejected",
+			mutate: func(c *Config) { c.FirebaseAllowedAppIDs = []string{"1:1:web:a", "1:1:web:a"} },
+			want:   "must not contain duplicate App ID",
 		},
 	}
 

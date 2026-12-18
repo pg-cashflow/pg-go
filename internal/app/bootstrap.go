@@ -180,6 +180,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 			}
 			logger.Error("firebase auth disabled", "err", err, "credentials", cfg.FirebaseCredentials)
 		} else {
+			fbVerifier.SetAllowedAppIDs(cfg.FirebaseAllowedAppIDs, cfg.AppEnv == "production" || cfg.AppEnv == "staging")
 			authSvc.SetFirebaseVerifier(fbVerifier)
 			appCheckVerifier = fbVerifier
 			logger.Info("firebase phone auth and app check enabled", "project", cfg.FirebaseProjectID)

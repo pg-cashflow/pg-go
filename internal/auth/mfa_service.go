@@ -46,8 +46,8 @@ type MFARepository interface {
 	IsFamilyMFAElevated(ctx context.Context, userID, familyID uuid.UUID) (bool, error)
 	RevokeFamilyElevation(ctx context.Context, userID, familyID uuid.UUID) error
 	RevokeAllUserElevations(ctx context.Context, userID uuid.UUID) error
-	CreateBootstrapToken(ctx context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash, issuedBy string, approvedBy *string, expiresAt time.Time) error
-	ConsumeBootstrapToken(ctx context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash string) (bool, error)
+	CreateManagerBootstrapToken(ctx context.Context, ownerID, ownerPropID, managerID uuid.UUID, tokenHash, issuedBy string, expiresAt time.Time) error
+	ConsumeBootstrapAndUpsertPendingTOTP(ctx context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash string, secretCiphertext []byte) (bool, error)
 }
 
 // MFAElevationLookup is an optional extension of UserLookup for authoritative DB checks in middleware.
@@ -107,7 +107,7 @@ func (s *Service) GetMFAStatus(ctx context.Context, userID uuid.UUID, role domai
 }
 
 // BeginTOTPEnrollment atomically consumes a single-use bootstrap token bound to user's identity, role,
-// and property scope, then generates and encrypts a pending TOTP secret.
+// and property scope AND persists the encrypted pending TOTP secret in one PostgreSQL transaction.
 func (s *Service) BeginTOTPEnrollment(ctx context.Context, user *domain.User, accountLabel, bootstrapToken string) (secret, otpauthURI string, err error) {
 	if err := s.requireMFAConfigured(); err != nil {
 		return "", "", err
@@ -116,16 +116,6 @@ func (s *Service) BeginTOTPEnrollment(ctx context.Context, user *domain.User, ac
 		return "", "", ErrMFARequired
 	}
 	if bootstrapToken == "" {
-		return "", "", ErrMFABootstrapInvalid
-	}
-	if rec, gerr := s.mfaRepo.GetTOTP(ctx, user.ID); gerr == nil && rec.Enabled {
-		return "", "", ErrMFAAlreadyEnrolled
-	}
-	consumed, err := s.mfaRepo.ConsumeBootstrapToken(ctx, user.ID, string(user.Role), user.PropertyID, HashBootstrapToken(bootstrapToken))
-	if err != nil {
-		return "", "", fmt.Errorf("consume bootstrap token: %w", err)
-	}
-	if !consumed {
 		return "", "", ErrMFABootstrapInvalid
 	}
 
@@ -137,11 +127,15 @@ func (s *Service) BeginTOTPEnrollment(ctx context.Context, user *domain.User, ac
 	if err != nil {
 		return "", "", fmt.Errorf("encrypt totp secret: %w", err)
 	}
-	if err := s.mfaRepo.UpsertPendingTOTP(ctx, user.ID, ct); err != nil {
+	consumed, err := s.mfaRepo.ConsumeBootstrapAndUpsertPendingTOTP(ctx, user.ID, string(user.Role), user.PropertyID, HashBootstrapToken(bootstrapToken), ct)
+	if err != nil {
 		if errors.Is(err, postgres.ErrMFAAlreadyEnrolled) {
 			return "", "", ErrMFAAlreadyEnrolled
 		}
-		return "", "", fmt.Errorf("store pending totp: %w", err)
+		return "", "", fmt.Errorf("enroll totp with bootstrap token: %w", err)
+	}
+	if !consumed {
+		return "", "", ErrMFABootstrapInvalid
 	}
 	return secret, BuildTOTPURI(accountLabel, secret), nil
 }
@@ -161,7 +155,7 @@ func (s *Service) IssueManagerBootstrapToken(ctx context.Context, ownerID, owner
 	}
 	exp := time.Now().UTC().Add(mfaBootstrapTTL)
 	issuedBy := "owner:" + ownerID.String()
-	if err := s.mfaRepo.CreateBootstrapToken(ctx, manager.ID, string(domain.RoleManager), &ownerPropID, hash, issuedBy, nil, exp); err != nil {
+	if err := s.mfaRepo.CreateManagerBootstrapToken(ctx, ownerID, ownerPropID, manager.ID, hash, issuedBy, exp); err != nil {
 		return "", time.Time{}, fmt.Errorf("create manager bootstrap token: %w", err)
 	}
 	return plain, exp, nil

@@ -32,6 +32,7 @@ type memMFARepo struct {
 	recovery   map[uuid.UUID]map[string]bool // userID -> hash -> used
 	elevations map[uuid.UUID]uuid.UUID       // familyID -> userID
 	bootstrap  map[string]*memBootstrap      // tokenHash -> rec
+	failUpsert bool
 }
 
 func newMemMFARepo() *memMFARepo {
@@ -168,21 +169,24 @@ func (m *memMFARepo) RevokeAllUserElevations(_ context.Context, userID uuid.UUID
 	return nil
 }
 
-func (m *memMFARepo) CreateBootstrapToken(_ context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash, _ string, _ *string, expiresAt time.Time) error {
+func (m *memMFARepo) CreateManagerBootstrapToken(_ context.Context, _, ownerPropID, managerID uuid.UUID, tokenHash, _ string, expiresAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.bootstrap[tokenHash] = &memBootstrap{
-		userID:     userID,
-		role:       targetRole,
-		propertyID: propertyID,
+		userID:     managerID,
+		role:       "manager",
+		propertyID: &ownerPropID,
 		expiresAt:  expiresAt,
 	}
 	return nil
 }
 
-func (m *memMFARepo) ConsumeBootstrapToken(_ context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash string) (bool, error) {
+func (m *memMFARepo) ConsumeBootstrapAndUpsertPendingTOTP(_ context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash string, secretCiphertext []byte) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if st, ok := m.totp[userID]; ok && st.Enabled {
+		return false, postgres.ErrMFAAlreadyEnrolled
+	}
 	b, ok := m.bootstrap[tokenHash]
 	if !ok || b.consumed || !b.expiresAt.After(time.Now().UTC()) {
 		return false, nil
@@ -193,7 +197,16 @@ func (m *memMFARepo) ConsumeBootstrapToken(_ context.Context, userID uuid.UUID, 
 	if targetRole == "manager" && (propertyID == nil || b.propertyID == nil || *b.propertyID != *propertyID) {
 		return false, nil
 	}
+	// Simulate atomic transaction rollback if secret persistence fails (C2-AUTH-01-F).
+	if m.failUpsert {
+		return false, context.DeadlineExceeded
+	}
 	b.consumed = true
+	m.totp[userID] = &postgres.TOTPState{
+		UserID:           userID,
+		SecretCiphertext: append([]byte(nil), secretCiphertext...),
+		Enabled:          false,
+	}
 	return true, nil
 }
 
@@ -346,7 +359,14 @@ func TestPrivilegedTOTP_Enforcement_ReplayProtection_Recovery_And_Lockout(t *tes
 	if err != nil {
 		t.Fatalf("generate bootstrap token: %v", err)
 	}
-	_ = mfaRepo.CreateBootstrapToken(context.Background(), ownerID, string(domain.RoleOwner), &propID, bootHash, "admin:test", nil, time.Now().UTC().Add(15*time.Minute))
+	mfaRepo.mu.Lock()
+	mfaRepo.bootstrap[bootHash] = &memBootstrap{
+		userID:     ownerID,
+		role:       string(domain.RoleOwner),
+		propertyID: &propID,
+		expiresAt:  time.Now().UTC().Add(15 * time.Minute),
+	}
+	mfaRepo.mu.Unlock()
 
 	bootBody, _ := json.Marshal(map[string]string{"bootstrap_token": bootPlain})
 	reqWrongUser := httptest.NewRequest(http.MethodPost, "/api/auth/mfa/enroll", bytes.NewReader(bootBody))
@@ -357,6 +377,22 @@ func TestPrivilegedTOTP_Enforcement_ReplayProtection_Recovery_And_Lockout(t *tes
 	if wWrongUser.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 when wrong user attempts to consume owner bootstrap token, got %d", wWrongUser.Code)
 	}
+
+	// C2-AUTH-01-F: If secret persistence fails, bootstrap token remains unconsumed and reusable.
+	mfaRepo.mu.Lock()
+	mfaRepo.failUpsert = true
+	mfaRepo.mu.Unlock()
+	reqFailPersist := httptest.NewRequest(http.MethodPost, "/api/auth/mfa/enroll", bytes.NewReader(bootBody))
+	reqFailPersist.Header.Set("Authorization", "Bearer "+preOwnerTok)
+	reqFailPersist.Header.Set("Content-Type", "application/json")
+	wFailPersist := httptest.NewRecorder()
+	r.ServeHTTP(wFailPersist, reqFailPersist)
+	if wFailPersist.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on persistence failure, got %d", wFailPersist.Code)
+	}
+	mfaRepo.mu.Lock()
+	mfaRepo.failUpsert = false
+	mfaRepo.mu.Unlock()
 
 	// Owner enrolls with valid bootstrap token and confirms TOTP -> receives recovery codes + elevated privileged token.
 	reqEnroll := httptest.NewRequest(http.MethodPost, "/api/auth/mfa/enroll", bytes.NewReader(bootBody))

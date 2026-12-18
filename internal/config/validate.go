@@ -310,6 +310,9 @@ func (c *Config) ValidateForRealDeployment() error {
 		if strings.EqualFold(strings.TrimSpace(os.Getenv("APP_CHECK_ENABLED")), "false") {
 			errs = append(errs, fmt.Sprintf("APP_CHECK_ENABLED=false is disallowed in %s", c.AppEnv))
 		}
+		if errMsg := validateAllowedAppIDs(c.FirebaseAllowedAppIDsRaw, c.FirebaseAllowedAppIDs, c.AppEnv); errMsg != "" {
+			errs = append(errs, errMsg)
+		}
 	}
 
 	if len(errs) > 0 {
@@ -354,4 +357,37 @@ func (c *Config) ValidateWarnings() []string {
 	}
 
 	return warns
+}
+
+func validateAllowedAppIDs(raw string, parsed []string, appEnv string) string {
+	if strings.TrimSpace(raw) != "" {
+		parts := strings.Split(raw, ",")
+		seen := make(map[string]bool, len(parts))
+		for _, p := range parts {
+			t := strings.TrimSpace(p)
+			if t == "" {
+				return fmt.Sprintf("FIREBASE_ALLOWED_APP_IDS must not contain empty entries in %s", appEnv)
+			}
+			if seen[t] {
+				return fmt.Sprintf("FIREBASE_ALLOWED_APP_IDS must not contain duplicate App ID %q in %s", t, appEnv)
+			}
+			seen[t] = true
+		}
+		return ""
+	}
+	if len(parsed) == 0 {
+		return fmt.Sprintf("FIREBASE_ALLOWED_APP_IDS is required in %s", appEnv)
+	}
+	seen := make(map[string]bool, len(parsed))
+	for _, p := range parsed {
+		t := strings.TrimSpace(p)
+		if t == "" {
+			return fmt.Sprintf("FIREBASE_ALLOWED_APP_IDS must not contain empty entries in %s", appEnv)
+		}
+		if seen[t] {
+			return fmt.Sprintf("FIREBASE_ALLOWED_APP_IDS must not contain duplicate App ID %q in %s", t, appEnv)
+		}
+		seen[t] = true
+	}
+	return ""
 }

@@ -30,6 +30,7 @@ func validConfig() *Config {
 		FrontendURL:           "https://pg.example.com",
 		CORSAllowedOrigins:    []string{"https://pg.example.com"},
 		FirebaseProjectID:     "pg-cashflow-test",
+		FirebaseAllowedAppIDs: []string{"1:346938352769:web:8c827d9c4c38b523845980"},
 		AppEnv:                "development",
 		FinanceEnabled:        true,
 		AuthAPIReplicaCount:   1,

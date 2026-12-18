@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
 
@@ -54,11 +56,34 @@ func TestLiveMFA_RLSElevation_And_ConcurrentReplayProtection(t *testing.T) {
 	repoB := NewMFARepo(poolB)
 	userRepoB := NewUserRepo(poolB)
 
-	// 1. Concurrent bootstrap token consumption across two replicas: exactly 1 succeeds.
+	// 1. Concurrent atomic bootstrap consumption + pending TOTP persistence across two replicas: exactly 1 succeeds.
 	bootHash := "live-boot-hash-" + uuid.NewString()
-	if err := repoA.CreateBootstrapToken(ctx, userID, "owner", &propID, bootHash, "admin:cli", nil, time.Now().UTC().Add(15*time.Minute)); err != nil {
+	if err := repoA.CreateAdminBootstrapToken(ctx, BootstrapTokenInput{
+		UserID:      userID,
+		TargetRole:  "owner",
+		PropertyID:  &propID,
+		TokenHash:   bootHash,
+		IssuerUID:   "uid-admin-cli",
+		IssuerEmail: "admin@example.com",
+		ExpiresAt:   time.Now().UTC().Add(15 * time.Minute),
+	}); err != nil {
 		t.Fatalf("create bootstrap token: %v", err)
 	}
+
+	// C2-AUTH-01-G: Same-property cross-user query as pgapp_app cannot see userID's bootstrap token.
+	otherUserID := uuid.New()
+	crossCtx := requestscope.WithUserID(ctx, otherUserID)
+	crossCtx = requestscope.WithPropertyID(crossCtx, propID)
+	var visibleCount int
+	if err := WithinTx(crossCtx, poolB, func(tx pgx.Tx) error {
+		return tx.QueryRow(crossCtx, `SELECT COUNT(*) FROM user_mfa_bootstrap_tokens WHERE user_id = $1`, userID).Scan(&visibleCount)
+	}); err != nil {
+		t.Fatalf("cross-user RLS check failed: %v", err)
+	}
+	if visibleCount != 0 {
+		t.Fatalf("C2-AUTH-01-G violation: same-property cross-user saw %d bootstrap rows, expected 0", visibleCount)
+	}
+
 	var bootWins int
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -68,7 +93,7 @@ func TestLiveMFA_RLSElevation_And_ConcurrentReplayProtection(t *testing.T) {
 		go func(repo *MFARepo) {
 			defer wg.Done()
 			<-start
-			ok, cerr := repo.ConsumeBootstrapToken(ctx, userID, "owner", &propID, bootHash)
+			ok, cerr := repo.ConsumeBootstrapAndUpsertPendingTOTP(ctx, userID, "owner", &propID, bootHash, []byte("encrypted-secret-bytes"))
 			if cerr != nil {
 				t.Errorf("consume bootstrap error: %v", cerr)
 				return
@@ -83,13 +108,10 @@ func TestLiveMFA_RLSElevation_And_ConcurrentReplayProtection(t *testing.T) {
 	close(start)
 	wg.Wait()
 	if bootWins != 1 {
-		t.Fatalf("expected exactly 1 bootstrap winner across 2 replicas, got %d", bootWins)
+		t.Fatalf("expected exactly 1 atomic bootstrap+enroll winner across 2 replicas, got %d", bootWins)
 	}
 
-	// 2. Enroll TOTP and test concurrent ConsumeTOTPStep across two replicas: exactly 1 succeeds.
-	if err := repoA.UpsertPendingTOTP(ctx, userID, []byte("encrypted-secret-bytes")); err != nil {
-		t.Fatalf("upsert pending totp: %v", err)
-	}
+	// 2. Enable TOTP and test concurrent ConsumeTOTPStep across two replicas: exactly 1 succeeds.
 	if err := repoA.EnableTOTPAndReplaceRecoveryCodes(ctx, userID, 100, []string{"hash-1"}); err != nil {
 		t.Fatalf("enable totp: %v", err)
 	}

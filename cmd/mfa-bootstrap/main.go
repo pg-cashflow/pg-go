@@ -1,52 +1,210 @@
 // Command mfa-bootstrap issues a single-use, 15-minute TOTP enrollment bootstrap token
-// for an owner or platform_ops account (enforcing two-person approval for platform_ops).
+// for an owner or platform_ops account using Firebase ID-token authentication on stdin.
 package main
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/config"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
+const maxAuthFreshness = 5 * time.Minute
+
+type bootstrapAuthVerifier interface {
+	IdentityFromIDToken(ctx context.Context, idToken string) (auth.FirebaseIdentity, error)
+}
+
+type adminLookup interface {
+	LookupActiveAdminByUID(ctx context.Context, uid string) (userID uuid.UUID, email string, role domain.Role, active bool, err error)
+}
+
+type pgAdminLookup struct{ pool *pgxpool.Pool }
+
+func (l pgAdminLookup) LookupActiveAdminByUID(ctx context.Context, uid string) (uuid.UUID, string, domain.Role, bool, error) {
+	var id uuid.UUID
+	var email, roleStr string
+	var disabledAt *time.Time
+	err := l.pool.QueryRow(ctx, `
+		SELECT id, COALESCE(email, ''), role::text, disabled_at
+		FROM users
+		WHERE firebase_uid = $1
+	`, uid).Scan(&id, &email, &roleStr, &disabledAt)
+	if err != nil {
+		return uuid.Nil, "", "", false, err
+	}
+	return id, strings.ToLower(strings.TrimSpace(email)), domain.Role(roleStr), disabledAt == nil, nil
+}
+
+func parseAllowlist(raw string) map[string]bool {
+	out := make(map[string]bool)
+	for _, part := range strings.Split(raw, ",") {
+		if e := strings.ToLower(strings.TrimSpace(part)); e != "" {
+			out[e] = true
+		}
+	}
+	return out
+}
+
+func verifyAdminIdentity(
+	ctx context.Context,
+	verifier bootstrapAuthVerifier,
+	admins adminLookup,
+	idToken string,
+	allowlist map[string]bool,
+	requirePlatformOps bool,
+	now time.Time,
+) (auth.FirebaseIdentity, error) {
+	if strings.TrimSpace(idToken) == "" {
+		return auth.FirebaseIdentity{}, errors.New("empty firebase id token")
+	}
+	ident, err := verifier.IdentityFromIDToken(ctx, strings.TrimSpace(idToken))
+	if err != nil {
+		return auth.FirebaseIdentity{}, fmt.Errorf("firebase token verification failed: %w", err)
+	}
+	if ident.UID == "" {
+		return auth.FirebaseIdentity{}, errors.New("firebase token missing uid")
+	}
+	if !ident.EmailVerified || strings.TrimSpace(ident.Email) == "" {
+		return auth.FirebaseIdentity{}, errors.New("verified email is required")
+	}
+	if ident.AuthTime.IsZero() || now.Sub(ident.AuthTime) > maxAuthFreshness || ident.AuthTime.After(now.Add(1*time.Minute)) {
+		return auth.FirebaseIdentity{}, errors.New("authentication is not fresh (must reauthenticate within 5 minutes)")
+	}
+	email := strings.ToLower(strings.TrimSpace(ident.Email))
+	if len(allowlist) == 0 || !allowlist[email] {
+		return auth.FirebaseIdentity{}, fmt.Errorf("email %q is not in MFA_BOOTSTRAP_ADMIN_EMAILS", email)
+	}
+
+	if admins != nil {
+		_, dbEmail, dbRole, active, err := admins.LookupActiveAdminByUID(ctx, ident.UID)
+		if err != nil {
+			if requirePlatformOps {
+				return auth.FirebaseIdentity{}, fmt.Errorf("registered platform_ops account required for uid %s", ident.UID)
+			}
+			// Initial owner bootstrap may use allowlisted admin before platform_ops exists.
+			return ident, nil
+		}
+		if !active {
+			return auth.FirebaseIdentity{}, errors.New("administrator account is disabled")
+		}
+		if dbEmail != "" && !strings.EqualFold(dbEmail, email) {
+			return auth.FirebaseIdentity{}, errors.New("token email does not match registered administrator email")
+		}
+		if requirePlatformOps && dbRole != domain.RolePlatformOps {
+			return auth.FirebaseIdentity{}, fmt.Errorf("account role %q is not platform_ops", dbRole)
+		}
+	} else if requirePlatformOps {
+		return auth.FirebaseIdentity{}, errors.New("admin lookup required for platform_ops approval")
+	}
+	return ident, nil
+}
+
+func validateTargetAndAuthorize(
+	ctx context.Context,
+	targetRole domain.Role,
+	verifier bootstrapAuthVerifier,
+	admins adminLookup,
+	issuerToken, approverToken string,
+	allowlist map[string]bool,
+	now time.Time,
+) (issuer auth.FirebaseIdentity, approver *auth.FirebaseIdentity, err error) {
+	if targetRole != domain.RoleOwner && targetRole != domain.RolePlatformOps {
+		return auth.FirebaseIdentity{}, nil, fmt.Errorf("CLI bootstrap is restricted to owner and platform_ops (got %q; managers must use owner API)", targetRole)
+	}
+	reqOps := targetRole == domain.RolePlatformOps
+	issuer, err = verifyAdminIdentity(ctx, verifier, admins, issuerToken, allowlist, reqOps, now)
+	if err != nil {
+		return auth.FirebaseIdentity{}, nil, fmt.Errorf("issuer authorization failed: %w", err)
+	}
+	if targetRole == domain.RolePlatformOps {
+		appIdent, err := verifyAdminIdentity(ctx, verifier, admins, approverToken, allowlist, true, now)
+		if err != nil {
+			return auth.FirebaseIdentity{}, nil, fmt.Errorf("approver authorization failed: %w", err)
+		}
+		if appIdent.UID == issuer.UID {
+			return auth.FirebaseIdentity{}, nil, errors.New("two-person approval requires distinct issuer and approver Firebase UIDs")
+		}
+		approver = &appIdent
+	}
+	return issuer, approver, nil
+}
+
+func readStdinLines(r io.Reader, count int) ([]string, error) {
+	scanner := bufio.NewScanner(r)
+	lines := make([]string, 0, count)
+	for len(lines) < count && scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	if len(lines) < count {
+		return nil, fmt.Errorf("expected %d token line(s) on stdin, got %d", count, len(lines))
+	}
+	return lines, nil
+}
+
 func main() {
-	userIDStr := flag.String("user-id", "", "Target privileged user UUID")
-	issuer := flag.String("issuer", "", "Issuing administrator identifier")
-	approver := flag.String("approver", "", "Second-person approver identifier (required and != issuer for platform_ops)")
+	userIDStr := flag.String("target-user", "", "Target privileged user UUID")
+	targetRoleFlag := flag.String("target-role", "", "Expected target role (owner or platform_ops)")
+	issuerStdin := flag.Bool("issuer-id-token-stdin", false, "Read issuer Firebase ID token from stdin")
+	approverStdin := flag.Bool("approver-id-token-stdin", false, "Read second-person approver Firebase ID token from stdin (required for platform_ops)")
 	flag.Parse()
 
 	uid, err := uuid.Parse(strings.TrimSpace(*userIDStr))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "mfa-bootstrap: valid -user-id UUID is required")
+		fmt.Fprintln(os.Stderr, "mfa-bootstrap: valid -target-user UUID is required")
 		os.Exit(2)
 	}
-	iss := strings.TrimSpace(*issuer)
-	if iss == "" {
-		fmt.Fprintln(os.Stderr, "mfa-bootstrap: -issuer is required")
+	if !*issuerStdin {
+		fmt.Fprintln(os.Stderr, "mfa-bootstrap: -issuer-id-token-stdin is required")
 		os.Exit(2)
 	}
-	app := strings.TrimSpace(*approver)
 
 	cfg, err := config.Load()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mfa-bootstrap: config load failed: %v\n", err)
 		os.Exit(1)
 	}
+	if cfg.FirebaseProjectID == "" {
+		fmt.Fprintln(os.Stderr, "mfa-bootstrap: FIREBASE_PROJECT_ID is required")
+		os.Exit(1)
+	}
+	allowlist := parseAllowlist(os.Getenv("MFA_BOOTSTRAP_ADMIN_EMAILS"))
+	if len(allowlist) == 0 {
+		fmt.Fprintln(os.Stderr, "mfa-bootstrap: MFA_BOOTSTRAP_ADMIN_EMAILS is required")
+		os.Exit(1)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	verifier, err := auth.NewFirebaseVerifier(ctx, cfg.FirebaseProjectID, cfg.FirebaseCredentials)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mfa-bootstrap: firebase init failed: %v\n", err)
+		os.Exit(1)
+	}
+
 	dbURL := cfg.DatabaseMaintURL
 	if dbURL == "" {
 		dbURL = cfg.DatabaseURL
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
 	pool, err := postgres.NewPool(ctx, dbURL)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mfa-bootstrap: db connect failed: %v\n", err)
@@ -56,24 +214,38 @@ func main() {
 
 	var roleStr string
 	var propID *uuid.UUID
-	if err := pool.QueryRow(ctx, `SELECT role::text, property_id FROM users WHERE id = $1`, uid).Scan(&roleStr, &propID); err != nil {
-		fmt.Fprintf(os.Stderr, "mfa-bootstrap: user lookup failed: %v\n", err)
+	if err := pool.QueryRow(ctx, `SELECT role::text, property_id FROM users WHERE id = $1 AND disabled_at IS NULL`, uid).Scan(&roleStr, &propID); err != nil {
+		fmt.Fprintf(os.Stderr, "mfa-bootstrap: active target user lookup failed: %v\n", err)
 		os.Exit(1)
 	}
-	role := domain.Role(roleStr)
-	if !auth.IsPrivilegedRole(role) {
-		fmt.Fprintf(os.Stderr, "mfa-bootstrap: user role %q is not privileged\n", roleStr)
-		os.Exit(1)
+	if *targetRoleFlag != "" && *targetRoleFlag != roleStr {
+		fmt.Fprintf(os.Stderr, "mfa-bootstrap: target role mismatch (flag=%q, db=%q)\n", *targetRoleFlag, roleStr)
+		os.Exit(2)
 	}
-	var approvedBy *string
-	if role == domain.RolePlatformOps {
-		if app == "" || strings.EqualFold(app, iss) {
-			fmt.Fprintln(os.Stderr, "mfa-bootstrap: platform_ops requires -approver distinct from -issuer (two-person approval)")
+	targetRole := domain.Role(roleStr)
+	neededTokens := 1
+	if targetRole == domain.RolePlatformOps {
+		if !*approverStdin {
+			fmt.Fprintln(os.Stderr, "mfa-bootstrap: -approver-id-token-stdin is required for platform_ops")
 			os.Exit(2)
 		}
-		approvedBy = &app
-	} else if app != "" {
-		approvedBy = &app
+		neededTokens = 2
+	}
+
+	tokens, err := readStdinLines(os.Stdin, neededTokens)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mfa-bootstrap: read stdin failed: %v\n", err)
+		os.Exit(2)
+	}
+	var approverTok string
+	if neededTokens == 2 {
+		approverTok = tokens[1]
+	}
+
+	issuer, approver, err := validateTargetAndAuthorize(ctx, targetRole, verifier, pgAdminLookup{pool: pool}, tokens[0], approverTok, allowlist, time.Now().UTC())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mfa-bootstrap: %v\n", err)
+		os.Exit(1)
 	}
 
 	plain, hash, err := auth.GenerateBootstrapToken()
@@ -82,9 +254,24 @@ func main() {
 		os.Exit(1)
 	}
 	exp := time.Now().UTC().Add(15 * time.Minute)
-	if err := postgres.NewMFARepo(pool).CreateBootstrapToken(ctx, uid, roleStr, propID, hash, iss, approvedBy, exp); err != nil {
+	in := postgres.BootstrapTokenInput{
+		UserID:      uid,
+		TargetRole:  roleStr,
+		PropertyID:  propID,
+		TokenHash:   hash,
+		IssuerUID:   issuer.UID,
+		IssuerEmail: strings.ToLower(strings.TrimSpace(issuer.Email)),
+		ExpiresAt:   exp,
+	}
+	if approver != nil {
+		u := approver.UID
+		e := strings.ToLower(strings.TrimSpace(approver.Email))
+		in.ApproverUID = &u
+		in.ApproverEmail = &e
+	}
+	if err := postgres.NewMFARepo(pool).CreateAdminBootstrapToken(ctx, in); err != nil {
 		fmt.Fprintf(os.Stderr, "mfa-bootstrap: persist token failed: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("user_id=%s role=%s expires_at=%s bootstrap_token=%s\n", uid, roleStr, exp.Format(time.RFC3339), plain)
+	fmt.Printf("user_id=%s role=%s issuer_uid=%s expires_at=%s bootstrap_token=%s\n", uid, roleStr, issuer.UID, exp.Format(time.RFC3339), plain)
 }
