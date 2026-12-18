@@ -58,6 +58,8 @@ type fakeRepo struct {
 	tenantName               string
 	attestedPhoto            []byte
 	docBytes                 []byte
+	lastCandidates           []domain.IdentityHashCandidate
+	lastHashKeyVersion       int16
 	docContentType           string
 	lockAcquired             *bool
 	lockAcquireErr           error
@@ -246,19 +248,30 @@ func (f *fakeRepo) GetTenantName(_ context.Context, _ uuid.UUID) (string, error)
 func (f *fakeRepo) GetAttestedPhoto(_ context.Context, _ uuid.UUID) ([]byte, error) {
 	return f.attestedPhoto, nil
 }
-func (f *fakeRepo) SubmitManualReviewTx(_ context.Context, id uuid.UUID, maskedUID, _ string, ocrData, docURL string, docBytes []byte, docContentType string, _ string, _ string, _ ...uuid.UUID) (*domain.KYCVerification, error) {
+func (f *fakeRepo) SubmitManualReviewTx(ctx context.Context, id uuid.UUID, maskedUID, identityHash string, ocrData, docURL string, docBytes []byte, docContentType string, actor string, docType string, leaseToken ...uuid.UUID) (*domain.KYCVerification, error) {
+	return f.SubmitManualReviewWithCandidatesTx(ctx, id, maskedUID, identityHash, 1, nil, ocrData, docURL, docBytes, docContentType, actor, docType, leaseToken...)
+}
+func (f *fakeRepo) SubmitManualReviewWithCandidatesTx(_ context.Context, id uuid.UUID, maskedUID, identityHash string, hashKeyVersion int16, candidates []domain.IdentityHashCandidate, ocrData, docURL string, docBytes []byte, docContentType string, _ string, _ string, _ ...uuid.UUID) (*domain.KYCVerification, error) {
 	f.submitManualReviewCalls++
+	f.lastHashKeyVersion = hashKeyVersion
+	f.lastCandidates = append([]domain.IdentityHashCandidate(nil), candidates...)
 	var raw struct {
 		NameMismatch bool `json:"name_mismatch"`
 	}
 	_ = json.Unmarshal([]byte(ocrData), &raw)
+	var idHashPtr *string
+	if identityHash != "" {
+		idHashPtr = &identityHash
+	}
 	v := &domain.KYCVerification{
-		ID:           id,
-		Status:       domain.KYCStatusPendingManualReview,
-		MaskedUID:    &maskedUID,
-		OCRData:      &ocrData,
-		DocumentURL:  &docURL,
-		NameMismatch: raw.NameMismatch,
+		ID:             id,
+		Status:         domain.KYCStatusPendingManualReview,
+		MaskedUID:      &maskedUID,
+		IdentityHash:   idHashPtr,
+		HashKeyVersion: hashKeyVersion,
+		OCRData:        &ocrData,
+		DocumentURL:    &docURL,
+		NameMismatch:   raw.NameMismatch,
 	}
 	f.latestVerif = v
 	if f.verification != nil && f.verification.ID == id {

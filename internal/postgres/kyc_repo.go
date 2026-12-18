@@ -306,6 +306,12 @@ func (r *KYCRepo) RevokeConsent(ctx context.Context, tenantID uuid.UUID, actor s
 			return fmt.Errorf("kyc: revoke verification records: %w", err)
 		}
 
+		// 2b. Remove temporary candidate identity hashes on DPDP consent revocation
+		_, err = tx.Exec(ctx, `DELETE FROM kyc_identity_hash_candidates WHERE tenant_id = $1`, tenantID)
+		if err != nil {
+			return fmt.Errorf("kyc: delete candidate hashes on consent revocation: %w", err)
+		}
+
 		// 3. Clear tenant profile Aadhaar last 4 and any minor/guardian PII
 		_, err = tx.Exec(ctx, `
 			UPDATE tenants
@@ -772,6 +778,9 @@ func (r *KYCRepo) ExpireVerificationTx(ctx context.Context, verificationID uuid.
 		}
 		if tag.RowsAffected() == 0 {
 			return fmt.Errorf("kyc: verification %s not found or not in pending/request_unknown", verificationID)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM kyc_identity_hash_candidates WHERE verification_id = $1`, verificationID); err != nil {
+			return fmt.Errorf("kyc: delete candidate hashes on expire: %w", err)
 		}
 		return r.appendAuditLogTx(ctx, tx, tenantID, actor, "verification_expired", reason, now)
 	})
@@ -1355,8 +1364,32 @@ func (r *KYCRepo) SubmitManualReviewTx(
 	documentType string,
 	leaseToken ...uuid.UUID,
 ) (*domain.KYCVerification, error) {
+	return r.SubmitManualReviewWithCandidatesTx(
+		ctx, verificationID, maskedUID, identityHash, 1, nil,
+		ocrData, documentURL, documentBytes, documentContentType, actor, documentType, leaseToken...,
+	)
+}
+
+// SubmitManualReviewWithCandidatesTx persists pending_manual_review metadata, active hash_key_version,
+// and precomputed versioned identity hash candidates atomically in a single transaction.
+func (r *KYCRepo) SubmitManualReviewWithCandidatesTx(
+	ctx context.Context,
+	verificationID uuid.UUID,
+	maskedUID, identityHash string,
+	hashKeyVersion int16,
+	candidates []domain.IdentityHashCandidate,
+	ocrData, documentURL string,
+	documentBytes []byte,
+	documentContentType string,
+	actor string,
+	documentType string,
+	leaseToken ...uuid.UUID,
+) (*domain.KYCVerification, error) {
 	now := time.Now().UTC()
 	var updated *domain.KYCVerification
+	if hashKeyVersion <= 0 {
+		hashKeyVersion = 1
+	}
 
 	docTypeVal := string(domain.NormalizeDocumentType(documentType))
 	if docTypeVal == "" {
@@ -1424,6 +1457,7 @@ func (r *KYCRepo) SubmitManualReviewTx(
 			SET status = 'pending_manual_review',
 				masked_uid = $2,
 				identity_hash = $3,
+				hash_key_version = $12,
 				ocr_data = $4::jsonb,
 				document_url = $5,
 				document_bytes = $6,
@@ -1434,9 +1468,33 @@ func (r *KYCRepo) SubmitManualReviewTx(
 				updated_at = $10
 			WHERE id = $1 AND status IN ('pending', 'request_unknown')
 			RETURNING `+kycVerificationCols+`
-		`, verificationID, maskedUID, identityHash, ocrToStore, documentURL, encDocBytes, documentContentType, isDedupable, docTypeVal, now, nameMismatch))
+		`, verificationID, maskedUID, identityHash, ocrToStore, documentURL, encDocBytes, documentContentType, isDedupable, docTypeVal, now, nameMismatch, hashKeyVersion))
 		if err != nil {
 			return fmt.Errorf("kyc: update verification to pending_manual_review: %w", err)
+		}
+
+		if _, err := tx.Exec(ctx, `DELETE FROM kyc_identity_hash_candidates WHERE verification_id = $1`, verificationID); err != nil {
+			return fmt.Errorf("kyc: clear prior candidate hashes: %w", err)
+		}
+		if isDedupable {
+			toInsert := candidates
+			if len(toInsert) == 0 && identityHash != "" {
+				toInsert = []domain.IdentityHashCandidate{{HashKeyVersion: hashKeyVersion, IdentityHash: identityHash}}
+			}
+			for _, c := range toInsert {
+				if c.HashKeyVersion <= 0 || c.IdentityHash == "" {
+					continue
+				}
+				if _, err := tx.Exec(ctx, `
+					INSERT INTO kyc_identity_hash_candidates (verification_id, tenant_id, hash_key_version, identity_hash, created_at)
+					VALUES ($1, $2, $3, $4, $5)
+					ON CONFLICT (verification_id, hash_key_version) DO UPDATE
+					SET identity_hash = EXCLUDED.identity_hash,
+					    created_at = EXCLUDED.created_at
+				`, verificationID, tenantID, c.HashKeyVersion, c.IdentityHash, now); err != nil {
+					return fmt.Errorf("kyc: insert candidate hash v%d: %w", c.HashKeyVersion, err)
+				}
+			}
 		}
 
 		if err := r.appendAuditLogTx(ctx, tx, tenantID, actor, "manual_review_submitted", fmt.Sprintf("document uploaded for manual review doc_type=%s", docTypeVal), now); err != nil {
@@ -1687,10 +1745,35 @@ func (r *KYCRepo) ApproveManualReviewTx(
 			return fmt.Errorf("%w: verification %s is in status %s, expected pending_manual_review", domain.ErrVerificationNotPending, verificationID, existing.Status)
 		}
 
-		// Check for identity hash collision (flag-don't-block dedup check across all retained key versions)
+		// Check for identity hash collision (flag-don't-block dedup check across all retained key versions).
+		// Prefer precomputed kyc_identity_hash_candidates so raw identity PII is never needed at rest.
 		var collidingTenantIDs []uuid.UUID
 		var candidatePairs [][2]any // [][hash, version]
-		if existing.OCRData != nil && *existing.OCRData != "" && len(r.identitySecrets) > 0 {
+		candRows, err := tx.Query(ctx, `
+			SELECT identity_hash, hash_key_version
+			FROM kyc_identity_hash_candidates
+			WHERE verification_id = $1
+		`, verificationID)
+		if err != nil {
+			return fmt.Errorf("kyc: query candidate hashes: %w", err)
+		}
+		for candRows.Next() {
+			var h string
+			var v int16
+			if scanErr := candRows.Scan(&h, &v); scanErr != nil {
+				candRows.Close()
+				return fmt.Errorf("kyc: scan candidate hash: %w", scanErr)
+			}
+			candidatePairs = append(candidatePairs, [2]any{h, v})
+		}
+		if err := candRows.Err(); err != nil {
+			candRows.Close()
+			return fmt.Errorf("kyc: iterate candidate hashes: %w", err)
+		}
+		candRows.Close()
+
+		// Legacy compatibility fallback for pre-C3-01 pending_manual_review rows that still carry OCR PII.
+		if len(candidatePairs) == 0 && existing.OCRData != nil && *existing.OCRData != "" && len(r.identitySecrets) > 0 {
 			var ocrPayload struct {
 				Name      string `json:"name"`
 				DOB       string `json:"dob"`
@@ -1764,6 +1847,10 @@ func (r *KYCRepo) ApproveManualReviewTx(
 		`, verificationID, reviewerID, now, expiresAtParam, duplicateDetected))
 		if err != nil {
 			return fmt.Errorf("kyc: approve manual verification: %w", err)
+		}
+
+		if _, err := tx.Exec(ctx, `DELETE FROM kyc_identity_hash_candidates WHERE verification_id = $1`, verificationID); err != nil {
+			return fmt.Errorf("kyc: delete candidate hashes on approval: %w", err)
 		}
 
 		// Symmetric collision flagging: flag both incoming and existing colliding records
@@ -1919,6 +2006,10 @@ func (r *KYCRepo) RejectManualReviewTx(
 		`, verificationID, reviewerID, now, reason))
 		if err != nil {
 			return fmt.Errorf("kyc: reject manual verification: %w", err)
+		}
+
+		if _, err := tx.Exec(ctx, `DELETE FROM kyc_identity_hash_candidates WHERE verification_id = $1`, verificationID); err != nil {
+			return fmt.Errorf("kyc: delete candidate hashes on rejection: %w", err)
 		}
 
 		detail := fmt.Sprintf("rejected by user=%s reason=%s", reviewerID, reason)

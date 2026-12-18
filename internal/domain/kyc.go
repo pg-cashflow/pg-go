@@ -171,6 +171,11 @@ type KYCVerification struct {
 	UpdatedAt          time.Time    `json:"updated_at"`
 }
 
+type IdentityHashCandidate struct {
+	HashKeyVersion int16  `json:"-"`
+	IdentityHash   string `json:"-"`
+}
+
 func (v *KYCVerification) IsValid(now time.Time) bool {
 	if v.Status != KYCStatusVerified {
 		return false

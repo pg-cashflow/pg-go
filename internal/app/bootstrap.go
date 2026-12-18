@@ -348,6 +348,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		kycRepo = maintKYCRepo
 		kycConcreteSvc = kycsvc.NewService(appKYCRepo, cfKYCAdapter, kycsvc.Config{
 			IdentitySecret:                   activeIdentitySecret,
+			IdentitySecrets:                  cfg.KYCIdentitySecrets,
 			HashKeyVersion:                   activeHashVersion,
 			VerificationValidityDays:         validityDays,
 			DigiLockerVerifyAccountPreflight: cfg.CashfreeKYCDigiLockerVerifyAccountPreflight,
@@ -355,6 +356,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		kycSvc = kycConcreteSvc
 		maintConcreteKYCSvc = kycsvc.NewService(maintKYCRepo, cfKYCAdapter, kycsvc.Config{
 			IdentitySecret:                   activeIdentitySecret,
+			IdentitySecrets:                  cfg.KYCIdentitySecrets,
 			HashKeyVersion:                   activeHashVersion,
 			VerificationValidityDays:         validityDays,
 			DigiLockerVerifyAccountPreflight: cfg.CashfreeKYCDigiLockerVerifyAccountPreflight,

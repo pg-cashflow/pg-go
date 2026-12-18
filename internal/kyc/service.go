@@ -20,6 +20,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -116,6 +117,11 @@ type Config struct {
 	// Must never change for active verifications (rotation requires re-hashing all records).
 	IdentitySecret string
 
+	// IdentitySecrets holds all retained versioned HMAC-SHA256 identity secrets keyed by version.
+	// When populated, candidate fingerprints are precomputed for every retained version at ingestion
+	// so duplicate detection works across key rotations without persisting raw PII.
+	IdentitySecrets map[int16]string
+
 	// HashKeyVersion is stored alongside each identity_hash so future rotations
 	// can be scoped to records with the old version.
 	HashKeyVersion int16
@@ -134,6 +140,22 @@ type digiLockerAccountVerifier interface {
 	VerifyDigiLockerAccount(ctx context.Context, in cashfree.VerifyDigiLockerAccountInput) (*cashfree.DigiLockerAccountResult, error)
 }
 
+type manualReviewCandidateSubmitter interface {
+	SubmitManualReviewWithCandidatesTx(
+		ctx context.Context,
+		verificationID uuid.UUID,
+		maskedUID, identityHash string,
+		hashKeyVersion int16,
+		candidates []domain.IdentityHashCandidate,
+		ocrData, documentURL string,
+		documentBytes []byte,
+		documentContentType string,
+		actor string,
+		documentType string,
+		leaseToken ...uuid.UUID,
+	) (*domain.KYCVerification, error)
+}
+
 // Service is the top-level KYC orchestrator.
 type Service struct {
 	repo                    KYCRepo
@@ -150,6 +172,87 @@ func (s *Service) SetOnVerificationCompleted(fn func(ctx context.Context, proper
 // NewService constructs a ready-to-use KYC service.
 func NewService(repo KYCRepo, cashfree CashfreeKYCClient, cfg Config) *Service {
 	return &Service{repo: repo, cashfree: cashfree, cfg: cfg}
+}
+
+func (s *Service) effectiveKeyRing() (activeVersion int16, activeSecret string, ring map[int16]string) {
+	ring = make(map[int16]string)
+	for v, sec := range s.cfg.IdentitySecrets {
+		if v > 0 && sec != "" {
+			ring[v] = sec
+		}
+	}
+	activeVersion = s.cfg.HashKeyVersion
+	if activeVersion <= 0 {
+		activeVersion = 1
+	}
+	activeSecret = s.cfg.IdentitySecret
+	if len(ring) > 0 {
+		if sec, ok := ring[activeVersion]; ok && sec != "" {
+			activeSecret = sec
+		} else {
+			var maxVer int16
+			for v, sec := range ring {
+				if v > maxVer {
+					maxVer = v
+					activeSecret = sec
+				}
+			}
+			activeVersion = maxVer
+		}
+	} else if activeSecret != "" {
+		ring[activeVersion] = activeSecret
+	}
+	return activeVersion, activeSecret, ring
+}
+
+func (s *Service) computeIdentityHashes(normName, canonicalDOB, gender, maskedUID string) (string, int16, []domain.IdentityHashCandidate) {
+	activeVersion, activeSecret, ring := s.effectiveKeyRing()
+	var activeHash string
+	if activeSecret != "" {
+		activeHash = domain.ComputeIdentityHash(activeSecret, normName, canonicalDOB, gender, maskedUID)
+	}
+	var candidates []domain.IdentityHashCandidate
+	if len(ring) > 0 {
+		candidates = make([]domain.IdentityHashCandidate, 0, len(ring))
+		for ver, sec := range ring {
+			h := domain.ComputeIdentityHash(sec, normName, canonicalDOB, gender, maskedUID)
+			if h != "" {
+				candidates = append(candidates, domain.IdentityHashCandidate{
+					HashKeyVersion: ver,
+					IdentityHash:   h,
+				})
+			}
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			return candidates[i].HashKeyVersion < candidates[j].HashKeyVersion
+		})
+	}
+	return activeHash, activeVersion, candidates
+}
+
+func (s *Service) submitManualReview(
+	ctx context.Context,
+	verificationID uuid.UUID,
+	maskedUID, identityHash string,
+	hashKeyVersion int16,
+	candidates []domain.IdentityHashCandidate,
+	ocrData, documentURL string,
+	documentBytes []byte,
+	documentContentType string,
+	actor string,
+	documentType string,
+	leaseToken ...uuid.UUID,
+) (*domain.KYCVerification, error) {
+	if candRepo, ok := s.repo.(manualReviewCandidateSubmitter); ok {
+		return candRepo.SubmitManualReviewWithCandidatesTx(
+			ctx, verificationID, maskedUID, identityHash, hashKeyVersion, candidates,
+			ocrData, documentURL, documentBytes, documentContentType, actor, documentType, leaseToken...,
+		)
+	}
+	return s.repo.SubmitManualReviewTx(
+		ctx, verificationID, maskedUID, identityHash,
+		ocrData, documentURL, documentBytes, documentContentType, actor, documentType, leaseToken...,
+	)
 }
 
 // CashfreeClient returns the underlying CashfreeKYCClient.
@@ -298,7 +401,7 @@ func (s *Service) VerifySecureQR(ctx context.Context, tenantID uuid.UUID, rawQR,
 	}
 	nameMismatch := !domain.IsNameMatch(tenantName, data.Name)
 
-	// 5. Normalise and compute identity hash.
+	// 5. Normalise and compute identity hashes across retained keyring.
 	dobStr := data.DOB
 	if dobStr == "" {
 		dobStr = data.YOB // year-only fallback
@@ -306,8 +409,16 @@ func (s *Service) VerifySecureQR(ctx context.Context, tenantID uuid.UUID, rawQR,
 	canonicalDOB, isDedupable, _ := domain.NormalizeDOB(dobStr)
 	name := domain.NormalizeName(data.Name)
 	var identityHash string
+	var hashKeyVersion int16
+	var candidates []domain.IdentityHashCandidate
+	var majorityDateStr string
 	if isDedupable {
-		identityHash = domain.ComputeIdentityHash(s.cfg.IdentitySecret, name, canonicalDOB, data.Gender, data.UIDLast4)
+		identityHash, hashKeyVersion, candidates = s.computeIdentityHashes(name, canonicalDOB, data.Gender, data.UIDLast4)
+		if dobParsed, dobErr := time.Parse("2006-01-02", canonicalDOB); dobErr == nil && !dobParsed.After(time.Now().UTC()) {
+			if md, mdErr := domain.MajorityDateFromDOB(canonicalDOB); mdErr == nil && md != nil {
+				majorityDateStr = md.Format("2006-01-02")
+			}
+		}
 	}
 
 	// 6. Pre-check active verification status under tenant scope
@@ -351,18 +462,25 @@ func (s *Service) VerifySecureQR(ctx context.Context, tenantID uuid.UUID, rawQR,
 		contentType = "image/jpeg"
 	}
 
-	qrDataJSON, _ := json.Marshal(map[string]any{
-		"name":          data.Name,
-		"dob":           dobStr,
-		"gender":        data.Gender,
+	// Clear raw identity PII immediately after comparison and fingerprint generation.
+	data.Name = ""
+	data.DOB = ""
+	data.Gender = ""
+
+	qrPayload := map[string]any{
+		"dob_exact":     isDedupable,
 		"masked_uid":    data.UIDLast4,
 		"qr_status":     qrStatus,
 		"name_mismatch": nameMismatch,
 		"has_photo":     len(data.PhotoBytes) > 0,
-	})
+	}
+	if majorityDateStr != "" {
+		qrPayload["majority_date"] = majorityDateStr
+	}
+	qrDataJSON, _ := json.Marshal(qrPayload)
 
-	underReview, err := s.repo.SubmitManualReviewTx(ctx,
-		pending.ID, data.UIDLast4, identityHash,
+	underReview, err := s.submitManualReview(ctx,
+		pending.ID, data.UIDLast4, identityHash, hashKeyVersion, candidates,
 		string(qrDataJSON), "", data.PhotoBytes, contentType, actor, "aadhaar",
 	)
 	if err != nil {
@@ -490,6 +608,8 @@ func (s *Service) VerifyDocument(
 	var ocrBytes []byte
 	var maskedUID string
 	var identityHash string
+	var hashKeyVersion int16
+	var candidates []domain.IdentityHashCandidate
 
 	if resp == nil || resp.Name == "" || resp.MaskedUID == "" {
 		syntheticID := uuid.New().String()
@@ -500,10 +620,11 @@ func (s *Service) VerifyDocument(
 		}
 		nameMismatch := true
 		name := domain.NormalizeName(tenantName)
-		identityHash = domain.ComputeIdentityHash(s.cfg.IdentitySecret, name, "", "", maskedUID)
+		if maskedUID != "XXXX" {
+			identityHash, hashKeyVersion, candidates = s.computeIdentityHashes(name, "", "", maskedUID)
+		}
 		ocrBytes, _ = json.Marshal(map[string]any{
 			"document_type": normDocType,
-			"name":          tenantName,
 			"masked_uid":    maskedUID,
 			"name_mismatch": nameMismatch,
 			"ocr_status":    "UNAVAILABLE",
@@ -527,7 +648,7 @@ func (s *Service) VerifyDocument(
 		var majorityDateStr string
 		name := domain.NormalizeName(resp.Name)
 		if isDedupable {
-			identityHash = domain.ComputeIdentityHash(s.cfg.IdentitySecret, name, canonicalDOB, resp.Gender, resp.MaskedUID)
+			identityHash, hashKeyVersion, candidates = s.computeIdentityHashes(name, canonicalDOB, resp.Gender, resp.MaskedUID)
 			if md, mdErr := domain.MajorityDateFromDOB(canonicalDOB); mdErr == nil && md != nil {
 				majorityDateStr = md.Format("2006-01-02")
 			}
@@ -577,8 +698,8 @@ func (s *Service) VerifyDocument(
 	}
 
 	docURL := fmt.Sprintf("/api/owner/kyc/%s/document", pending.ID)
-	underReview, err := s.repo.SubmitManualReviewTx(ctx,
-		pending.ID, maskedUID, identityHash,
+	underReview, err := s.submitManualReview(ctx,
+		pending.ID, maskedUID, identityHash, hashKeyVersion, candidates,
 		string(ocrBytes), docURL, fileBytes, contentType, actor,
 		normDocType, leaseToken,
 	)
@@ -1059,13 +1180,19 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 		canonicalDOB, isDedupable, _ := domain.NormalizeDOB(doc.DOB)
 		var majorityDate *time.Time
 		var identityHash string
+		var hashKeyVersion int16
+		var candidates []domain.IdentityHashCandidate
 		if isDedupable {
 			if dobParsed, dobErr := time.Parse("2006-01-02", canonicalDOB); dobErr == nil && !dobParsed.After(time.Now().UTC()) {
 				majorityDate, _ = domain.MajorityDateFromDOB(canonicalDOB)
 			}
 			normName := domain.NormalizeName(doc.Name)
-			identityHash = domain.ComputeIdentityHash(s.cfg.IdentitySecret, normName, canonicalDOB, doc.Gender, doc.MaskedUID)
+			identityHash, hashKeyVersion, candidates = s.computeIdentityHashes(normName, canonicalDOB, doc.Gender, doc.MaskedUID)
 		}
+		// Clear raw identity PII immediately after comparison and fingerprint generation.
+		doc.Name = ""
+		doc.DOB = ""
+		doc.Gender = ""
 
 		// ADR-005 INVARIANT: All verification methods (including DigiLocker) require
 		// explicit manual owner review. Route every successful DigiLocker retrieval to
@@ -1073,9 +1200,7 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 		ocrMap := map[string]any{
 			"document_type":     "aadhaar",
 			"source":            "digilocker",
-			"name":              doc.Name,
-			"dob":               doc.DOB,
-			"gender":            doc.Gender,
+			"dob_exact":         isDedupable,
 			"masked_uid":        doc.MaskedUID,
 			"name_mismatch":     nameMismatch,
 			"name_match_score":  nameCmp.Score,
@@ -1085,7 +1210,7 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 			ocrMap["majority_date"] = majorityDate.Format("2006-01-02")
 		}
 		ocrJSON, _ := json.Marshal(ocrMap)
-		return s.repo.SubmitManualReviewTx(ctx, v.ID, doc.MaskedUID, identityHash, string(ocrJSON), "", doc.PhotoBytes, "image/jpeg", actor, "aadhaar")
+		return s.submitManualReview(ctx, v.ID, doc.MaskedUID, identityHash, hashKeyVersion, candidates, string(ocrJSON), "", doc.PhotoBytes, "image/jpeg", actor, "aadhaar")
 	}
 
 	return v, nil
