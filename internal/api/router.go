@@ -87,13 +87,13 @@ type Deps struct {
 	Gamification      *gamification.Service
 	GamificationStore gamification.Store
 
-	AuthTenantRepo auth.TenantRepository // for RequireTenant live check
-	AuthUserRepo     auth.SessionStore     // for token_version session checks + revoke
+	AuthTenantRepo   auth.TenantRepository   // for RequireTenant live check
+	AuthUserRepo     auth.SessionStore       // for token_version session checks + revoke
 	AuthAudit        AuthAuditStore          // durable append-only auth_audit_events ledger
 	AuthAuditOutbox  *AuthAuditDurableOutbox // mandatory in production/staging; optional in dev/test
 	AuthAuditHMAC    string                  // keyed HMAC secret for IP/identity fingerprints
-	AppCheckVerifier auth.AppCheckVerifier // Firebase Admin SDK App Check verifier
-	AppCheckRequired bool                  // true in production/staging (fail-closed)
+	AppCheckVerifier auth.AppCheckVerifier   // Firebase Admin SDK App Check verifier
+	AppCheckRequired bool                    // true in production/staging (fail-closed)
 
 	OutboxEvents    OutboxStore         // notification outbox (best-effort from handlers)
 	NotificationSvc NotificationService // in-app notification read-side

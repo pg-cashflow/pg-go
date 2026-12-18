@@ -7,21 +7,21 @@ import (
 
 func validStagingConfig() *Config {
 	return &Config{
-		AppEnv:              "staging",
-		DatabaseURL:         "postgres://user:pass@localhost:5432/pg_test?sslmode=disable",
-		JWTSecret:           strings.Repeat("a", 32),
-		OTPHMACSecret:       strings.Repeat("b", 32),
-		MagicLinkHMACSecret: strings.Repeat("c", 32),
-		RefreshGraceKey:     strings.Repeat("d", 32),
-		TOTPEncryptionKey:   strings.Repeat("e", 32),
-		FrontendURL:         "https://staging.example.com",
-		CORSAllowedOrigins:  []string{"https://staging.example.com"},
+		AppEnv:                "staging",
+		DatabaseURL:           "postgres://user:pass@localhost:5432/pg_test?sslmode=disable",
+		JWTSecret:             strings.Repeat("a", 32),
+		OTPHMACSecret:         strings.Repeat("b", 32),
+		MagicLinkHMACSecret:   strings.Repeat("c", 32),
+		RefreshGraceKey:       strings.Repeat("d", 32),
+		TOTPEncryptionKey:     strings.Repeat("e", 32),
+		FrontendURL:           "https://staging.example.com",
+		CORSAllowedOrigins:    []string{"https://staging.example.com"},
 		FirebaseProjectID:     "pg-cashflow-staging",
 		FirebaseAllowedAppIDs: []string{"1:346938352769:web:8c827d9c4c38b523845980"},
 		TrustedProxies:        []string{"127.0.0.1/32"},
-		AuthAPIReplicaCount: 2,
-		AuthCacheMode:       "disabled",
-		AuthAuditSpoolPath:  "/var/lib/pg-go/auth-audit-spool.jsonl",
+		AuthAPIReplicaCount:   2,
+		AuthCacheMode:         "disabled",
+		AuthAuditSpoolPath:    "/var/lib/pg-go/auth-audit-spool.jsonl",
 	}
 }
 
@@ -43,9 +43,12 @@ func TestValidate_StagingHardening(t *testing.T) {
 			want:   "PUBLIC_APP_URL (or FRONTEND_URL) is required in staging",
 		},
 		{
-			name:   "http PUBLIC_APP_URL rejected",
-			mutate: func(c *Config) { c.FrontendURL = "http://staging.example.com"; c.CORSAllowedOrigins = []string{"http://staging.example.com"} },
-			want:   "must be a valid absolute HTTPS URL in staging",
+			name: "http PUBLIC_APP_URL rejected",
+			mutate: func(c *Config) {
+				c.FrontendURL = "http://staging.example.com"
+				c.CORSAllowedOrigins = []string{"http://staging.example.com"}
+			},
+			want: "must be a valid absolute HTTPS URL in staging",
 		},
 		{
 			name:   "wildcard CORS rejected",
@@ -68,9 +71,11 @@ func TestValidate_StagingHardening(t *testing.T) {
 			want:   "CORS_ALLOWED_ORIGINS must contain exactly one approved origin in staging (got 0)",
 		},
 		{
-			name:   "duplicate CORS_ALLOWED_ORIGINS rejected",
-			mutate: func(c *Config) { c.CORSAllowedOrigins = []string{"https://staging.example.com", "https://staging.example.com"} },
-			want:   "CORS_ALLOWED_ORIGINS must contain exactly one approved origin in staging (got 2)",
+			name: "duplicate CORS_ALLOWED_ORIGINS rejected",
+			mutate: func(c *Config) {
+				c.CORSAllowedOrigins = []string{"https://staging.example.com", "https://staging.example.com"}
+			},
+			want: "CORS_ALLOWED_ORIGINS must contain exactly one approved origin in staging (got 2)",
 		},
 		{
 			name:   "missing AUTH_API_REPLICA_COUNT rejected",
