@@ -153,7 +153,7 @@ func setupManagerTestRouter(userStore *inMemoryUserStore, capStore *inMemoryCapa
 func TestOwnerCreateManager_Profiles(t *testing.T) {
 	jwtSecret := "test-secret-key-with-sufficient-length-32"
 	propID := uuid.New()
-	ownerToken, err := auth.IssueToken(jwtSecret, &domain.User{
+	ownerToken, err := issueTestToken(jwtSecret, &domain.User{
 		ID:         uuid.New(),
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
@@ -323,7 +323,7 @@ func TestOwnerCreateManager_Profiles(t *testing.T) {
 func TestOwnerPutManagerCapabilities(t *testing.T) {
 	jwtSecret := "test-secret-key-with-sufficient-length-32"
 	propID := uuid.New()
-	ownerToken, _ := auth.IssueToken(jwtSecret, &domain.User{
+	ownerToken, _ := issueTestToken(jwtSecret, &domain.User{
 		ID:         uuid.New(),
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
@@ -407,7 +407,7 @@ func TestOwnerPutManagerCapabilities(t *testing.T) {
 func TestOwnerDeactivateAndReactivateManager(t *testing.T) {
 	jwtSecret := "test-secret-key-with-sufficient-length-32"
 	propID := uuid.New()
-	ownerToken, _ := auth.IssueToken(jwtSecret, &domain.User{
+	ownerToken, _ := issueTestToken(jwtSecret, &domain.User{
 		ID:         uuid.New(),
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
@@ -463,7 +463,7 @@ func TestOwnerDeactivateAndReactivateManager(t *testing.T) {
 func TestOwnerDeactivateAndReactivateManager_RevokesRefreshSessions(t *testing.T) {
 	jwtSecret := "test-secret-key-with-sufficient-length-32"
 	propID := uuid.New()
-	ownerToken, _ := auth.IssueToken(jwtSecret, &domain.User{
+	ownerToken, _ := issueTestToken(jwtSecret, &domain.User{
 		ID:         uuid.New(),
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
@@ -516,7 +516,7 @@ func TestOwnerDeactivateAndReactivateManager_RevokesRefreshSessions(t *testing.T
 func TestOwnerAuditAndRepairManagers(t *testing.T) {
 	jwtSecret := "test-secret-key-with-sufficient-length-32"
 	propID := uuid.New()
-	ownerToken, _ := auth.IssueToken(jwtSecret, &domain.User{
+	ownerToken, _ := issueTestToken(jwtSecret, &domain.User{
 		ID:         uuid.New(),
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
@@ -642,7 +642,7 @@ func (s *resetCredsAuthStub) RevokeUserSessions(_ context.Context, userID uuid.U
 func TestOwnerResetManagerCredentials_RevokesSessionsAndRejectsOldTokens(t *testing.T) {
 	jwtSecret := "test-secret-key-with-sufficient-length-32"
 	propID := uuid.New()
-	ownerToken, _ := auth.IssueToken(jwtSecret, &domain.User{
+	ownerToken, _ := issueTestToken(jwtSecret, &domain.User{
 		ID:         uuid.New(),
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
@@ -661,7 +661,7 @@ func TestOwnerResetManagerCredentials_RevokesSessionsAndRejectsOldTokens(t *test
 			TokenVersion: 1,
 		}
 		userStore.users[mgrID] = mgr
-		mgrToken, _ := auth.IssueAccessToken(jwtSecret, mgr)
+		mgrToken, _ := issueTestToken(jwtSecret, mgr)
 
 		router, h := setupManagerTestRouter(userStore, capStore, jwtSecret)
 		h.Auth = authSvc
@@ -838,7 +838,7 @@ func TestOwnerManagerMutationFailures_FailClosed(t *testing.T) {
 		_ = userStore.Create(context.Background(), mgr)
 		_ = capStore.Grant(context.Background(), propID, mgrID, "dues.read", ownerID)
 
-		tok, err := auth.IssueToken(jwtSecret, owner)
+		tok, err := issueTestToken(jwtSecret, owner)
 		if err != nil {
 			t.Fatalf("issue owner token: %v", err)
 		}

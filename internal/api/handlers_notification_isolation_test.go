@@ -51,8 +51,8 @@ func TestNotificationIsolation_T4c(t *testing.T) {
 	alice := &domain.User{ID: userAliceID, Role: domain.RoleTenant, PropertyID: &propID}
 	bob := &domain.User{ID: userBobID, Role: domain.RoleTenant, PropertyID: &propID}
 
-	aliceToken, _ := auth.IssueToken(jwtSecret, alice)
-	bobToken, _ := auth.IssueToken(jwtSecret, bob)
+	aliceToken, _ := issueTestToken(jwtSecret, alice)
+	bobToken, _ := issueTestToken(jwtSecret, bob)
 
 	aliceNotifID := uuid.New()
 	notifSvc := &fakeNotificationService{

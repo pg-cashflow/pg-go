@@ -17,7 +17,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/finance"
 	"github.com/pg-cashflow/pg-go/internal/payment"
@@ -51,7 +50,7 @@ func newFinanceFixture(t *testing.T) *financeFixture {
 	f.propA = uuid.New()
 	f.propB = uuid.New()
 	issue := func(u *domain.User) string {
-		tok, err := auth.IssueToken(f.secret, u)
+		tok, err := issueTestToken(f.secret, u)
 		if err != nil {
 			t.Fatalf("issue token: %v", err)
 		}

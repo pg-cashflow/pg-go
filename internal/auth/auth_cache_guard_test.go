@@ -140,7 +140,7 @@ func TestPositiveAuthCachesDisabled_BypassesAllPositiveCaches(t *testing.T) {
 	// 3. Manager capability cache bypass + DB error fail-closed.
 	mgrUser := &domain.User{ID: userID, Role: domain.RoleManager, PropertyID: &propID, TokenVersion: 1}
 	users.user = mgrUser
-	mgrTok, err := IssueAccessTokenWithFamily(secret, mgrUser, &familyID)
+	mgrTok, err := IssuePrivilegedAccessToken(secret, mgrUser, &familyID)
 	if err != nil {
 		t.Fatalf("sign mgr token: %v", err)
 	}

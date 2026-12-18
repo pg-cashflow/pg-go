@@ -30,19 +30,18 @@ func (h *Handlers) isProduction() bool {
 	return strings.EqualFold(h.AppEnv, "production")
 }
 
+func (h *Handlers) isStaging() bool {
+	return strings.EqualFold(strings.TrimSpace(h.AppEnv), "staging")
+}
+
 // refreshCookieSecure reports whether the refresh cookie must carry the Secure flag.
-// Production always sets it. Staging with an HTTPS public URL always sets it.
-// Staging (and any environment with TrustedProxies configured) only trusts
-// X-Forwarded-Proto: https from a trusted proxy peer.
+// Production and staging always set it unconditionally. Non-deployed environments
+// (development/test) set it on direct TLS or trusted-proxy HTTPS.
 func (h *Handlers) refreshCookieSecure(c *gin.Context) bool {
-	if h.isProduction() || c.Request.TLS != nil {
+	if h.isProduction() || h.isStaging() || (c.Request != nil && c.Request.TLS != nil) {
 		return true
 	}
-	isStaging := strings.EqualFold(strings.TrimSpace(h.AppEnv), "staging")
-	if isStaging && strings.HasPrefix(strings.ToLower(strings.TrimSpace(h.FrontendURL)), "https://") {
-		return true
-	}
-	if isStaging || len(h.TrustedProxies) > 0 {
+	if len(h.TrustedProxies) > 0 {
 		trustedPeer := c.GetBool("proxy.trusted_peer") ||
 			(c.Request != nil && isTrustedProxyPeer(c.Request.RemoteAddr, h.TrustedProxies))
 		return trustedPeer && strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
@@ -624,7 +623,13 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 			Metadata:            map[string]any{"role": string(user.Role)},
 		})
 	}
-	c.JSON(http.StatusOK, gin.H{"token": accToken, "user": user})
+	mfaRequired := auth.IsPrivilegedRole(user.Role)
+	c.JSON(http.StatusOK, gin.H{
+		"token":        accToken,
+		"user":         user,
+		"mfa_required": mfaRequired,
+		"mfa_verified": !mfaRequired,
+	})
 }
 
 // AuthRefresh handles POST /auth/refresh.
@@ -731,7 +736,12 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 		}
 	}
 	h.attachUserLocale(c.Request.Context(), c.Request, user)
-	c.JSON(http.StatusOK, gin.H{"token": newAccessToken, "user": user})
+	resp := gin.H{"token": newAccessToken, "user": user}
+	if claims, err := auth.VerifyToken(h.JWTSecret, newAccessToken); err == nil {
+		resp["mfa_required"] = claims.MFARequired
+		resp["mfa_verified"] = claims.MFAVerified
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // AuthLogout handles POST /auth/logout.

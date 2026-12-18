@@ -140,7 +140,7 @@ func TestRevokeSessionsEmitsStructuredAudit(t *testing.T) {
 	secret := "test-secret-key-that-is-at-least-32-bytes-long"
 	userID := uuid.New()
 	user := &domain.User{ID: userID, Role: domain.RoleOwner, TokenVersion: 1}
-	token, err := auth.IssueToken(secret, user)
+	token, err := issueTestToken(secret, user)
 	if err != nil {
 		t.Fatalf("issue access token: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestDeleteSessionEmitsStructuredAudit(t *testing.T) {
 	userID := uuid.New()
 	sessionID := uuid.New()
 	user := &domain.User{ID: userID, Role: domain.RoleOwner, TokenVersion: 1}
-	token, err := auth.IssueToken(secret, user)
+	token, err := issueTestToken(secret, user)
 	if err != nil {
 		t.Fatalf("issue access token: %v", err)
 	}

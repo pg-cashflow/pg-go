@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
@@ -77,11 +76,11 @@ func seedLiveTenantFixture(t *testing.T, h *liveHarness, dueAmount int64) *liveT
 
 	owner := &domain.User{ID: ownerID, Role: domain.RoleOwner, Phone: ownerPhone, PropertyID: &propID}
 	tenantUser := &domain.User{ID: tenantUserID, Role: domain.RoleTenant, Phone: tenantPhone, PropertyID: &propID, TenantID: &tenantID}
-	ownerTok, err := auth.IssueToken(h.secret, owner)
+	ownerTok, err := issueTestToken(h.secret, owner)
 	if err != nil {
 		t.Fatalf("owner token: %v", err)
 	}
-	tenantTok, err := auth.IssueToken(h.secret, tenantUser)
+	tenantTok, err := issueTestToken(h.secret, tenantUser)
 	if err != nil {
 		t.Fatalf("tenant token: %v", err)
 	}

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/events"
 	"github.com/pg-cashflow/pg-go/internal/gamification"
@@ -167,7 +166,7 @@ func TestB4_U03_03_Live_HeldRewardRecoveredOnKYCApproval(t *testing.T) {
 		Pool:              pool,
 	})
 
-	mgrTok, err := auth.IssueAccessToken(jwtSecret, &domain.User{
+	mgrTok, err := issueTestToken(jwtSecret, &domain.User{
 		ID:           mgrID,
 		Role:         domain.RoleManager,
 		PropertyID:   &propID,
@@ -176,7 +175,7 @@ func TestB4_U03_03_Live_HeldRewardRecoveredOnKYCApproval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue manager token: %v", err)
 	}
-	ownerTok, err := auth.IssueAccessToken(jwtSecret, &domain.User{
+	ownerTok, err := issueTestToken(jwtSecret, &domain.User{
 		ID:           ownerID,
 		Role:         domain.RoleOwner,
 		PropertyID:   &propID,

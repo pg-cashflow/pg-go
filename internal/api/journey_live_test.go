@@ -34,7 +34,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/collector"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/events"
@@ -289,7 +288,7 @@ func TestJourney_OwnerTenantDueCheckoutWebhookLedgerVacate(t *testing.T) {
 		t.Fatalf("seed property_owners: %v", err)
 	}
 	owner := &domain.User{ID: ownerID, Role: domain.RoleOwner, Phone: ownerPhone, PropertyID: &propID}
-	ownerTok, err := auth.IssueToken(h.secret, owner)
+	ownerTok, err := issueTestToken(h.secret, owner)
 	if err != nil {
 		t.Fatalf("issue owner token: %v", err)
 	}
@@ -315,7 +314,7 @@ func TestJourney_OwnerTenantDueCheckoutWebhookLedgerVacate(t *testing.T) {
 		t.Fatalf("seed tenant login user: %v", err)
 	}
 	tenantUser := &domain.User{ID: tenantUserID, Role: domain.RoleTenant, Phone: tenantPhone, PropertyID: &propID, TenantID: &tenant.ID}
-	tenantTok, err := auth.IssueToken(h.secret, tenantUser)
+	tenantTok, err := issueTestToken(h.secret, tenantUser)
 	if err != nil {
 		t.Fatalf("issue tenant token: %v", err)
 	}

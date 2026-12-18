@@ -240,12 +240,12 @@ func TestTenantAndManagerSelfServiceRoutes_T4c(t *testing.T) {
 		PropertyID: &propID,
 	}
 
-	tenantToken, err := auth.IssueToken(jwtSecret, tenantUser)
+	tenantToken, err := issueTestToken(jwtSecret, tenantUser)
 	if err != nil {
 		t.Fatalf("issue tenant token: %v", err)
 	}
 
-	managerToken, err := auth.IssueToken(jwtSecret, managerUser)
+	managerToken, err := issueTestToken(jwtSecret, managerUser)
 	if err != nil {
 		t.Fatalf("issue manager token: %v", err)
 	}

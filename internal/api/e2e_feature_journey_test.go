@@ -16,7 +16,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/events"
@@ -103,7 +102,7 @@ func TestE2E_FullFeatureLifecycleJourney(t *testing.T) {
 		t.Fatalf("seed property_owners failed: %v", err)
 	}
 
-	ownerToken, err := auth.IssueAccessToken(jwtSecret, &domain.User{
+	ownerToken, err := issueTestToken(jwtSecret, &domain.User{
 		ID:           ownerUserID,
 		Role:         domain.RoleOwner,
 		PropertyID:   &propID,
@@ -204,7 +203,7 @@ func TestE2E_FullFeatureLifecycleJourney(t *testing.T) {
 	}
 
 	// 6. Tenant HTTP GET /api/tenant/dues
-	tenantToken, err := auth.IssueAccessToken(jwtSecret, &domain.User{
+	tenantToken, err := issueTestToken(jwtSecret, &domain.User{
 		ID:           uuid.New(),
 		Role:         domain.RoleTenant,
 		TenantID:     &tenantID,

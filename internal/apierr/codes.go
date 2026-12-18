@@ -28,6 +28,10 @@ const (
 	CodeAuthEndpointDisabled      Code = "auth.endpointDisabled"
 	CodeAuthIdentityMergeRequired Code = "auth.identityMergeRequired"
 	CodeAuthIdentityAlreadyLinked Code = "auth.identityAlreadyLinked"
+	CodeAuthMFARequired           Code = "auth.mfaRequired"
+	CodeAuthMFAInvalid            Code = "auth.mfaInvalid"
+	CodeAuthMFALocked             Code = "auth.mfaLocked"
+	CodeAuthMFAAlreadyEnrolled    Code = "auth.mfaAlreadyEnrolled"
 
 	// Join
 	CodeJoinInvalidInvite         Code = "join.invalidInvite"
@@ -139,6 +143,10 @@ var AllCodes = []Code{
 	CodeAuthEndpointDisabled,
 	CodeAuthIdentityMergeRequired,
 	CodeAuthIdentityAlreadyLinked,
+	CodeAuthMFARequired,
+	CodeAuthMFAInvalid,
+	CodeAuthMFALocked,
+	CodeAuthMFAAlreadyEnrolled,
 
 	CodeJoinInvalidInvite,
 	CodeJoinNoPendingRequest,

@@ -84,6 +84,9 @@ GRANT EXECUTE ON FUNCTION auth_admin_set_user_role(UUID, TEXT) TO pgapp_maint;
 
 -- ── C2-02: Caller-role enforcement in auth_create_user + pre-auth isolation ──
 
+GRANT CREATE ON SCHEMA public TO pgapp_auth_writer;
+SET LOCAL ROLE pgapp_auth_writer;
+
 CREATE OR REPLACE FUNCTION auth_create_user(
     p_phone         TEXT,
     p_email         TEXT,
@@ -144,6 +147,9 @@ BEGIN
     RETURN v_id;
 END;
 $$;
+
+RESET ROLE;
+REVOKE CREATE ON SCHEMA public FROM pgapp_auth_writer;
 
 CREATE OR REPLACE FUNCTION auth_preauth_create_user(
     p_phone         TEXT,

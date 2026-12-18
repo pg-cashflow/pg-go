@@ -18,6 +18,7 @@ type Config struct {
 	DatabasePlatformOpsURL       string
 	JWTSecret                    string
 	RefreshGraceKey              string
+	TOTPEncryptionKey            string
 	OTPHMACSecret                string
 	MagicLinkHMACSecret          string
 	AuthAuditHMACSecret          string
@@ -136,6 +137,7 @@ func Load() (*Config, error) {
 		DatabasePlatformOpsURL:            envFirst("DATABASE_PLATFORM_OPS_URL", "DATABASE_URL"),
 		JWTSecret:                         os.Getenv("JWT_SECRET"),
 		RefreshGraceKey:                   os.Getenv("REFRESH_GRACE_KEY"),
+		TOTPEncryptionKey:                 os.Getenv("TOTP_ENCRYPTION_KEY"),
 		OTPHMACSecret:                     os.Getenv("OTP_HMAC_SECRET"),
 		MagicLinkHMACSecret:               os.Getenv("MAGIC_LINK_HMAC_SECRET"),
 		AuthAuditHMACSecret:               os.Getenv("AUTH_AUDIT_HMAC_SECRET"),

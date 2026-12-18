@@ -111,7 +111,7 @@ func TestSearch_ManagerCapabilityEnforcement(t *testing.T) {
 	propB := uuid.New()
 	mgrID := uuid.New()
 
-	mgrToken, err := auth.IssueAccessToken(jwtSecret, &domain.User{
+	mgrToken, err := issueTestToken(jwtSecret, &domain.User{
 		ID:           mgrID,
 		Role:         domain.RoleManager,
 		PropertyID:   &propA,
@@ -264,11 +264,11 @@ func TestVacatedTenant_RevokesSessionsAndBlockedOnSharedRoutes(t *testing.T) {
 		c.Status(http.StatusOK)
 	})
 
-	ownerToken, err := auth.IssueAccessToken(jwtSecret, ownerUser)
+	ownerToken, err := issueTestToken(jwtSecret, ownerUser)
 	if err != nil {
 		t.Fatalf("issue owner token: %v", err)
 	}
-	tenantToken, err := auth.IssueAccessToken(jwtSecret, tenantUser)
+	tenantToken, err := issueTestToken(jwtSecret, tenantUser)
 	if err != nil {
 		t.Fatalf("issue tenant token: %v", err)
 	}

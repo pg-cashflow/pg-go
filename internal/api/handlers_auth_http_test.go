@@ -367,7 +367,7 @@ func TestAuthHandlers_T4d(t *testing.T) {
 			TenantID:   nil, // pending activation
 			PropertyID: &pendingPropID,
 		}
-		pendingToken, err := auth.IssueToken(jwtSecret, pendingUser)
+		pendingToken, err := issueTestToken(jwtSecret, pendingUser)
 		if err != nil {
 			t.Fatalf("failed to issue pending token: %v", err)
 		}
@@ -413,7 +413,7 @@ func TestAuthHandlers_T4d(t *testing.T) {
 			TenantID:   nil,
 			PropertyID: &pendingPropID,
 		}
-		missingToken, err := auth.IssueToken(jwtSecret, missingUser)
+		missingToken, err := issueTestToken(jwtSecret, missingUser)
 		if err != nil {
 			t.Fatalf("failed to issue pending token: %v", err)
 		}
@@ -436,7 +436,7 @@ func TestAuthHandlers_T4d(t *testing.T) {
 			TenantID:   &activeTenantID, // already activated!
 			PropertyID: &activePropID,
 		}
-		activeToken, _ := auth.IssueToken(jwtSecret, activeUser)
+		activeToken, _ := issueTestToken(jwtSecret, activeUser)
 
 		req := httptest.NewRequest(http.MethodGet, "/join/me", nil)
 		req.Header.Set("Authorization", "Bearer "+activeToken)
@@ -454,7 +454,7 @@ func TestAuthHandlers_T4d(t *testing.T) {
 			Role:         domain.RoleOwner,
 			TokenVersion: 1,
 		}
-		tok, err := auth.IssueAccessTokenWithFamily(jwtSecret, ownerUser, &famID)
+		tok, err := issueTestToken(jwtSecret, ownerUser, &famID)
 		if err != nil {
 			t.Fatalf("IssueAccessTokenWithFamily: %v", err)
 		}
@@ -504,7 +504,7 @@ func TestAuthHandlers_T4d(t *testing.T) {
 			Role:         domain.RoleOwner,
 			TokenVersion: 1,
 		}
-		tok, _ := auth.IssueAccessToken(jwtSecret, ownerUser)
+		tok, _ := issueTestToken(jwtSecret, ownerUser)
 
 		req := httptest.NewRequest(http.MethodDelete, "/auth/sessions/"+famToRevoke.String(), nil)
 		req.Header.Set("Authorization", "Bearer "+tok)
@@ -524,7 +524,7 @@ func TestAuthHandlers_T4d(t *testing.T) {
 			Role:         domain.RoleOwner,
 			TokenVersion: 1,
 		}
-		tok, _ := auth.IssueAccessToken(jwtSecret, ownerUser)
+		tok, _ := issueTestToken(jwtSecret, ownerUser)
 
 		req := httptest.NewRequest(http.MethodDelete, "/auth/sessions/invalid-not-a-uuid", nil)
 		req.Header.Set("Authorization", "Bearer "+tok)
@@ -541,7 +541,7 @@ func TestAuthHandlers_T4d(t *testing.T) {
 			Role:         domain.RoleOwner,
 			TokenVersion: 1,
 		}
-		tok, _ := auth.IssueAccessToken(jwtSecret, ownerUser)
+		tok, _ := issueTestToken(jwtSecret, ownerUser)
 
 		req := httptest.NewRequest(http.MethodPost, "/auth/revoke-sessions", nil)
 		req.Header.Set("Authorization", "Bearer "+tok)
@@ -561,7 +561,7 @@ func TestAuthHandlers_T4d(t *testing.T) {
 			Role:         domain.RoleOwner,
 			TokenVersion: 1,
 		}
-		tok, _ := auth.IssueAccessToken(jwtSecret, ownerUser)
+		tok, _ := issueTestToken(jwtSecret, ownerUser)
 		targetSessionID := uuid.New()
 		authSvc.revokedSessionIDs = nil
 
@@ -583,7 +583,7 @@ func TestAuthHandlers_T4d(t *testing.T) {
 			Role:         domain.RoleOwner,
 			TokenVersion: 1,
 		}
-		tok, _ := auth.IssueAccessToken(jwtSecret, ownerUser)
+		tok, _ := issueTestToken(jwtSecret, ownerUser)
 		authSvc.revokeDeviceErr = auth.ErrSessionNotFound
 		defer func() { authSvc.revokeDeviceErr = nil }()
 

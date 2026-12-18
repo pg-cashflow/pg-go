@@ -77,6 +77,27 @@ func AttachRequestTenantAndRoleScope(c *gin.Context, claims *Claims) {
 	c.Request = c.Request.WithContext(ctx)
 }
 
+func requirePrivilegedMFA(c *gin.Context, claims *Claims) bool {
+	if claims != nil && IsPrivilegedRole(claims.Role) && !claims.MFAVerified {
+		apierr.Abort(c, http.StatusForbidden, "mfa verification required", apierr.CodeAuthMFARequired)
+		return false
+	}
+	return true
+}
+
+// RequirePreMFAAuthenticated validates the Bearer JWT and session family without requiring
+// completed MFA, allowing privileged users to enroll or verify TOTP on /api/auth/mfa/*.
+func RequirePreMFAAuthenticated(jwtSecret string, users UserLookup) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claims, ok := authenticate(c, jwtSecret, users)
+		if !ok {
+			return
+		}
+		c.Set(ContextClaimsKey, claims)
+		c.Next()
+	}
+}
+
 // RequireOwner validates the Bearer JWT and requires role=owner.
 func RequireOwner(jwtSecret string, users UserLookup) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -86,6 +107,9 @@ func RequireOwner(jwtSecret string, users UserLookup) gin.HandlerFunc {
 		}
 		if claims.Role != domain.RoleOwner {
 			apierr.Abort(c, http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden)
+			return
+		}
+		if !requirePrivilegedMFA(c, claims) {
 			return
 		}
 		c.Set(ContextClaimsKey, claims)
@@ -104,6 +128,9 @@ func RequirePlatformOps(jwtSecret string, users UserLookup) gin.HandlerFunc {
 			apierr.Abort(c, http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden)
 			return
 		}
+		if !requirePrivilegedMFA(c, claims) {
+			return
+		}
 		c.Set(ContextClaimsKey, claims)
 		c.Next()
 	}
@@ -118,6 +145,9 @@ func RequireManagerOrOwner(jwtSecret string, users UserLookup) gin.HandlerFunc {
 		}
 		if claims.Role != domain.RoleOwner && claims.Role != domain.RoleManager {
 			apierr.Abort(c, http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden)
+			return
+		}
+		if !requirePrivilegedMFA(c, claims) {
 			return
 		}
 		c.Set(ContextClaimsKey, claims)
@@ -137,6 +167,9 @@ func RequireOwnerOrManagerOrTenant(jwtSecret string, users UserLookup) gin.Handl
 			apierr.Abort(c, http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden)
 			return
 		}
+		if !requirePrivilegedMFA(c, claims) {
+			return
+		}
 		c.Set(ContextClaimsKey, claims)
 		c.Next()
 	}
@@ -152,6 +185,9 @@ func RequireAuthenticatedRole(jwtSecret string, users UserLookup) gin.HandlerFun
 		}
 		switch claims.Role {
 		case domain.RoleOwner, domain.RoleManager, domain.RoleTenant, domain.RolePlatformOps:
+			if !requirePrivilegedMFA(c, claims) {
+				return
+			}
 			c.Set(ContextClaimsKey, claims)
 			c.Next()
 		default:
@@ -761,6 +797,20 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 					return false
 				}
 				SetFamilyCachedActive(*claims.FamilyID)
+			}
+			if IsPrivilegedRole(claims.Role) && claims.MFAVerified && forceAuthoritative {
+				if mfaChecker, ok := users.(MFAElevationLookup); ok && mfaChecker != nil {
+					elevated, merr := mfaChecker.IsFamilyMFAElevated(c.Request.Context(), claims.UserID, *claims.FamilyID)
+					if merr != nil {
+						c.Header("Retry-After", "3")
+						apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
+						return false
+					}
+					if !elevated {
+						apierr.Abort(c, http.StatusForbidden, "mfa verification required", apierr.CodeAuthMFARequired)
+						return false
+					}
+				}
 			}
 		}
 	}

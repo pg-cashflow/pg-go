@@ -26,6 +26,11 @@ BEGIN
     END IF;
 END $$;
 
+-- PG 16/17 CREATEROLE grants ADMIN OPTION to the creator, not SET ROLE;
+-- SET TRUE enables ALTER FUNCTION ... OWNER TO without inheriting BYPASSRLS.
+GRANT pgapp_auth_lookup TO CURRENT_USER
+    WITH SET TRUE, INHERIT FALSE;
+
 GRANT USAGE ON SCHEMA public TO pgapp_auth_lookup;
 REVOKE ALL ON users FROM pgapp_auth_lookup;
 GRANT SELECT (
@@ -163,9 +168,11 @@ $$;
 DROP FUNCTION IF EXISTS auth_lookup_user_by_id(UUID);
 DROP FUNCTION IF EXISTS auth_lookup_user_by_tenant_id(UUID);
 
+GRANT CREATE ON SCHEMA public TO pgapp_auth_lookup;
 ALTER FUNCTION auth_lookup_user_by_phone(TEXT) OWNER TO pgapp_auth_lookup;
 ALTER FUNCTION auth_lookup_user_by_email(TEXT) OWNER TO pgapp_auth_lookup;
 ALTER FUNCTION auth_lookup_user_by_firebase_uid(TEXT) OWNER TO pgapp_auth_lookup;
+REVOKE CREATE ON SCHEMA public FROM pgapp_auth_lookup;
 
 REVOKE ALL ON FUNCTION auth_lookup_user_by_phone(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION auth_lookup_user_by_email(TEXT) FROM PUBLIC;
@@ -185,6 +192,11 @@ BEGIN
         ALTER ROLE pgapp_auth_writer NOLOGIN NOSUPERUSER BYPASSRLS NOCREATEDB NOCREATEROLE;
     END IF;
 END $$;
+
+-- PG 16/17 CREATEROLE grants ADMIN OPTION to the creator, not SET ROLE;
+-- SET TRUE enables ALTER FUNCTION ... OWNER TO without inheriting BYPASSRLS.
+GRANT pgapp_auth_writer TO CURRENT_USER
+    WITH SET TRUE, INHERIT FALSE;
 
 GRANT USAGE ON SCHEMA public TO pgapp_auth_writer;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO pgapp_auth_writer;
@@ -264,10 +276,12 @@ AS $$
     UPDATE public.users SET property_id = p_property_id WHERE id = p_user_id;
 $$;
 
+GRANT CREATE ON SCHEMA public TO pgapp_auth_writer;
 ALTER FUNCTION auth_create_user(TEXT, TEXT, TEXT, UUID, UUID, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, TIMESTAMPTZ, TEXT) OWNER TO pgapp_auth_writer;
 ALTER FUNCTION auth_touch_login(UUID) OWNER TO pgapp_auth_writer;
 ALTER FUNCTION auth_increment_token_version(UUID) OWNER TO pgapp_auth_writer;
 ALTER FUNCTION auth_set_user_property_id(UUID, UUID) OWNER TO pgapp_auth_writer;
+REVOKE CREATE ON SCHEMA public FROM pgapp_auth_writer;
 
 REVOKE ALL ON FUNCTION auth_create_user(TEXT, TEXT, TEXT, UUID, UUID, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, TIMESTAMPTZ, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION auth_touch_login(UUID) FROM PUBLIC;

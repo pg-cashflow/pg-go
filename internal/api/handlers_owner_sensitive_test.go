@@ -262,8 +262,8 @@ func TestOwnerSensitiveRoutes_T4a(t *testing.T) {
 		Role:       domain.RoleTenant,
 	}
 
-	ownerToken, _ := auth.IssueToken(jwtSecret, ownerUser)
-	tenantToken, _ := auth.IssueToken(jwtSecret, tenantUser)
+	ownerToken, _ := issueTestToken(jwtSecret, ownerUser)
+	tenantToken, _ := issueTestToken(jwtSecret, tenantUser)
 
 	userStore := &fakeOwnerUserStore{
 		users: map[uuid.UUID]*domain.User{

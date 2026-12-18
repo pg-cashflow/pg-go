@@ -11,7 +11,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/localization"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
@@ -78,7 +77,7 @@ func TestPreferencesEndpoints(t *testing.T) {
 		PropertyID:   &propID,
 		TokenVersion: 1,
 	}
-	token, err := auth.IssueToken(jwtSecret, user)
+	token, err := issueTestToken(jwtSecret, user)
 	if err != nil {
 		t.Fatalf("IssueToken: %v", err)
 	}

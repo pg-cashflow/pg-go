@@ -39,6 +39,16 @@ func registerAPIRoutes(r *gin.Engine, d Deps, h *Handlers, health gin.HandlerFun
 	api.POST("/auth/identities/link", append(sharedAuth, h.UserOrIPRateLimit(3.0/60, 3), h.LinkAuthIdentity)...)
 	api.POST("/auth/identities/merge", append(sharedAuth, h.UserOrIPRateLimit(3.0/60, 3), h.MergeAuthIdentity)...)
 
+	preMFAAuth := []gin.HandlerFunc{
+		auth.RequireAuthoritativeAuth(),
+		auth.RequirePreMFAAuthenticated(d.JWTSecret, d.AuthUserRepo),
+	}
+	api.GET("/auth/mfa/status", append(preMFAAuth, h.UserOrIPRateLimit(30.0/60, 10), h.MFAStatus)...)
+	api.POST("/auth/mfa/enroll", append(preMFAAuth, sameOrigin, h.UserOrIPRateLimit(5.0/60, 3), h.MFAEnrollBegin)...)
+	api.POST("/auth/mfa/enroll/confirm", append(preMFAAuth, sameOrigin, h.UserOrIPRateLimit(5.0/60, 5), h.MFAEnrollConfirm)...)
+	api.POST("/auth/mfa/verify", append(preMFAAuth, sameOrigin, h.UserOrIPRateLimit(5.0/60, 5), h.MFAVerify)...)
+	api.POST("/auth/mfa/recovery", append(preMFAAuth, sameOrigin, h.UserOrIPRateLimit(5.0/60, 5), h.MFARecovery)...)
+
 	pending := api.Group("/join", auth.RequirePendingJoin(d.JWTSecret, d.AuthUserRepo))
 	{
 		pending.GET("/me", h.JoinMe)

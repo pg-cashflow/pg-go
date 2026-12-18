@@ -12,7 +12,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/gamification"
 )
@@ -210,9 +209,9 @@ func TestAuthorizationMatrix(t *testing.T) {
 	tenantA := &domain.Tenant{ID: uuid.New(), PropertyID: propA, Status: domain.TenantStatusActive}
 
 	ownerID := uuid.New()
-	ownerToken, _ := auth.IssueToken(jwtSecret, &domain.User{ID: ownerID, Role: domain.RoleOwner, PropertyID: &propA})
-	managerAToken, _ := auth.IssueToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleManager, PropertyID: &propA})
-	tenantToken, _ := auth.IssueToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleTenant, TenantID: &tenantA.ID, PropertyID: &propA})
+	ownerToken, _ := issueTestToken(jwtSecret, &domain.User{ID: ownerID, Role: domain.RoleOwner, PropertyID: &propA})
+	managerAToken, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleManager, PropertyID: &propA})
+	tenantToken, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleTenant, TenantID: &tenantA.ID, PropertyID: &propA})
 
 	store := &mockGamificationStore{}
 	deps := Deps{
@@ -301,9 +300,9 @@ func TestGamificationCrossPropertyIDORGuards(t *testing.T) {
 	tenantA := &domain.Tenant{ID: uuid.New(), PropertyID: propA, Status: domain.TenantStatusActive}
 	tenantB := &domain.Tenant{ID: uuid.New(), PropertyID: propB, Status: domain.TenantStatusActive}
 
-	ownerTokenA, _ := auth.IssueToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propA})
-	managerTokenA, _ := auth.IssueToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleManager, PropertyID: &propA})
-	tenantTokenA, _ := auth.IssueToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleTenant, TenantID: &tenantA.ID, PropertyID: &propA})
+	ownerTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propA})
+	managerTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleManager, PropertyID: &propA})
+	tenantTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleTenant, TenantID: &tenantA.ID, PropertyID: &propA})
 
 	rewardB := domain.RewardsCatalogItem{
 		ID:         uuid.New(),
@@ -575,8 +574,8 @@ func TestOwnerRedemptions_ListAndFulfil(t *testing.T) {
 	propB := uuid.New()
 	tenantA := &domain.Tenant{ID: uuid.New(), PropertyID: propA, Status: domain.TenantStatusActive}
 
-	ownerTokenA, _ := auth.IssueToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propA})
-	ownerTokenB, _ := auth.IssueToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propB})
+	ownerTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propA})
+	ownerTokenB, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propB})
 
 	couponCode := "FOOD-TEST1234"
 	redPending := domain.Redemption{

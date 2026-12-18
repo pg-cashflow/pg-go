@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/search"
 )
@@ -22,7 +21,7 @@ func TestSearchRBAC_tenantScopedRepo(t *testing.T) {
 
 	tenantUser := &domain.User{ID: uuid.New(), Role: domain.RoleTenant, PropertyID: &propID, TenantID: &tenantID, TokenVersion: 1}
 	store := &stubSessionStore{user: tenantUser}
-	tenantToken, err := auth.IssueToken(jwtSecret, tenantUser)
+	tenantToken, err := issueTestToken(jwtSecret, tenantUser)
 	if err != nil {
 		t.Fatal(err)
 	}

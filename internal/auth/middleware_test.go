@@ -223,7 +223,7 @@ func TestRequireOwner_MatchingTokenVersionPasses(t *testing.T) {
 		PropertyID:   &propID,
 		TokenVersion: 1,
 	}
-	token, err := IssueAccessToken(secret, user)
+	token, err := IssuePrivilegedAccessToken(secret, user, nil)
 	if err != nil {
 		t.Fatalf("IssueAccessToken: %v", err)
 	}
@@ -384,7 +384,7 @@ func TestTokenVersionCache_HitAvoidsDBRoundTrip(t *testing.T) {
 		PropertyID:   &propID,
 		TokenVersion: 1,
 	}
-	token, err := IssueAccessToken(secret, user)
+	token, err := IssuePrivilegedAccessToken(secret, user, nil)
 	if err != nil {
 		t.Fatalf("IssueAccessToken: %v", err)
 	}
@@ -448,7 +448,7 @@ func TestTokenVersionCache_RevocationAfterInvalidation(t *testing.T) {
 		PropertyID:   &propID,
 		TokenVersion: 1,
 	}
-	token, err := IssueAccessToken(secret, user)
+	token, err := IssuePrivilegedAccessToken(secret, user, nil)
 	if err != nil {
 		t.Fatalf("IssueAccessToken: %v", err)
 	}
@@ -507,7 +507,7 @@ func TestFinancialMutations_BypassTokenVersionCache(t *testing.T) {
 		PropertyID:   &propID,
 		TokenVersion: 1,
 	}
-	token, err := IssueAccessToken(secret, user)
+	token, err := IssuePrivilegedAccessToken(secret, user, nil)
 	if err != nil {
 		t.Fatalf("IssueAccessToken: %v", err)
 	}
@@ -582,7 +582,7 @@ func TestRequireOwner_FamilyBoundSessionRevocation(t *testing.T) {
 		TokenVersion: 1,
 	}
 
-	token, err := IssueAccessTokenWithFamily(secret, user, &familyID)
+	token, err := IssuePrivilegedAccessToken(secret, user, &familyID)
 	if err != nil {
 		t.Fatalf("IssueAccessTokenWithFamily: %v", err)
 	}
@@ -691,7 +691,7 @@ func TestRequirePlatformOps(t *testing.T) {
 
 	t.Run("passes when role is platform_ops", func(t *testing.T) {
 		opsUser := &domain.User{ID: uuid.New(), Role: domain.RolePlatformOps, Phone: "+919999900002"}
-		token, _ := IssueAccessToken(secret, opsUser)
+		token, _ := IssuePrivilegedAccessToken(secret, opsUser, nil)
 		r := gin.New()
 		r.GET("/platform/payouts", RequirePlatformOps(secret, nil), func(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"ok": true})

@@ -12,7 +12,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/collector"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/finance"
@@ -61,7 +60,7 @@ func TestIDORMatrix_CrossPropertyAndCrossTenant(t *testing.T) {
 	userB := &domain.User{ID: userBID, Role: domain.RoleTenant, PropertyID: &propB, TenantID: &tenantBID, Phone: "+919000000007", TokenVersion: 1}
 
 	issue := func(u *domain.User) string {
-		tok, err := auth.IssueToken(jwtSecret, u)
+		tok, err := issueTestToken(jwtSecret, u)
 		if err != nil {
 			t.Fatalf("issue token for %s: %v", u.ID, err)
 		}

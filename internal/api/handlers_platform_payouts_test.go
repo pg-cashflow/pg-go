@@ -13,7 +13,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
@@ -212,7 +211,7 @@ func setupPlatformPayoutTest(t *testing.T, store *mockPlatformPayoutStore) (*gin
 		PayoutPlatformRepo: store,
 	}
 	r := NewRouter(deps)
-	token, err := auth.IssueAccessToken(secret, opsUser)
+	token, err := issueTestToken(secret, opsUser)
 	if err != nil {
 		t.Fatalf("issue access token: %v", err)
 	}
@@ -241,7 +240,7 @@ func TestPlatformPayouts_RBAC(t *testing.T) {
 	// 2. Role Owner -> 403
 	propID := uuid.New()
 	owner := &domain.User{ID: uuid.New(), Role: domain.RoleOwner, Phone: "+919000000001", PropertyID: &propID}
-	ownerTok, _ := auth.IssueAccessToken(secret, owner)
+	ownerTok, _ := issueTestToken(secret, owner)
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/platform/payouts/exceptions", nil)
 	req.Header.Set("Authorization", "Bearer "+ownerTok)
@@ -252,7 +251,7 @@ func TestPlatformPayouts_RBAC(t *testing.T) {
 
 	// 3. Role Manager -> 403
 	mgr := &domain.User{ID: uuid.New(), Role: domain.RoleManager, Phone: "+919000000002", PropertyID: &propID}
-	mgrTok, _ := auth.IssueAccessToken(secret, mgr)
+	mgrTok, _ := issueTestToken(secret, mgr)
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/platform/payouts/exceptions", nil)
 	req.Header.Set("Authorization", "Bearer "+mgrTok)
@@ -264,7 +263,7 @@ func TestPlatformPayouts_RBAC(t *testing.T) {
 	// 4. Role Tenant -> 403
 	tenantID := uuid.New()
 	tenant := &domain.User{ID: uuid.New(), Role: domain.RoleTenant, Phone: "+919000000003", PropertyID: &propID, TenantID: &tenantID}
-	tenantTok, _ := auth.IssueAccessToken(secret, tenant)
+	tenantTok, _ := issueTestToken(secret, tenant)
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/platform/payouts/exceptions", nil)
 	req.Header.Set("Authorization", "Bearer "+tenantTok)
@@ -275,7 +274,7 @@ func TestPlatformPayouts_RBAC(t *testing.T) {
 
 	// 5. Role PlatformOps -> 200
 	ops := &domain.User{ID: uuid.New(), Role: domain.RolePlatformOps, Phone: "+919000000004"}
-	opsTok, _ := auth.IssueAccessToken(secret, ops)
+	opsTok, _ := issueTestToken(secret, ops)
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/platform/payouts/exceptions", nil)
 	req.Header.Set("Authorization", "Bearer "+opsTok)
@@ -596,7 +595,7 @@ func TestPlatformPayoutReconciliationCase_MakerCheckerLifecycle(t *testing.T) {
 		Role:  domain.RolePlatformOps,
 		Phone: "+919876500000",
 	}
-	checkerToken, err := auth.IssueAccessToken("platform-ops-test-secret-32-chars-ok", checkerUser)
+	checkerToken, err := issueTestToken("platform-ops-test-secret-32-chars-ok", checkerUser)
 	if err != nil {
 		t.Fatalf("issue checker token: %v", err)
 	}
@@ -675,7 +674,7 @@ func TestPlatformPayoutReconciliationCase_RejectionFlow(t *testing.T) {
 		Role:  domain.RolePlatformOps,
 		Phone: "+919876500000",
 	}
-	checkerToken, _ := auth.IssueAccessToken("platform-ops-test-secret-32-chars-ok", checkerUser)
+	checkerToken, _ := issueTestToken("platform-ops-test-secret-32-chars-ok", checkerUser)
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/api/platform/payouts/reconcile-cases/"+caseID.String()+"/reject", bytes.NewReader(rb))
 	req.Header.Set("Authorization", "Bearer "+checkerToken)

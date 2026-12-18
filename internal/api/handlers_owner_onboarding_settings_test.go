@@ -11,7 +11,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/apierr"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
@@ -40,7 +39,7 @@ func TestOwnerPatchOnboardingSettings_InvalidJoinerBps(t *testing.T) {
 		},
 	})
 
-	tok, err := auth.IssueToken(secret, owner)
+	tok, err := issueTestToken(secret, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +79,7 @@ func TestManagerGetOnboardingSettings_OK(t *testing.T) {
 		OnboardingSettings: &stubOnboardingSettingsStore{},
 	})
 
-	tok, err := auth.IssueToken(secret, manager)
+	tok, err := issueTestToken(secret, manager)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +109,7 @@ func TestTenantGetOnboardingSettings_Forbidden(t *testing.T) {
 		AuthTenantRepo:     matrixTenantRepo{tenantID: tenantID, propertyID: propA},
 	})
 
-	tok, err := auth.IssueToken(secret, tenant)
+	tok, err := issueTestToken(secret, tenant)
 	if err != nil {
 		t.Fatal(err)
 	}

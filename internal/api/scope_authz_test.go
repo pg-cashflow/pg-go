@@ -10,7 +10,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/finance"
 )
@@ -114,7 +113,7 @@ func TestManagerRoutes_OwnerWithoutPropertyClaim_CannotReadForeignProperty(t *te
 	}
 	router := NewRouter(deps)
 
-	token, err := auth.IssueToken(secret, attacker)
+	token, err := issueTestToken(secret, attacker)
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}
@@ -161,7 +160,7 @@ func TestManagerRoutes_OwnerOfPropertyViaHeader_StillWorks(t *testing.T) {
 	}
 	router := NewRouter(deps)
 
-	token, err := auth.IssueToken(secret, owner)
+	token, err := issueTestToken(secret, owner)
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}

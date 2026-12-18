@@ -73,6 +73,15 @@ type AuthLogoutDetailService interface {
 	RevokeSessionWithDetails(ctx context.Context, plaintextToken string) (*auth.RevokedSession, error)
 }
 
+// MFAService is an optional extension of AuthService providing TOTP enrollment and verification.
+type MFAService interface {
+	GetMFAStatus(ctx context.Context, userID uuid.UUID, role domain.Role, familyID *uuid.UUID) (auth.MFAStatus, error)
+	BeginTOTPEnrollment(ctx context.Context, userID uuid.UUID, accountLabel string) (secret, otpauthURI string, err error)
+	ConfirmTOTPEnrollment(ctx context.Context, user *domain.User, familyID *uuid.UUID, code string) (recoveryCodes []string, accessToken string, err error)
+	VerifyTOTPAndElevate(ctx context.Context, user *domain.User, familyID *uuid.UUID, code string) (accessToken string, err error)
+	VerifyRecoveryCodeAndElevate(ctx context.Context, user *domain.User, familyID *uuid.UUID, recoveryCode string) (accessToken string, err error)
+}
+
 // AuthAuditStore persists append-only authentication security events.
 type AuthAuditStore interface {
 	Record(ctx context.Context, ev postgres.AuthAuditEvent) error

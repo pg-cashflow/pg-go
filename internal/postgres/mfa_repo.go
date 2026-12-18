@@ -1,0 +1,266 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
+)
+
+// TOTPState holds the persisted TOTP enrollment and lockout state for a user.
+type TOTPState struct {
+	UserID           uuid.UUID
+	SecretCiphertext []byte
+	Enabled          bool
+	EnrolledAt       *time.Time
+	LastUsedStep     int64
+	FailedAttempts   int
+	LockedUntil      *time.Time
+}
+
+// ErrMFAAlreadyEnrolled is returned when attempting to overwrite an already-enabled TOTP secret.
+var ErrMFAAlreadyEnrolled = errors.New("mfa: totp already enrolled")
+
+// MFARepo persists TOTP secrets, single-use recovery codes, replay steps, and session-family elevations.
+type MFARepo struct {
+	pool *pgxpool.Pool
+}
+
+// NewMFARepo creates a new MFARepo backed by pool.
+func NewMFARepo(pool *pgxpool.Pool) *MFARepo {
+	return &MFARepo{pool: pool}
+}
+
+func mfaCtx(ctx context.Context, userID uuid.UUID) context.Context {
+	return requestscope.WithUserID(ctx, userID)
+}
+
+// GetTOTP returns the TOTP state for userID, or pgx.ErrNoRows if not yet enrolled.
+func (r *MFARepo) GetTOTP(ctx context.Context, userID uuid.UUID) (*TOTPState, error) {
+	var st TOTPState
+	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT user_id, secret_ciphertext, enabled, enrolled_at, last_used_step, failed_attempts, locked_until
+			FROM user_mfa_totp
+			WHERE user_id = $1
+		`, userID).Scan(
+			&st.UserID,
+			&st.SecretCiphertext,
+			&st.Enabled,
+			&st.EnrolledAt,
+			&st.LastUsedStep,
+			&st.FailedAttempts,
+			&st.LockedUntil,
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+// UpsertPendingTOTP stores a pending (not yet enabled) encrypted TOTP secret for userID.
+func (r *MFARepo) UpsertPendingTOTP(ctx context.Context, userID uuid.UUID, secretCiphertext []byte) error {
+	return WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		var enabled bool
+		err := tx.QueryRow(ctx, `SELECT enabled FROM user_mfa_totp WHERE user_id = $1 FOR UPDATE`, userID).Scan(&enabled)
+		if err == nil {
+			if enabled {
+				return ErrMFAAlreadyEnrolled
+			}
+			_, err = tx.Exec(ctx, `
+				UPDATE user_mfa_totp
+				SET secret_ciphertext = $2, failed_attempts = 0, locked_until = NULL, updated_at = NOW()
+				WHERE user_id = $1
+			`, userID, secretCiphertext)
+			return err
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		_, err = tx.Exec(ctx, `
+			INSERT INTO user_mfa_totp (user_id, secret_ciphertext, enabled)
+			VALUES ($1, $2, false)
+		`, userID, secretCiphertext)
+		return err
+	})
+}
+
+// EnableTOTPAndReplaceRecoveryCodes marks TOTP enabled at step and stores hashed single-use recovery codes.
+func (r *MFARepo) EnableTOTPAndReplaceRecoveryCodes(ctx context.Context, userID uuid.UUID, step int64, codeHashes []string) error {
+	return WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE user_mfa_totp
+			SET enabled = true,
+			    enrolled_at = COALESCE(enrolled_at, NOW()),
+			    last_used_step = GREATEST(last_used_step, $2),
+			    failed_attempts = 0,
+			    locked_until = NULL,
+			    updated_at = NOW()
+			WHERE user_id = $1
+		`, userID, step)
+		if err != nil {
+			return fmt.Errorf("enable totp: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM user_mfa_recovery_codes WHERE user_id = $1`, userID); err != nil {
+			return fmt.Errorf("clear recovery codes: %w", err)
+		}
+		for _, h := range codeHashes {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO user_mfa_recovery_codes (user_id, code_hash)
+				VALUES ($1, $2)
+			`, userID, h); err != nil {
+				return fmt.Errorf("insert recovery code: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+// ConsumeTOTPStep atomically advances last_used_step if step > last_used_step, TOTP is enabled, and not locked.
+// This prevents TOTP replay across multiple API replicas.
+func (r *MFARepo) ConsumeTOTPStep(ctx context.Context, userID uuid.UUID, step int64) (bool, error) {
+	var consumed bool
+	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE user_mfa_totp
+			SET last_used_step = $2,
+			    failed_attempts = 0,
+			    locked_until = NULL,
+			    updated_at = NOW()
+			WHERE user_id = $1
+			  AND enabled = true
+			  AND last_used_step < $2
+			  AND (locked_until IS NULL OR locked_until <= NOW())
+		`, userID, step)
+		if err != nil {
+			return err
+		}
+		consumed = tag.RowsAffected() == 1
+		return nil
+	})
+	return consumed, err
+}
+
+// RecordFailedTOTPAttempt increments failed_attempts and applies a lockout when maxAttempts is reached.
+func (r *MFARepo) RecordFailedTOTPAttempt(ctx context.Context, userID uuid.UUID, maxAttempts int, lockDuration time.Duration) (*time.Time, error) {
+	var lockedUntil *time.Time
+	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			UPDATE user_mfa_totp
+			SET failed_attempts = CASE
+			        WHEN locked_until IS NOT NULL AND locked_until <= NOW() THEN 1
+			        ELSE failed_attempts + 1
+			    END,
+			    locked_until = CASE
+			        WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= NOW() THEN 1 ELSE failed_attempts + 1 END) >= $2
+			        THEN NOW() + ($3 * INTERVAL '1 second')
+			        ELSE locked_until
+			    END,
+			    updated_at = NOW()
+			WHERE user_id = $1
+			RETURNING locked_until
+		`, userID, maxAttempts, int64(lockDuration.Seconds())).Scan(&lockedUntil)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return lockedUntil, nil
+}
+
+// ConsumeRecoveryCode atomically marks a single-use recovery code as used.
+func (r *MFARepo) ConsumeRecoveryCode(ctx context.Context, userID uuid.UUID, codeHash string) (bool, error) {
+	var consumed bool
+	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE user_mfa_recovery_codes
+			SET used_at = NOW()
+			WHERE user_id = $1
+			  AND code_hash = $2
+			  AND used_at IS NULL
+		`, userID, codeHash)
+		if err != nil {
+			return err
+		}
+		consumed = tag.RowsAffected() == 1
+		return nil
+	})
+	return consumed, err
+}
+
+// ElevateSessionFamily persists MFA elevation for a refresh token family in PostgreSQL.
+func (r *MFARepo) ElevateSessionFamily(ctx context.Context, userID, familyID uuid.UUID, method string, expiresAt time.Time) error {
+	return WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO session_mfa_elevations (family_id, user_id, method, verified_at, expires_at)
+			VALUES ($1, $2, $3, NOW(), $4)
+			ON CONFLICT (family_id) DO UPDATE
+			SET method = EXCLUDED.method,
+			    verified_at = NOW(),
+			    expires_at = EXCLUDED.expires_at
+		`, familyID, userID, method, expiresAt)
+		return err
+	})
+}
+
+// IsFamilyMFAElevated returns true if familyID has an active, non-expired MFA elevation for userID.
+func (r *MFARepo) IsFamilyMFAElevated(ctx context.Context, userID, familyID uuid.UUID) (bool, error) {
+	var elevated bool
+	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM session_mfa_elevations
+				WHERE family_id = $1
+				  AND user_id = $2
+				  AND expires_at > NOW()
+			)
+		`, familyID, userID).Scan(&elevated)
+	})
+	return elevated, err
+}
+
+// RevokeFamilyElevation removes MFA elevation for a single session family.
+func (r *MFARepo) RevokeFamilyElevation(ctx context.Context, userID, familyID uuid.UUID) error {
+	return WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			DELETE FROM session_mfa_elevations
+			WHERE family_id = $1 AND user_id = $2
+		`, familyID, userID)
+		return err
+	})
+}
+
+// RevokeAllUserElevations removes all MFA elevations for userID.
+func (r *MFARepo) RevokeAllUserElevations(ctx context.Context, userID uuid.UUID) error {
+	return WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
+			DELETE FROM session_mfa_elevations
+			WHERE user_id = $1
+		`, userID)
+		return err
+	})
+}
+
+// IsFamilyMFAElevated satisfies auth.MFAElevationLookup on UserRepo for authoritative middleware checks.
+func (r *UserRepo) IsFamilyMFAElevated(ctx context.Context, userID, familyID uuid.UUID) (bool, error) {
+	var elevated bool
+	err := r.db.QueryRow(requestscope.WithUserID(ctx, userID), `
+		SELECT EXISTS (
+			SELECT 1
+			FROM session_mfa_elevations
+			WHERE family_id = $1
+			  AND user_id = $2
+			  AND expires_at > NOW()
+		)
+	`, familyID, userID).Scan(&elevated)
+	return elevated, err
+}

@@ -71,6 +71,10 @@ BEGIN
 END $$;
 
 -- ── 2. Constrain SECURITY DEFINER auth_writer functions ──────────────────────
+-- Migration 153 transferred ownership of these functions to pgapp_auth_writer
+-- with INHERIT FALSE; assume pgapp_auth_writer for CREATE OR REPLACE.
+GRANT CREATE ON SCHEMA public TO pgapp_auth_writer;
+SET LOCAL ROLE pgapp_auth_writer;
 
 CREATE OR REPLACE FUNCTION auth_create_user(
     p_phone         TEXT,
@@ -215,10 +219,8 @@ BEGIN
 END;
 $$;
 
-ALTER FUNCTION auth_create_user(TEXT, TEXT, TEXT, UUID, UUID, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, TIMESTAMPTZ, TEXT) OWNER TO pgapp_auth_writer;
-ALTER FUNCTION auth_touch_login(UUID) OWNER TO pgapp_auth_writer;
-ALTER FUNCTION auth_increment_token_version(UUID) OWNER TO pgapp_auth_writer;
-ALTER FUNCTION auth_set_user_property_id(UUID, UUID) OWNER TO pgapp_auth_writer;
+RESET ROLE;
+REVOKE CREATE ON SCHEMA public FROM pgapp_auth_writer;
 
 REVOKE ALL ON FUNCTION auth_create_user(TEXT, TEXT, TEXT, UUID, UUID, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, TIMESTAMPTZ, TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION auth_touch_login(UUID) FROM PUBLIC;

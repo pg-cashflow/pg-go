@@ -233,7 +233,7 @@ func TestManagerAuthoritativeAuth_DeactivatedManagerAndRevokedCapability(t *test
 		PropertyID:   &propID,
 		TokenVersion: 1,
 	}
-	tok, err := auth.IssueAccessToken(secret, mgr)
+	tok, err := issueTestToken(secret, mgr)
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}

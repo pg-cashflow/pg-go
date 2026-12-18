@@ -50,6 +50,10 @@ The full canonical registry of domain-qualified error codes is documented below:
 | `auth.endpointDisabled`         | 410         | Auth        | Legacy authentication endpoint is permanently retired                            |
 | `auth.identityMergeRequired`    | 409         | Auth        | Account already exists for email; explicit authenticated link/merge is required   |
 | `auth.identityAlreadyLinked`    | 409         | Auth        | Sign-in method is already linked to another account                               |
+| `auth.mfaRequired`              | 403         | Auth        | TOTP multi-factor verification required for privileged session                    |
+| `auth.mfaInvalid`               | 401         | Auth        | Invalid or replayed TOTP or recovery verification code                            |
+| `auth.mfaLocked`                | 429         | Auth        | Too many failed MFA verification attempts; temporarily locked                     |
+| `auth.mfaAlreadyEnrolled`       | 409         | Auth        | TOTP multi-factor authentication is already enrolled                              |
 | `join.invalidInvite`            | 404         | Join        | Invalid invite code                                                              |
 | `join.noPendingRequest`         | 404         | Join        | No pending join request found                                                    |
 | `join.notFound`                 | 404         | Join        | Join request not found                                                           |
@@ -989,6 +993,10 @@ Validation & error responses:
 | **Auth**        | `auth.endpointDisabled`         | 410         | Legacy authentication endpoint is permanently retired                                         |
 | **Auth**        | `auth.identityMergeRequired`    | 409         | Account already exists for email; explicit authenticated link/merge is required                |
 | **Auth**        | `auth.identityAlreadyLinked`    | 409         | Sign-in method is already linked to another account                                            |
+| **Auth**        | `auth.mfaRequired`              | 403         | TOTP multi-factor verification required for privileged session                                 |
+| **Auth**        | `auth.mfaInvalid`               | 401         | Invalid or replayed TOTP or recovery verification code                                         |
+| **Auth**        | `auth.mfaLocked`                | 429         | Too many failed MFA verification attempts; temporarily locked                                  |
+| **Auth**        | `auth.mfaAlreadyEnrolled`       | 409         | TOTP multi-factor authentication is already enrolled                                           |
 | **Join**        | `join.invalidInvite`            | 404         | Invite code not found for join request                                                        |
 | **Join**        | `join.noPendingRequest`         | 404         | No pending join request found for tenant                                                      |
 | **Join**        | `join.notFound`                 | 404         | Join request record not found                                                                 |

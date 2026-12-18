@@ -20,7 +20,19 @@ type Claims struct {
 	PropertyID   *uuid.UUID  `json:"property_id,omitempty"`
 	TokenVersion int         `json:"token_version"`
 	FamilyID     *uuid.UUID  `json:"family_id,omitempty"`
+	MFARequired  bool        `json:"mfa_required,omitempty"`
+	MFAVerified  bool        `json:"mfa_verified,omitempty"`
 	jwt.RegisteredClaims
+}
+
+// IsPrivilegedRole reports whether role requires mandatory TOTP step-up authentication.
+func IsPrivilegedRole(role domain.Role) bool {
+	switch role {
+	case domain.RoleOwner, domain.RoleManager, domain.RolePlatformOps:
+		return true
+	default:
+		return false
+	}
 }
 
 func tokenVersionOf(user *domain.User) int {
@@ -39,7 +51,7 @@ const (
 	RefreshTokenTTL = 30 * 24 * time.Hour
 )
 
-func issueTokenWithTTL(secret string, user *domain.User, ttl time.Duration, familyID ...*uuid.UUID) (string, error) {
+func issueTokenWithTTLAndMFA(secret string, user *domain.User, ttl time.Duration, mfaRequired, mfaVerified bool, familyID ...*uuid.UUID) (string, error) {
 	now := time.Now().UTC()
 	var famID *uuid.UUID
 	if len(familyID) > 0 {
@@ -52,6 +64,8 @@ func issueTokenWithTTL(secret string, user *domain.User, ttl time.Duration, fami
 		PropertyID:   user.PropertyID,
 		TokenVersion: tokenVersionOf(user),
 		FamilyID:     famID,
+		MFARequired:  mfaRequired,
+		MFAVerified:  mfaVerified,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        uuid.New().String(),
 			Subject:   user.ID.String(),
@@ -67,6 +81,22 @@ func issueTokenWithTTL(secret string, user *domain.User, ttl time.Duration, fami
 		return "", fmt.Errorf("sign token: %w", err)
 	}
 	return signed, nil
+}
+
+func issueTokenWithTTL(secret string, user *domain.User, ttl time.Duration, familyID ...*uuid.UUID) (string, error) {
+	return issueTokenWithTTLAndMFA(secret, user, ttl, false, false, familyID...)
+}
+
+// IssueRestrictedPreMFAAccessToken creates a restricted 15-minute access token for a privileged user
+// who has passed first-factor authentication but has not yet completed TOTP verification.
+func IssueRestrictedPreMFAAccessToken(secret string, user *domain.User, familyID *uuid.UUID) (string, error) {
+	return issueTokenWithTTLAndMFA(secret, user, AccessTokenTTL, true, false, familyID)
+}
+
+// IssuePrivilegedAccessToken creates a 15-minute access token for a privileged user whose session family
+// has completed TOTP (or recovery-code) MFA verification.
+func IssuePrivilegedAccessToken(secret string, user *domain.User, familyID *uuid.UUID) (string, error) {
+	return issueTokenWithTTLAndMFA(secret, user, AccessTokenTTL, false, true, familyID)
 }
 
 // IssueAccessToken creates a signed JWT with a 15-minute TTL.

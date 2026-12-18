@@ -208,19 +208,19 @@ func TestLiveMultiInstanceRevocation_Subprocess(t *testing.T) {
 	baseA, _ := startHelper("InstanceA")
 	baseB, _ := startHelper("InstanceB")
 
-	ownerTok, err := auth.IssueAccessTokenWithFamily(jwtSecret, &domain.User{
+	ownerTok, err := issueTestToken(jwtSecret, &domain.User{
 		ID: ownerID, Role: domain.RoleOwner, PropertyID: &propID, TokenVersion: 1,
 	}, &familyID)
 	if err != nil {
 		t.Fatalf("issue owner token: %v", err)
 	}
-	mgrTok, err := auth.IssueToken(jwtSecret, &domain.User{
+	mgrTok, err := issueTestToken(jwtSecret, &domain.User{
 		ID: mgrID, Role: domain.RoleManager, PropertyID: &propID, TokenVersion: 1,
 	})
 	if err != nil {
 		t.Fatalf("issue manager token: %v", err)
 	}
-	tenantTok, err := auth.IssueToken(jwtSecret, &domain.User{
+	tenantTok, err := issueTestToken(jwtSecret, &domain.User{
 		ID: tenantUserID, Role: domain.RoleTenant, PropertyID: &propID, TenantID: &tenantID, TokenVersion: 1,
 	})
 	if err != nil {

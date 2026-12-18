@@ -90,8 +90,12 @@ func classifyRoute(path string) (routeClass, bool) {
 	// Shared, role-agnostic routes. A pending-join token carries role=tenant, and
 	// CONTRACT.md grants these to "any authenticated role", so it is included.
 	case path == "/api/auth/revoke-sessions", path == "/api/auth/sessions", path == "/api/auth/sessions/:id",
-		path == "/api/auth/identities", path == "/api/auth/identities/link", path == "/api/auth/identities/merge":
+		path == "/api/auth/identities", path == "/api/auth/identities/link", path == "/api/auth/identities/merge",
+		path == "/api/auth/mfa/status":
 		return routeClass{allowed: allow(callerOwner, callerManager, callerTenant, callerPendingJoin, callerPlatformOps)}, true
+	case path == "/api/auth/mfa/enroll", path == "/api/auth/mfa/enroll/confirm",
+		path == "/api/auth/mfa/verify", path == "/api/auth/mfa/recovery":
+		return routeClass{allowed: allow(callerOwner, callerManager, callerPlatformOps)}, true
 	case path == "/api/join/me", path == "/api/join",
 		path == "/api/join/waitlist", path == "/api/join/waitlist/accept":
 		return routeClass{allowed: allow(callerPendingJoin)}, true
@@ -155,7 +159,13 @@ func newMatrixFixture(t *testing.T) *matrixFixture {
 		callerPendingJoin: f.pendingUser,
 		callerPlatformOps: f.platformOpsUser,
 	} {
-		tok, err := auth.IssueToken(f.secret, u)
+		var tok string
+		var err error
+		if auth.IsPrivilegedRole(u.Role) {
+			tok, err = auth.IssuePrivilegedAccessToken(f.secret, u, nil)
+		} else {
+			tok, err = auth.IssueToken(f.secret, u)
+		}
 		if err != nil {
 			t.Fatalf("issue %s token: %v", caller, err)
 		}

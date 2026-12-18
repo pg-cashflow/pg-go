@@ -49,7 +49,7 @@ func TestOwnerCreateManager_PhoneNormalization(t *testing.T) {
 	jwtSecret := "test-secret-key-with-sufficient-length-32"
 	propID := uuid.New()
 
-	ownerToken, err := auth.IssueToken(jwtSecret, &domain.User{
+	ownerToken, err := issueTestToken(jwtSecret, &domain.User{
 		ID:         uuid.New(),
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
@@ -198,7 +198,7 @@ func TestOwnerCreateManager_CapabilityGrantFailure(t *testing.T) {
 	jwtSecret := "test-secret-key-with-sufficient-length-32"
 	propID := uuid.New()
 
-	ownerToken, err := auth.IssueToken(jwtSecret, &domain.User{
+	ownerToken, err := issueTestToken(jwtSecret, &domain.User{
 		ID:         uuid.New(),
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
@@ -242,7 +242,7 @@ func TestOwnerCreateManager_RoleAndPropertyProtection(t *testing.T) {
 	propID := uuid.New()
 	otherPropID := uuid.New()
 
-	ownerToken, err := auth.IssueToken(jwtSecret, &domain.User{
+	ownerToken, err := issueTestToken(jwtSecret, &domain.User{
 		ID:         uuid.New(),
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,

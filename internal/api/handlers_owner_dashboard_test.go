@@ -182,7 +182,7 @@ func TestOwnerOccupancy_ComputesCorrectMetrics(t *testing.T) {
 		PropertyID: &propID,
 		Role:       domain.RoleOwner,
 	}
-	token, err := auth.IssueToken(jwtSecret, ownerUser)
+	token, err := issueTestToken(jwtSecret, ownerUser)
 	if err != nil {
 		t.Fatalf("IssueToken failed: %v", err)
 	}
@@ -260,7 +260,7 @@ func TestOwnerOccupancy_FailsClosedOnStoreError(t *testing.T) {
 		PropertyID: &propID,
 		Role:       domain.RoleOwner,
 	}
-	token, err := auth.IssueToken(jwtSecret, ownerUser)
+	token, err := issueTestToken(jwtSecret, ownerUser)
 	if err != nil {
 		t.Fatalf("IssueToken failed: %v", err)
 	}
@@ -297,7 +297,7 @@ func TestOwnerOccupancy_FloorWiseAndVacantRoomsTieOut(t *testing.T) {
 		PropertyID: &propID,
 		Role:       domain.RoleOwner,
 	}
-	token, err := auth.IssueToken(jwtSecret, ownerUser)
+	token, err := issueTestToken(jwtSecret, ownerUser)
 	if err != nil {
 		t.Fatalf("IssueToken failed: %v", err)
 	}
@@ -461,7 +461,7 @@ func TestBulkMarkCashPaid_PreviewFiltersEligible(t *testing.T) {
 	userID := uuid.New()
 
 	ownerUser := &domain.User{ID: userID, PropertyID: &propID, Role: domain.RoleOwner}
-	token, _ := auth.IssueToken(jwtSecret, ownerUser)
+	token, _ := issueTestToken(jwtSecret, ownerUser)
 
 	due1 := uuid.New()
 	due2 := uuid.New()
@@ -532,7 +532,7 @@ func TestBulkMarkCashPaid_ConfirmRejectsMismatchedTotal(t *testing.T) {
 	userID := uuid.New()
 
 	ownerUser := &domain.User{ID: userID, PropertyID: &propID, Role: domain.RoleOwner}
-	token, _ := auth.IssueToken(jwtSecret, ownerUser)
+	token, _ := issueTestToken(jwtSecret, ownerUser)
 
 	dueID := uuid.New()
 	dues := map[uuid.UUID]*domain.Due{
@@ -573,7 +573,7 @@ func TestBulkMarkCashPaid_ConfirmAppliesPayments(t *testing.T) {
 	userID := uuid.New()
 
 	ownerUser := &domain.User{ID: userID, PropertyID: &propID, Role: domain.RoleOwner}
-	token, _ := auth.IssueToken(jwtSecret, ownerUser)
+	token, _ := issueTestToken(jwtSecret, ownerUser)
 
 	due1 := uuid.New()
 	due2 := uuid.New()
@@ -701,7 +701,7 @@ func TestOwnerCalendar_TokenAndFeedGeneration(t *testing.T) {
 	userID := uuid.New()
 
 	ownerUser := &domain.User{ID: userID, PropertyID: &propID, Role: domain.RoleOwner}
-	token, _ := auth.IssueToken(jwtSecret, ownerUser)
+	token, _ := issueTestToken(jwtSecret, ownerUser)
 
 	dueID1 := uuid.New()
 	dueID2 := uuid.New()
@@ -936,7 +936,7 @@ func TestOwnerPropertySettings_GetAndPatch(t *testing.T) {
 		PropertyID: &propID,
 		Role:       domain.RoleOwner,
 	}
-	token, err := auth.IssueToken(jwtSecret, ownerUser)
+	token, err := issueTestToken(jwtSecret, ownerUser)
 	if err != nil {
 		t.Fatalf("IssueToken failed: %v", err)
 	}
@@ -1035,7 +1035,7 @@ func TestOwnerUpdatePropertySettings_AuditAndKYCProtection(t *testing.T) {
 	jwtSecret := "test-secret-key-32-bytes-long!!"
 	ownerID := uuid.New()
 	ownerUser := &domain.User{ID: ownerID, PropertyID: &propID, Role: domain.RoleOwner}
-	token, _ := auth.IssueToken(jwtSecret, ownerUser)
+	token, _ := issueTestToken(jwtSecret, ownerUser)
 
 	propStore := &dashboardPropStore{
 		props: map[uuid.UUID]*domain.Property{
@@ -1106,7 +1106,7 @@ func TestOwnerPaymentModeAndCashfreeReadiness(t *testing.T) {
 	jwtSecret := "test-secret-key-32-bytes-long!!"
 	ownerID := uuid.New()
 	ownerUser := &domain.User{ID: ownerID, PropertyID: &propID, Role: domain.RoleOwner}
-	token, _ := auth.IssueToken(jwtSecret, ownerUser)
+	token, _ := issueTestToken(jwtSecret, ownerUser)
 
 	propStore := &dashboardPropStore{
 		props: map[uuid.UUID]*domain.Property{
@@ -1264,7 +1264,7 @@ func TestOwnerUpdatePropertyPaymentMode_RequiresPropertyOwnersMembership(t *test
 
 	// 1. Revoked owner holding a JWT with claims.PropertyID == propID, bypassing ResolveOwnerPropertyScope
 	// via X-Property-ID=otherOwnedPropID, must still be rejected (403) on PATCH /properties/:propID/payment-mode.
-	revokedToken, _ := auth.IssueToken(jwtSecret, &domain.User{
+	revokedToken, _ := issueTestToken(jwtSecret, &domain.User{
 		ID:         revokedOwnerID,
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
@@ -1280,7 +1280,7 @@ func TestOwnerUpdatePropertyPaymentMode_RequiresPropertyOwnersMembership(t *test
 	}
 
 	// 2. Active property_owners member succeeds (200).
-	validToken, _ := auth.IssueToken(jwtSecret, &domain.User{
+	validToken, _ := issueTestToken(jwtSecret, &domain.User{
 		ID:         validOwnerID,
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
@@ -1340,7 +1340,7 @@ func TestOwnerUpdatePropertyPaymentMode_MissingIsOwnerCapabilityFailsClosed(t *t
 		CashfreeEnv: "sandbox",
 	})
 
-	token, _ := auth.IssueToken(jwtSecret, &domain.User{
+	token, _ := issueTestToken(jwtSecret, &domain.User{
 		ID:         ownerID,
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
@@ -1372,7 +1372,7 @@ func TestOwnerDashboardSummaryAndMonthlyCashFlow(t *testing.T) {
 	jwtSecret := "test-secret-key-32-bytes-long!!"
 	ownerID := uuid.New()
 	ownerUser := &domain.User{ID: ownerID, PropertyID: &propID, Role: domain.RoleOwner}
-	token, _ := auth.IssueToken(jwtSecret, ownerUser)
+	token, _ := issueTestToken(jwtSecret, ownerUser)
 
 	propStore := &dashboardPropStore{
 		props: map[uuid.UUID]*domain.Property{
@@ -1468,7 +1468,7 @@ func TestOwnerDashboard_InternalErrorsAreNotEchoed(t *testing.T) {
 		PropertyID: &propID,
 		Role:       domain.RoleOwner,
 	}
-	token, err := auth.IssueToken(jwtSecret, ownerUser)
+	token, err := issueTestToken(jwtSecret, ownerUser)
 	if err != nil {
 		t.Fatalf("IssueToken failed: %v", err)
 	}
@@ -1572,7 +1572,7 @@ func TestOwnerDashboard_PaymentQuarantineVisibility(t *testing.T) {
 		PropertyID: &propID,
 		Role:       domain.RoleOwner,
 	}
-	token, err := auth.IssueToken(jwtSecret, ownerUser)
+	token, err := issueTestToken(jwtSecret, ownerUser)
 	if err != nil {
 		t.Fatalf("IssueToken failed: %v", err)
 	}

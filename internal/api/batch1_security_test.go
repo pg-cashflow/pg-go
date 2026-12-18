@@ -220,8 +220,8 @@ func TestBatch1_C1003_WorkerHealthRedactsLastErrorPublicly(t *testing.T) {
 			ownerUser.ID: ownerUser,
 		},
 	}
-	platTok, _ := auth.IssueAccessToken(jwtSecret, platUser)
-	ownerTok, _ := auth.IssueAccessToken(jwtSecret, ownerUser)
+	platTok, _ := issueTestToken(jwtSecret, platUser)
+	ownerTok, _ := issueTestToken(jwtSecret, ownerUser)
 
 	reporter := &batch1WorkerHealthStub{
 		workers: map[string]WorkerStatus{

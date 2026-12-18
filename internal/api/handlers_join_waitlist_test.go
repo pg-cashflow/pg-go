@@ -11,7 +11,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/apierr"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 	"github.com/pg-cashflow/pg-go/internal/waitlist"
@@ -79,7 +78,7 @@ func TestJoinWaitlist_Disabled_Returns422(t *testing.T) {
 		Waitlist:     stubWaitlistSvc{},
 	})
 
-	tok, err := auth.IssueToken(secret, pending)
+	tok, err := issueTestToken(secret, pending)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +119,7 @@ func TestJoinWaitlist_ForeignRoom_Returns404(t *testing.T) {
 		Waitlist:     stubWaitlistCrossProperty{},
 	})
 
-	tok, err := auth.IssueToken(secret, pending)
+	tok, err := issueTestToken(secret, pending)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +151,7 @@ func TestJoinWaitlist_RoomOpen_Returns409(t *testing.T) {
 		Waitlist:     stubWaitlistRoomOpen{},
 	})
 
-	tok, err := auth.IssueToken(secret, pending)
+	tok, err := issueTestToken(secret, pending)
 	if err != nil {
 		t.Fatal(err)
 	}

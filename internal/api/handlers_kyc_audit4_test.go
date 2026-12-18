@@ -66,7 +66,7 @@ func TestOwnerKYCEvidence_LogsAuthenticatedOwnerActor(t *testing.T) {
 	r.GET("/api/owner/tenants/:id/kyc/photo", auth.RequireOwner(jwtSecret, nil), h.ResolveOwnerPropertyScope(), h.OwnerTenantKYCPhoto)
 	r.GET("/api/owner/kyc/:id/document", auth.RequireOwner(jwtSecret, nil), h.ResolveOwnerPropertyScope(), h.OwnerKYCDocument)
 
-	ownerTok, err := auth.IssueAccessToken(jwtSecret, &domain.User{
+	ownerTok, err := issueTestToken(jwtSecret, &domain.User{
 		ID:           ownerID,
 		Role:         domain.RoleOwner,
 		PropertyID:   &propID,

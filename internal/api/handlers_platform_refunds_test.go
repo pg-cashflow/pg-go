@@ -11,7 +11,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
@@ -69,7 +68,7 @@ func setupPlatformRefundTestRouter(t *testing.T, svc PlatformRefundRecoveryServi
 		Role:  domain.RolePlatformOps,
 		Phone: "+919000000099",
 	}
-	tok, err := auth.IssueAccessToken(secret, ops)
+	tok, err := issueTestToken(secret, ops)
 	if err != nil {
 		t.Fatalf("issue access token: %v", err)
 	}
@@ -104,7 +103,7 @@ func TestPlatformRefunds_RBAC(t *testing.T) {
 			w := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/api/platform/refunds/dead-letters", nil)
 			if tc.user != nil {
-				tok, err := auth.IssueAccessToken(secret, tc.user)
+				tok, err := issueTestToken(secret, tc.user)
 				if err != nil {
 					t.Fatalf("issue token: %v", err)
 				}

@@ -11,7 +11,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/magiclink"
 )
@@ -218,7 +217,7 @@ func TestAuthoritativeAuthWiredOnSensitiveRoutes_F2(t *testing.T) {
 		MagicLink:    &stubRouterMagicLink{},
 	})
 
-	tok, err := auth.IssueAccessToken(secret, user)
+	tok, err := issueTestToken(secret, user)
 	if err != nil {
 		t.Fatalf("IssueAccessToken: %v", err)
 	}
@@ -336,11 +335,11 @@ func TestTenantDigiLockerStatus_RateLimitAndIsolation(t *testing.T) {
 		MagicLink: &stubRouterMagicLink{},
 	})
 
-	tokA, err := auth.IssueAccessToken(secret, userA)
+	tokA, err := issueTestToken(secret, userA)
 	if err != nil {
 		t.Fatalf("IssueAccessToken A: %v", err)
 	}
-	tokB, err := auth.IssueAccessToken(secret, userB)
+	tokB, err := issueTestToken(secret, userB)
 	if err != nil {
 		t.Fatalf("IssueAccessToken B: %v", err)
 	}

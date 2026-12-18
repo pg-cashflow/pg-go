@@ -12,7 +12,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/finance"
 	"github.com/pg-cashflow/pg-go/internal/gamification"
@@ -169,10 +168,10 @@ func TestUnreferencedRoutesOutcome(t *testing.T) {
 		TokenVersion: 1,
 	}
 
-	ownerToken, _ := auth.IssueToken(jwtSecret, ownerUser)
-	managerToken, _ := auth.IssueToken(jwtSecret, managerUser)
-	tenantToken, _ := auth.IssueToken(jwtSecret, tenantUser)
-	pendingTenantToken, _ := auth.IssueToken(jwtSecret, pendingTenantUser)
+	ownerToken, _ := issueTestToken(jwtSecret, ownerUser)
+	managerToken, _ := issueTestToken(jwtSecret, managerUser)
+	tenantToken, _ := issueTestToken(jwtSecret, tenantUser)
+	pendingTenantToken, _ := issueTestToken(jwtSecret, pendingTenantUser)
 
 	finStore := finance.NewMemoryStore()
 	finSvc := finance.NewService(finStore, nil)

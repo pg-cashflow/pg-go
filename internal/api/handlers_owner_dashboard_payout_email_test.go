@@ -10,7 +10,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
@@ -56,7 +55,7 @@ func TestOwnerDashboardSummary_PayoutEmailMissing(t *testing.T) {
 		propID := uuid.New()
 		ownerID := uuid.New()
 		ownerUser := &domain.User{ID: ownerID, PropertyID: &propID, Role: domain.RoleOwner, Email: ownerEmail}
-		token, err := auth.IssueToken(jwtSecret, ownerUser)
+		token, err := issueTestToken(jwtSecret, ownerUser)
 		if err != nil {
 			t.Fatalf("issue token: %v", err)
 		}

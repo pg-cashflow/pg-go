@@ -11,7 +11,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/apierr"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 	"github.com/pg-cashflow/pg-go/internal/slotinvite"
@@ -64,7 +63,7 @@ func TestOwnerRevokeSlotInvite_CrossPropertyIDOR(t *testing.T) {
 		},
 	})
 
-	tok, err := auth.IssueToken(secret, owner)
+	tok, err := issueTestToken(secret, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +104,7 @@ func TestManagerCreateSlotInvite_RequiresCapability(t *testing.T) {
 		CapabilityStore: &stubCapabilityStore{active: map[string]bool{}},
 	})
 
-	tok, err := auth.IssueToken(secret, manager)
+	tok, err := issueTestToken(secret, manager)
 	if err != nil {
 		t.Fatal(err)
 	}

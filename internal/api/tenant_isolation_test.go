@@ -13,7 +13,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/collector"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
@@ -211,11 +210,11 @@ func TestSamePropertyTenantIsolation(t *testing.T) {
 		MajorityDate: &pastAdult,
 	}
 
-	tokenA, err := auth.IssueToken(jwtSecret, userA)
+	tokenA, err := issueTestToken(jwtSecret, userA)
 	if err != nil {
 		t.Fatalf("issue token A: %v", err)
 	}
-	tokenB, err := auth.IssueToken(jwtSecret, userB)
+	tokenB, err := issueTestToken(jwtSecret, userB)
 	if err != nil {
 		t.Fatalf("issue token B: %v", err)
 	}

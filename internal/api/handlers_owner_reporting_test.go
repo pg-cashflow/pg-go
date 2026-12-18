@@ -13,7 +13,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/api"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/finance"
 	"github.com/pg-cashflow/pg-go/internal/intelligence"
@@ -90,8 +89,8 @@ func TestOwnerReportingRoutes_T4b(t *testing.T) {
 
 	ownerA := &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propA, Phone: "+919876500001"}
 	ownerB := &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propB, Phone: "+919876500002"}
-	tokenA, _ := auth.IssueToken(jwtSecret, ownerA)
-	tokenB, _ := auth.IssueToken(jwtSecret, ownerB)
+	tokenA, _ := issueTestToken(jwtSecret, ownerA)
+	tokenB, _ := issueTestToken(jwtSecret, ownerB)
 
 	memStore := finance.NewMemoryStore()
 	finSvc := finance.NewService(memStore, nil)

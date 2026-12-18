@@ -1,0 +1,92 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+func validStagingConfig() *Config {
+	return &Config{
+		AppEnv:              "staging",
+		DatabaseURL:         "postgres://user:pass@localhost:5432/pg_test?sslmode=disable",
+		JWTSecret:           strings.Repeat("a", 32),
+		OTPHMACSecret:       strings.Repeat("b", 32),
+		MagicLinkHMACSecret: strings.Repeat("c", 32),
+		RefreshGraceKey:     strings.Repeat("d", 32),
+		TOTPEncryptionKey:   strings.Repeat("e", 32),
+		FrontendURL:         "https://staging.example.com",
+		CORSAllowedOrigins:  []string{"https://staging.example.com"},
+		TrustedProxies:      []string{"127.0.0.1/32"},
+		AuthAPIReplicaCount: 2,
+		AuthCacheMode:       "disabled",
+	}
+}
+
+func TestValidate_StagingHardening(t *testing.T) {
+	t.Run("valid staging multi-replica config passes", func(t *testing.T) {
+		if err := validStagingConfig().ValidateForRealDeployment(); err != nil {
+			t.Fatalf("expected valid staging config to pass, got: %v", err)
+		}
+	})
+
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{
+			name:   "missing PUBLIC_APP_URL",
+			mutate: func(c *Config) { c.FrontendURL = "" },
+			want:   "PUBLIC_APP_URL (or FRONTEND_URL) is required in staging",
+		},
+		{
+			name:   "http PUBLIC_APP_URL rejected",
+			mutate: func(c *Config) { c.FrontendURL = "http://staging.example.com"; c.CORSAllowedOrigins = []string{"http://staging.example.com"} },
+			want:   "must be a valid absolute HTTPS URL in staging",
+		},
+		{
+			name:   "wildcard CORS rejected",
+			mutate: func(c *Config) { c.CORSAllowedOrigins = []string{"*"} },
+			want:   "must not contain wildcard '*'",
+		},
+		{
+			name:   "split-origin CORS rejected",
+			mutate: func(c *Config) { c.CORSAllowedOrigins = []string{"https://other.example.com"} },
+			want:   "CORS_ALLOWED_ORIGINS is restricted in staging",
+		},
+		{
+			name:   "missing AUTH_API_REPLICA_COUNT rejected",
+			mutate: func(c *Config) { c.AuthAPIReplicaCount = 0 },
+			want:   "AUTH_API_REPLICA_COUNT is required in staging",
+		},
+		{
+			name:   "missing AUTH_CACHE_MODE rejected",
+			mutate: func(c *Config) { c.AuthCacheMode = "" },
+			want:   "AUTH_CACHE_MODE is required in staging",
+		},
+		{
+			name:   "multi-replica with local cache rejected",
+			mutate: func(c *Config) { c.AuthAPIReplicaCount = 2; c.AuthCacheMode = "local" },
+			want:   "AUTH_CACHE_MODE=local is disallowed when AUTH_API_REPLICA_COUNT=2",
+		},
+		{
+			name:   "missing TRUSTED_PROXIES rejected",
+			mutate: func(c *Config) { c.TrustedProxies = nil },
+			want:   "TRUSTED_PROXIES must be explicitly configured in staging",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validStagingConfig()
+			tc.mutate(cfg)
+			err := cfg.ValidateForRealDeployment()
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got: %v", tc.want, err)
+			}
+		})
+	}
+}

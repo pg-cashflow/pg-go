@@ -11,7 +11,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/finance"
 	"github.com/pg-cashflow/pg-go/internal/payment"
@@ -61,7 +60,7 @@ func TestOwnerFinancialStatementsAndReopenEndpoints(t *testing.T) {
 
 	propID := uuid.New()
 	ownerID := uuid.New()
-	ownerToken, _ := auth.IssueToken(jwtSecret, &domain.User{
+	ownerToken, _ := issueTestToken(jwtSecret, &domain.User{
 		ID:         ownerID,
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,

@@ -91,6 +91,8 @@ type Service struct {
 	refreshRepo    RefreshTokenRepository
 	inviteResolver InviteCodeResolver
 	phoneLimiter   PhoneLimiter
+	mfaRepo        MFARepository
+	mfaKey         []byte
 	otpSecret             string
 	jwtSecret             string
 	refreshGraceKey       string
@@ -599,7 +601,13 @@ func (s *Service) finishLogin(ctx context.Context, user *domain.User) (string, *
 	now := time.Now().UTC()
 	user.LastLoginAt = &now
 
-	token, err := IssueAccessToken(s.jwtSecret, user)
+	var token string
+	var err error
+	if IsPrivilegedRole(user.Role) {
+		token, err = IssueRestrictedPreMFAAccessToken(s.jwtSecret, user, nil)
+	} else {
+		token, err = IssueAccessToken(s.jwtSecret, user)
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -870,7 +878,11 @@ func (s *Service) IssueSessionWithClient(ctx context.Context, user *domain.User,
 		return "", "", ErrAccessRevoked
 	}
 	familyID := uuid.New()
-	accessToken, err = IssueAccessTokenWithFamily(s.jwtSecret, user, &familyID)
+	if IsPrivilegedRole(user.Role) {
+		accessToken, err = IssueRestrictedPreMFAAccessToken(s.jwtSecret, user, &familyID)
+	} else {
+		accessToken, err = IssueAccessTokenWithFamily(s.jwtSecret, user, &familyID)
+	}
 	if err != nil {
 		return "", "", fmt.Errorf("issue access token: %w", err)
 	}
@@ -1128,7 +1140,7 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 					}
 				}
 			}
-			accessToken, aerr := IssueAccessTokenWithFamily(s.jwtSecret, user, &rotatedRT.FamilyID)
+			accessToken, aerr := s.issueSessionAccessToken(ctx, user, &rotatedRT.FamilyID)
 			if aerr != nil {
 				return "", "", nil, fmt.Errorf("grace-window issue access token: %w", aerr)
 			}
@@ -1177,7 +1189,7 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 		}
 	}
 
-	newAccessToken, err = IssueAccessTokenWithFamily(s.jwtSecret, user, &rotatedRT.FamilyID)
+	newAccessToken, err = s.issueSessionAccessToken(ctx, user, &rotatedRT.FamilyID)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("issue new access token: %w", err)
 	}
@@ -1318,6 +1330,9 @@ func (s *Service) RevokeDeviceSession(ctx context.Context, userID, familyID uuid
 			}
 			return err
 		}
+	}
+	if s.mfaRepo != nil {
+		_ = s.mfaRepo.RevokeFamilyElevation(ctx, userID, familyID)
 	}
 	InvalidateFamily(familyID)
 	return nil

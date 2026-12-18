@@ -62,7 +62,7 @@ func TestRevokeOtherSessionsPreservesCallerJWT(t *testing.T) {
 		PropertyID:   &propID,
 		TokenVersion: 1,
 	}
-	token, err := auth.IssueToken(jwtSecret, user)
+	token, err := issueTestToken(jwtSecret, user)
 	if err != nil {
 		t.Fatalf("IssueToken: %v", err)
 	}

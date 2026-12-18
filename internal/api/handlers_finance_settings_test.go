@@ -10,7 +10,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/apierr"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/events"
 	"github.com/pg-cashflow/pg-go/internal/finance"
@@ -53,7 +52,7 @@ func setupFinanceRouter(t *testing.T) (*gin.Engine, *domain.User, string, uuid.U
 		Finance:        finSvc,
 	})
 
-	token, err := auth.IssueToken(secret, ownerUser)
+	token, err := issueTestToken(secret, ownerUser)
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}

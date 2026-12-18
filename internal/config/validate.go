@@ -205,26 +205,40 @@ func (c *Config) ValidateForRealDeployment() error {
 		errs = append(errs, fmt.Sprintf("METRICS_ALLOW_OPEN=true is forbidden in %s", c.AppEnv))
 	}
 
-	// --- Frontend / Public App URL validation (Finding 5) ---
+	// --- Frontend / Public App URL validation (Finding 5, C2-AUTH-04) ---
+	isDeployedEnv := c.AppEnv == "production" || c.AppEnv == "staging"
 	frontendURL := strings.TrimSpace(c.FrontendURL)
-	if c.AppEnv == "production" {
+	if isDeployedEnv {
 		if frontendURL == "" {
-			errs = append(errs, "PUBLIC_APP_URL (or FRONTEND_URL) is required in production")
+			errs = append(errs, fmt.Sprintf("PUBLIC_APP_URL (or FRONTEND_URL) is required in %s", c.AppEnv))
 		} else {
 			u, err := url.Parse(frontendURL)
 			if err != nil || u.Scheme != "https" || u.Host == "" {
-				errs = append(errs, fmt.Sprintf("PUBLIC_APP_URL (or FRONTEND_URL) must be a valid absolute HTTPS URL in production (got %q)", c.FrontendURL))
+				errs = append(errs, fmt.Sprintf("PUBLIC_APP_URL (or FRONTEND_URL) must be a valid absolute HTTPS URL in %s (got %q)", c.AppEnv, c.FrontendURL))
 			} else if u.User != nil || u.Fragment != "" || strings.Contains(frontendURL, "#") {
-				errs = append(errs, fmt.Sprintf("PUBLIC_APP_URL (or FRONTEND_URL) must not contain credentials or a fragment in production (got %q)", c.FrontendURL))
+				errs = append(errs, fmt.Sprintf("PUBLIC_APP_URL (or FRONTEND_URL) must not contain credentials or a fragment in %s (got %q)", c.AppEnv, c.FrontendURL))
 			}
 		}
-		// In production, split-origin deployment is prohibited because SameSite=Strict cookies
-		// and state-changing same-origin checks require a single HTTPS origin for API and embedded PWA.
+		// In production and staging, split-origin deployment and wildcard CORS are prohibited because
+		// SameSite=Strict cookies and state-changing same-origin checks require a single HTTPS origin.
+		nonEmptyOrigins := 0
 		for _, origin := range c.CORSAllowedOrigins {
 			trimmed := strings.TrimSpace(origin)
-			if trimmed != "" && trimmed != frontendURL {
-				errs = append(errs, fmt.Sprintf("CORS_ALLOWED_ORIGINS is restricted in production: origin %q does not match PUBLIC_APP_URL %q (single-origin deployment required)", trimmed, frontendURL))
+			if trimmed == "" {
+				continue
 			}
+			nonEmptyOrigins++
+			if trimmed == "*" {
+				errs = append(errs, fmt.Sprintf("CORS_ALLOWED_ORIGINS must not contain wildcard '*' in %s", c.AppEnv))
+			} else if trimmed != frontendURL {
+				errs = append(errs, fmt.Sprintf("CORS_ALLOWED_ORIGINS is restricted in %s: origin %q does not match PUBLIC_APP_URL %q (single-origin deployment required)", c.AppEnv, trimmed, frontendURL))
+			}
+		}
+		if nonEmptyOrigins > 1 {
+			errs = append(errs, fmt.Sprintf("CORS_ALLOWED_ORIGINS must contain at most one approved origin in %s (got %d)", c.AppEnv, nonEmptyOrigins))
+		}
+		if c.AppEnv == "staging" && len(c.TrustedProxies) == 0 {
+			errs = append(errs, "TRUSTED_PROXIES must be explicitly configured in staging")
 		}
 	} else if frontendURL != "" {
 		u, err := url.Parse(frontendURL)
@@ -271,20 +285,23 @@ func (c *Config) ValidateForRealDeployment() error {
 		errs = append(errs, "FINANCE_ENABLED=false cannot be combined with Cashfree PG credentials (refund dispatch and ledger workers would not start)")
 	}
 
-	// --- Auth replica & cache mode guard (AUTH-02) ---
+	// --- Auth replica & cache mode guard (AUTH-02, C2-AUTH-03) ---
 	if c.AuthAPIReplicaCount < 0 {
 		errs = append(errs, "AUTH_API_REPLICA_COUNT must be a positive integer")
-	} else if c.AppEnv == "production" && c.AuthAPIReplicaCount == 0 {
-		errs = append(errs, "AUTH_API_REPLICA_COUNT is required in production (set to 1 for single-VPS deployment)")
+	} else if isDeployedEnv && c.AuthAPIReplicaCount == 0 {
+		errs = append(errs, fmt.Sprintf("AUTH_API_REPLICA_COUNT is required in %s (set to 1 for single-VPS deployment)", c.AppEnv))
 	}
 	cacheMode := strings.ToLower(strings.TrimSpace(c.AuthCacheMode))
 	if cacheMode != "" && cacheMode != "local" && cacheMode != "disabled" {
 		errs = append(errs, fmt.Sprintf("AUTH_CACHE_MODE must be 'local' or 'disabled' (got %q)", c.AuthCacheMode))
-	} else if c.AppEnv == "production" && cacheMode == "" {
-		errs = append(errs, "AUTH_CACHE_MODE is required in production ('local' for single replica, 'disabled' for multiple replicas)")
+	} else if isDeployedEnv && cacheMode == "" {
+		errs = append(errs, fmt.Sprintf("AUTH_CACHE_MODE is required in %s ('local' for single replica, 'disabled' for multiple replicas)", c.AppEnv))
 	}
 	if c.AuthAPIReplicaCount > 1 && cacheMode == "local" {
 		errs = append(errs, fmt.Sprintf("AUTH_CACHE_MODE=local is disallowed when AUTH_API_REPLICA_COUNT=%d (>1); set AUTH_CACHE_MODE=disabled or run 1 API replica", c.AuthAPIReplicaCount))
+	}
+	if c.AppEnv == "staging" && strings.TrimSpace(c.TOTPEncryptionKey) != "" && len(strings.TrimSpace(c.TOTPEncryptionKey)) < 32 {
+		errs = append(errs, fmt.Sprintf("TOTP_ENCRYPTION_KEY must be at least 32 characters (got %d)", len(strings.TrimSpace(c.TOTPEncryptionKey))))
 	}
 
 	if len(errs) > 0 {

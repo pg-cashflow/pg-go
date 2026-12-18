@@ -207,7 +207,7 @@ func TestAuthMiddlewareCharacterization(t *testing.T) {
 	})
 
 	t.Run("forbidden role", func(t *testing.T) {
-		token, err := auth.IssueToken(jwtSecret, &domain.User{Role: domain.RoleTenant, TokenVersion: 1})
+		token, err := issueTestToken(jwtSecret, &domain.User{Role: domain.RoleTenant, TokenVersion: 1})
 		if err != nil {
 			t.Fatal(err)
 		}

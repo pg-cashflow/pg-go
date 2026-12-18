@@ -78,7 +78,7 @@ type joinSessionAuthStub struct {
 }
 
 func (s *joinSessionAuthStub) IssueSession(_ context.Context, user *domain.User) (string, string, error) {
-	tok, err := auth.IssueToken(s.jwtSecret, user)
+	tok, err := issueTestToken(s.jwtSecret, user)
 	if err != nil {
 		return "", "", err
 	}
@@ -135,7 +135,7 @@ func TestJoinProfileIssuesSessionAndTenantRoute(t *testing.T) {
 		DueStore:       &stubDueStore{},
 	})
 
-	pendingTok, err := auth.IssueToken(jwtSecret, user)
+	pendingTok, err := issueTestToken(jwtSecret, user)
 	if err != nil {
 		t.Fatalf("IssueToken: %v", err)
 	}
@@ -227,7 +227,7 @@ func TestRequirePendingJoinRejectsActivatedUserAndDBError(t *testing.T) {
 		PropertyID:   &propID,
 		TokenVersion: 1,
 	}
-	pendingTok, err := auth.IssueToken(jwtSecret, user)
+	pendingTok, err := issueTestToken(jwtSecret, user)
 	if err != nil {
 		t.Fatalf("IssueToken: %v", err)
 	}

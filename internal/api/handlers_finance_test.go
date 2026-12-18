@@ -9,7 +9,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/finance"
 )
@@ -21,8 +20,8 @@ func TestFinanceCrossPropertyIDORGuards(t *testing.T) {
 	propA := uuid.New()
 	propB := uuid.New()
 
-	ownerTokenA, _ := auth.IssueToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propA})
-	ownerTokenB, _ := auth.IssueToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propB})
+	ownerTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propA})
+	ownerTokenB, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propB})
 
 	memStore := finance.NewMemoryStore()
 	finSvc := finance.NewService(memStore, nil)

@@ -265,7 +265,7 @@ func TestOwner_ListMultipleProperties(t *testing.T) {
 	jwtSecret := "test-secret-key-multi-property-test-32bytes"
 	r, _, user, p1ID, p2ID, p3ID := setupMultiPropRouter()
 
-	token, err := auth.IssueToken(jwtSecret, user)
+	token, err := issueTestToken(jwtSecret, user)
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}
@@ -306,7 +306,7 @@ func TestOwner_PropertyScoping_XPropertyIDHeader(t *testing.T) {
 	jwtSecret := "test-secret-key-multi-property-test-32bytes"
 	r, _, user, p1ID, p2ID, p3ID := setupMultiPropRouter()
 
-	token, err := auth.IssueToken(jwtSecret, user)
+	token, err := issueTestToken(jwtSecret, user)
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}
@@ -362,7 +362,7 @@ func TestOwner_SwitchPropertyEndpoint(t *testing.T) {
 	jwtSecret := "test-secret-key-multi-property-test-32bytes"
 	r, _, user, _, p2ID, p3ID := setupMultiPropRouter()
 
-	token, err := auth.IssueToken(jwtSecret, user)
+	token, err := issueTestToken(jwtSecret, user)
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}
@@ -403,7 +403,7 @@ func TestOwner_CreateProperty(t *testing.T) {
 	jwtSecret := "test-secret-key-multi-property-test-32bytes"
 	r, _, user, _, _, _ := setupMultiPropRouter()
 
-	token, err := auth.IssueToken(jwtSecret, user)
+	token, err := issueTestToken(jwtSecret, user)
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}
@@ -443,7 +443,7 @@ func TestOwner_CreateProperty_WithFloorsAndRooms(t *testing.T) {
 	jwtSecret := "test-secret-key-multi-property-test-32bytes"
 	r, _, user, _, _, _ := setupMultiPropRouter()
 
-	token, err := auth.IssueToken(jwtSecret, user)
+	token, err := issueTestToken(jwtSecret, user)
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}
@@ -495,7 +495,7 @@ func TestOwner_BulkGenerateFloorsRooms(t *testing.T) {
 	jwtSecret := "test-secret-key-multi-property-test-32bytes"
 	r, _, user, p1ID, _, _ := setupMultiPropRouter()
 
-	token, err := auth.IssueToken(jwtSecret, user)
+	token, err := issueTestToken(jwtSecret, user)
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}
@@ -542,7 +542,7 @@ func TestOwner_ExplicitPropertyOwnersAuthoritative(t *testing.T) {
 	propStore.props[p3ID].OwnerPhone = user.Phone
 	propStore.props[p3ID].OwnerEmail = user.Email
 
-	token, err := auth.IssueToken(jwtSecret, user)
+	token, err := issueTestToken(jwtSecret, user)
 	if err != nil {
 		t.Fatalf("issue token: %v", err)
 	}
@@ -627,7 +627,7 @@ func TestOwner_ExplicitPropertyOwnersAuthoritative(t *testing.T) {
 	userStore := h.UserStore.(*multiPropUserStore)
 	_ = userStore.Create(context.Background(), coOwner)
 	_ = propStore.AddOwner(context.Background(), p1ID, coOwnerID)
-	coTok, err := auth.IssueToken(jwtSecret, coOwner)
+	coTok, err := issueTestToken(jwtSecret, coOwner)
 	if err != nil {
 		t.Fatalf("issue co-owner token: %v", err)
 	}
