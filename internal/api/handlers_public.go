@@ -352,15 +352,50 @@ func authAuditReason(err error) string {
 // Note: We deliberately do not bump users.token_version here, as that would invalidate
 // the caller's own access token immediately. Global token_version bumps are reserved
 // for administrative account freezes / deactivations.
+// AuthAuditPolicy classifies whether an authentication audit event must be durably
+// persisted before granting a session or privilege elevation.
+type AuthAuditPolicy int
+
+const (
+	AuditBestEffort AuthAuditPolicy = iota
+	AuditRequired
+)
+
+func (p AuthAuditPolicy) String() string {
+	if p == AuditRequired {
+		return "required"
+	}
+	return "best_effort"
+}
+
+var ErrAuthAuditUnavailable = errors.New("auth audit unavailable")
+
+const CodeAuthAuditUnavailable apierr.Code = "auth.audit_unavailable"
+
 func (h *Handlers) recordAuthAudit(c *gin.Context, ev postgres.AuthAuditEvent) {
+	_ = h.recordAuthAuditWithPolicy(c, ev, AuditBestEffort)
+}
+
+func (h *Handlers) recordAuthAuditWithPolicy(c *gin.Context, ev postgres.AuthAuditEvent, policy AuthAuditPolicy) error {
 	if h.AuthAudit == nil {
 		RecordAuthAuditRepoMissing()
+		if policy == AuditRequired && (h.AppEnv == "production" || h.AppEnv == "staging" || h.AuthAuditOutbox != nil) {
+			RecordAuthAuditTotalLoss()
+			slog.Error("CRITICAL: security.auth.audit_total_loss",
+				"event", ev.EventType,
+				"outcome", ev.Outcome,
+				"policy", policy.String(),
+				"reason", "auth_audit_repo_missing",
+				"environment", h.AppEnv,
+			)
+			return ErrAuthAuditUnavailable
+		}
 		slog.Error("security.auth.audit_repo_missing",
 			"event", ev.EventType,
 			"outcome", ev.Outcome,
 			"environment", h.AppEnv,
 		)
-		return
+		return nil
 	}
 	if ev.ID == uuid.Nil {
 		ev.ID = uuid.New()
@@ -387,18 +422,35 @@ func (h *Handlers) recordAuthAudit(c *gin.Context, ev postgres.AuthAuditEvent) {
 			"outcome", ev.Outcome,
 			"err", err,
 		)
+		var outboxErr error
 		if h.AuthAuditOutbox != nil {
-			if qErr := h.AuthAuditOutbox.Enqueue(ev); qErr != nil {
-				slog.Error("security.auth.audit_outbox_enqueue_failed",
-					"event", ev.EventType,
-					"outcome", ev.Outcome,
-					"err", qErr,
-				)
+			outboxErr = h.AuthAuditOutbox.Enqueue(ev)
+			if outboxErr == nil {
+				return nil
 			}
+			slog.Error("security.auth.audit_outbox_enqueue_failed",
+				"event", ev.EventType,
+				"outcome", ev.Outcome,
+				"err", outboxErr,
+			)
+		} else {
+			outboxErr = errors.New("auth audit outbox is nil")
 		}
-		return
+		RecordAuthAuditTotalLoss()
+		slog.Error("CRITICAL: security.auth.audit_total_loss",
+			"event", ev.EventType,
+			"outcome", ev.Outcome,
+			"policy", policy.String(),
+			"db_err", err,
+			"outbox_err", outboxErr,
+		)
+		if policy == AuditRequired {
+			return ErrAuthAuditUnavailable
+		}
+		return nil
 	}
 	RecordAuthAuditEvent(ev.EventType, ev.Outcome)
+	return nil
 }
 
 func (h *Handlers) authServiceOwnsAudit() bool {
@@ -625,16 +677,8 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 		})
 		return
 	}
-	h.setRefreshCookie(c, refToken, time.Now().Add(auth.RefreshTokenTTL))
-	slog.Info("security.auth.login",
-		"event", "auth.login",
-		"outcome", "success",
-		"method", "firebase",
-		"user_id", user.ID,
-		"role", user.Role,
-	)
 	if !h.authServiceOwnsAudit() {
-		h.recordAuthAudit(c, postgres.AuthAuditEvent{
+		if err := h.recordAuthAuditWithPolicy(c, postgres.AuthAuditEvent{
 			EventType:           "auth.login",
 			Outcome:             "success",
 			ActorID:             &user.ID,
@@ -643,8 +687,19 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 			AuthMethod:          "firebase",
 			IdentityFingerprint: h.userIdentityFingerprint(user),
 			Metadata:            map[string]any{"role": string(user.Role)},
-		})
+		}, AuditRequired); err != nil {
+			apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+			return
+		}
 	}
+	h.setRefreshCookie(c, refToken, time.Now().Add(auth.RefreshTokenTTL))
+	slog.Info("security.auth.login",
+		"event", "auth.login",
+		"outcome", "success",
+		"method", "firebase",
+		"user_id", user.ID,
+		"role", user.Role,
+	)
 	mfaRequired := auth.IsPrivilegedRole(user.Role)
 	c.JSON(http.StatusOK, gin.H{
 		"token":        accToken,
@@ -736,16 +791,9 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 	// or AEAD-recovered grace-window retry after a lost Set-Cookie response). If
 	// newRefreshToken is empty (e.g., grace material expired), leave the cookie untouched.
 	if newRefreshToken != "" {
-		h.setRefreshCookie(c, newRefreshToken, time.Now().Add(auth.RefreshTokenTTL))
 		if user != nil {
-			slog.Info("security.auth.refresh_rotated",
-				"event", "auth.refresh_rotated",
-				"outcome", "success",
-				"user_id", user.ID,
-				"role", user.Role,
-			)
 			if !h.authServiceOwnsAudit() {
-				h.recordAuthAudit(c, postgres.AuthAuditEvent{
+				if err := h.recordAuthAuditWithPolicy(c, postgres.AuthAuditEvent{
 					EventType:     "auth.refresh",
 					Outcome:       "success",
 					ActorID:       &user.ID,
@@ -753,9 +801,19 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 					PropertyID:    user.PropertyID,
 					AuthMethod:    "refresh",
 					Metadata:      map[string]any{"role": string(user.Role)},
-				})
+				}, AuditRequired); err != nil {
+					apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+					return
+				}
 			}
+			slog.Info("security.auth.refresh_rotated",
+				"event", "auth.refresh_rotated",
+				"outcome", "success",
+				"user_id", user.ID,
+				"role", user.Role,
+			)
 		}
+		h.setRefreshCookie(c, newRefreshToken, time.Now().Add(auth.RefreshTokenTTL))
 	}
 	h.attachUserLocale(c.Request.Context(), c.Request, user)
 	resp := gin.H{"token": newAccessToken, "user": user}
@@ -1003,6 +1061,17 @@ func (h *Handlers) LinkAuthIdentity(c *gin.Context) {
 		}
 		return
 	}
+	if err := h.recordAuthAuditWithPolicy(c, postgres.AuthAuditEvent{
+		EventType:     "auth.identity.link",
+		Outcome:       "success",
+		ActorID:       &claims.UserID,
+		SubjectUserID: &claims.UserID,
+		PropertyID:    claims.PropertyID,
+		AuthMethod:    "firebase",
+	}, AuditRequired); err != nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -1041,6 +1110,17 @@ func (h *Handlers) MergeAuthIdentity(c *gin.Context) {
 		default:
 			respondErr(c, err)
 		}
+		return
+	}
+	if err := h.recordAuthAuditWithPolicy(c, postgres.AuthAuditEvent{
+		EventType:     "auth.identity.merge",
+		Outcome:       "success",
+		ActorID:       &claims.UserID,
+		SubjectUserID: &claims.UserID,
+		PropertyID:    claims.PropertyID,
+		AuthMethod:    "firebase",
+	}, AuditRequired); err != nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})

@@ -35,8 +35,11 @@ func NewAuthAuditDurableOutbox(spoolPath string) (*AuthAuditDurableOutbox, error
 		spoolPath: strings.TrimSpace(spoolPath),
 	}
 	if o.spoolPath != "" {
-		if err := os.MkdirAll(filepath.Dir(o.spoolPath), 0o700); err != nil {
-			return nil, fmt.Errorf("auth audit outbox mkdir: %w", err)
+		if err := ensureSecureSpoolDir(filepath.Dir(o.spoolPath)); err != nil {
+			return nil, err
+		}
+		if err := validateExistingSpoolFile(o.spoolPath); err != nil {
+			return nil, err
 		}
 		if err := o.loadFromDisk(); err != nil {
 			return nil, err
@@ -48,7 +51,44 @@ func NewAuthAuditDurableOutbox(spoolPath string) (*AuthAuditDurableOutbox, error
 	return o, nil
 }
 
+func ensureSecureSpoolDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("auth audit outbox mkdir: %w", err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("auth audit outbox lstat dir: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("auth audit outbox dir %q must not be a symlink", dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("auth audit outbox dir %q is not a directory", dir)
+	}
+	return hardenAndVerifyDirPerms(dir)
+}
+
+func validateExistingSpoolFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("auth audit outbox lstat file: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("auth audit outbox file %q must not be a symlink", path)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("auth audit outbox file %q must be a regular file", path)
+	}
+	return nil
+}
+
 func (o *AuthAuditDurableOutbox) verifySpoolWritable() error {
+	if err := validateExistingSpoolFile(o.spoolPath); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(o.spoolPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("auth audit outbox verify open: %w", err)
@@ -60,6 +100,9 @@ func (o *AuthAuditDurableOutbox) verifySpoolWritable() error {
 	}
 	if closeErr != nil {
 		return fmt.Errorf("auth audit outbox verify close: %w", closeErr)
+	}
+	if err := hardenAndVerifyFilePerms(o.spoolPath); err != nil {
+		return err
 	}
 	return syncParentDir(o.spoolPath)
 }
@@ -248,6 +291,9 @@ func (o *AuthAuditDurableOutbox) rewriteSpoolLocked() error {
 		return err
 	}
 	if err := os.Rename(tmpPath, o.spoolPath); err != nil {
+		return err
+	}
+	if err := hardenAndVerifyFilePerms(o.spoolPath); err != nil {
 		return err
 	}
 	return syncParentDir(o.spoolPath)

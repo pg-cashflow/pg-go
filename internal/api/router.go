@@ -232,7 +232,7 @@ func NewRouter(d Deps) *gin.Engine {
 	}
 
 	h := &Handlers{Deps: d}
-	health := healthHandler()
+	health := healthHandler(d)
 	registerPublicRoutes(r, d, h, health)
 	registerAPIRoutes(r, d, h, health)
 

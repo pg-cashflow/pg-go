@@ -201,7 +201,10 @@ func (h *Handlers) MFAEnrollConfirm(c *gin.Context) {
 		mapMFAError(c, err)
 		return
 	}
-	h.recordMFAAudit(c, "auth.mfa.enroll_confirm", "success", claims.UserID)
+	if err := h.recordMFAAuditWithPolicy(c, "auth.mfa.enroll_confirm", "success", claims.UserID, AuditRequired); err != nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"token":          token,
 		"recovery_codes": recoveryCodes,
@@ -245,7 +248,10 @@ func (h *Handlers) MFAVerify(c *gin.Context) {
 		mapMFAError(c, err)
 		return
 	}
-	h.recordMFAAudit(c, "auth.mfa.verify", "success", claims.UserID)
+	if err := h.recordMFAAuditWithPolicy(c, "auth.mfa.verify", "success", claims.UserID, AuditRequired); err != nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"token":        token,
 		"mfa_verified": true,
@@ -292,7 +298,10 @@ func (h *Handlers) MFARecovery(c *gin.Context) {
 		mapMFAError(c, err)
 		return
 	}
-	h.recordMFAAudit(c, "auth.mfa.recovery", "success", claims.UserID)
+	if err := h.recordMFAAuditWithPolicy(c, "auth.mfa.recovery", "success", claims.UserID, AuditRequired); err != nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"token":        token,
 		"mfa_verified": true,
@@ -301,6 +310,10 @@ func (h *Handlers) MFARecovery(c *gin.Context) {
 }
 
 func (h *Handlers) recordMFAAudit(c *gin.Context, eventType, outcome string, userID interface{}) {
+	_ = h.recordMFAAuditWithPolicy(c, eventType, outcome, userID, AuditBestEffort)
+}
+
+func (h *Handlers) recordMFAAuditWithPolicy(c *gin.Context, eventType, outcome string, userID interface{}, policy AuthAuditPolicy) error {
 	var uid *uuid.UUID
 	if id, ok := userID.(uuid.UUID); ok && id != uuid.Nil {
 		uid = &id
@@ -309,13 +322,13 @@ func (h *Handlers) recordMFAAudit(c *gin.Context, eventType, outcome string, use
 		uid = &id
 	}
 	if uid == nil {
-		return
+		return nil
 	}
-	h.recordAuthAudit(c, postgres.AuthAuditEvent{
+	return h.recordAuthAuditWithPolicy(c, postgres.AuthAuditEvent{
 		EventType:     eventType,
 		Outcome:       outcome,
 		ActorID:       uid,
 		SubjectUserID: uid,
 		AuthMethod:    "totp",
-	})
+	}, policy)
 }

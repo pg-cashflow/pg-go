@@ -779,16 +779,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 
 	flushAuthAudit := func(flushCtx context.Context) error {
-		if bgStarted {
-			select {
-			case <-authAuditWorkerDone:
-			case <-flushCtx.Done():
-				logger.Warn("auth audit outbox periodic worker did not stop before shutdown deadline; skipping final flush to avoid concurrent flush")
-				return flushCtx.Err()
-			}
-		}
-		_, err := authAuditOutbox.Flush(flushCtx, authAuditRepo)
-		return err
+		return waitAndFlushAuthAuditOutbox(flushCtx, bgStarted, authAuditWorkerDone, authAuditOutbox, authAuditRepo, logger)
 	}
 
 	return &Server{
@@ -837,39 +828,82 @@ type backgroundConfig struct {
 	authAuditWorkerDone  chan struct{}
 }
 
-func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
-	if bg.authAuditOutbox != nil && bg.authAuditRepo != nil {
-		go func() {
-			if bg.authAuditWorkerDone != nil {
-				defer close(bg.authAuditWorkerDone)
+func slogDefault() *slog.Logger {
+	return slog.Default()
+}
+
+func waitAndFlushAuthAuditOutbox(
+	flushCtx context.Context,
+	bgStarted bool,
+	workerDone <-chan struct{},
+	outbox *api.AuthAuditDurableOutbox,
+	store api.AuthAuditStore,
+	logger *slog.Logger,
+) error {
+	if bgStarted {
+		select {
+		case <-workerDone:
+		case <-flushCtx.Done():
+			if logger != nil {
+				logger.Warn("auth audit outbox periodic worker did not stop before shutdown deadline; skipping final flush to avoid concurrent flush")
 			}
-			ticker := time.NewTicker(30 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					if bg.authAuditOutbox.PendingCount() == 0 {
-						bg.workerHealth.Record("auth_audit_outbox", nil)
-						continue
-					}
-					flushCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-					_, err := bg.authAuditOutbox.Flush(flushCtx, bg.authAuditRepo)
-					cancel()
-					bg.workerHealth.Record("auth_audit_outbox", err)
-					if err != nil {
-						bg.logger.Error("security.auth.audit_outbox_flush_failed",
-							"pending", bg.authAuditOutbox.PendingCount(),
-							"err", err,
-						)
-					}
+			return flushCtx.Err()
+		}
+	}
+	if outbox == nil || store == nil {
+		return nil
+	}
+	_, err := outbox.Flush(flushCtx, store)
+	return err
+}
+
+func startAuthAuditOutboxWorker(
+	ctx context.Context,
+	outbox *api.AuthAuditDurableOutbox,
+	store api.AuthAuditStore,
+	health *workerHealthRegistry,
+	logger *slog.Logger,
+	interval time.Duration,
+	workerDone chan struct{},
+) {
+	if outbox == nil || store == nil {
+		if workerDone != nil {
+			close(workerDone)
+		}
+		return
+	}
+	go func() {
+		if workerDone != nil {
+			defer close(workerDone)
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if outbox.PendingCount() == 0 {
+					health.Record("auth_audit_outbox", nil)
+					continue
+				}
+				flushCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				_, err := outbox.Flush(flushCtx, store)
+				cancel()
+				health.Record("auth_audit_outbox", err)
+				if err != nil && logger != nil {
+					logger.Error("security.auth.audit_outbox_flush_failed",
+						"pending", outbox.PendingCount(),
+						"err", err,
+					)
 				}
 			}
-		}()
-	} else if bg.authAuditWorkerDone != nil {
-		close(bg.authAuditWorkerDone)
-	}
+		}
+	}()
+}
+
+func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
+	startAuthAuditOutboxWorker(ctx, bg.authAuditOutbox, bg.authAuditRepo, bg.workerHealth, bg.logger, 30*time.Second, bg.authAuditWorkerDone)
 	go bg.dispatcher.Run(ctx)
 	if bg.waPoller != nil {
 		go bg.waPoller.Run(ctx)

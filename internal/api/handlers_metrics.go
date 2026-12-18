@@ -19,6 +19,7 @@ var (
 	authAuditRepoMissing      atomic.Uint64
 	authAuditDeliveryRetries  atomic.Uint64
 	authAuditDeliveryRecover  atomic.Uint64
+	authAuditTotalLoss        atomic.Uint64
 	authAuditEventsMu         sync.Mutex
 	authAuditEventsByTypeOutc = make(map[string]uint64)
 )
@@ -41,6 +42,11 @@ func RecordAuthAuditDeliveryRetry() {
 // RecordAuthAuditDeliveryRecovered increments the counter when a buffered audit event is recovered.
 func RecordAuthAuditDeliveryRecovered() {
 	authAuditDeliveryRecover.Add(1)
+}
+
+// RecordAuthAuditTotalLoss increments the counter when both PostgreSQL and the durable audit spool fail.
+func RecordAuthAuditTotalLoss() {
+	authAuditTotalLoss.Add(1)
 }
 
 // RecordAuthAuditEvent increments the low-cardinality counter for committed auth audit events.
@@ -74,6 +80,7 @@ type MetricsResponse struct {
 	AuthAuditRepoMissing       uint64         `json:"auth_audit_repository_missing_total"`
 	AuthAuditDeliveryRetries   uint64         `json:"auth_audit_delivery_retries_total"`
 	AuthAuditDeliveryRecovered uint64         `json:"auth_audit_delivery_recovered_total"`
+	AuthAuditTotalLoss         uint64         `json:"auth_audit_total_loss_total"`
 }
 
 type OutboxMetrics struct {
@@ -229,6 +236,10 @@ auth_audit_delivery_retries_total %d
 # HELP auth_audit_delivery_recovered_total Total durable audit outbox events successfully recovered.
 # TYPE auth_audit_delivery_recovered_total counter
 auth_audit_delivery_recovered_total %d
+
+# HELP auth_audit_total_loss_total Total authentication audit events lost when both database and durable spool failed.
+# TYPE auth_audit_total_loss_total counter
+auth_audit_total_loss_total %d
 `,
 			rtMetrics.NumGoroutine,
 			rtMetrics.AllocBytes,
@@ -244,6 +255,7 @@ auth_audit_delivery_recovered_total %d
 			authAuditRepoMissing.Load(),
 			authAuditDeliveryRetries.Load(),
 			authAuditDeliveryRecover.Load(),
+			authAuditTotalLoss.Load(),
 		)
 
 		if outboxMetrics != nil {
@@ -285,5 +297,6 @@ ledger_outbox_oldest_age_seconds %.3f
 		AuthAuditRepoMissing:       authAuditRepoMissing.Load(),
 		AuthAuditDeliveryRetries:   authAuditDeliveryRetries.Load(),
 		AuthAuditDeliveryRecovered: authAuditDeliveryRecover.Load(),
+		AuthAuditTotalLoss:         authAuditTotalLoss.Load(),
 	})
 }

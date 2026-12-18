@@ -314,3 +314,120 @@ func TestNewRouter_RequiresAuthAuditOutboxInStagingAndProd(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthAuditDurableOutbox_RejectsDirectoryAndSymlink(t *testing.T) {
+	t.Run("rejects directory as spool path", func(t *testing.T) {
+		dirPath := filepath.Join(t.TempDir(), "spool-as-dir")
+		if err := os.Mkdir(dirPath, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if _, err := NewAuthAuditDurableOutbox(dirPath); err == nil {
+			t.Fatal("expected error when spoolPath is a directory")
+		}
+	})
+
+	t.Run("rejects symlink as spool path", func(t *testing.T) {
+		tmp := t.TempDir()
+		target := filepath.Join(tmp, "target.jsonl")
+		if err := os.WriteFile(target, nil, 0o600); err != nil {
+			t.Fatalf("write target: %v", err)
+		}
+		link := filepath.Join(tmp, "link.jsonl")
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlink creation unavailable in this environment: %v", err)
+		}
+		if _, err := NewAuthAuditDurableOutbox(link); err == nil {
+			t.Fatal("expected error when spoolPath is a symlink")
+		}
+	})
+}
+
+func TestAuthAuditPolicy_TotalLossBehavior(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secret := "audit-total-loss-test-secret-32bytes"
+
+	uid := uuid.New()
+
+	brokenOutbox := func(t *testing.T) *AuthAuditDurableOutbox {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "audit.jsonl")
+		o, err := NewAuthAuditDurableOutbox(p)
+		if err != nil {
+			t.Fatalf("NewAuthAuditDurableOutbox: %v", err)
+		}
+		_ = os.Remove(p)
+		if err := os.Mkdir(p, 0o700); err != nil {
+			t.Fatalf("mkdir blocker: %v", err)
+		}
+		return o
+	}
+
+	t.Run("AuditRequired fails closed with 503 and increments total_loss metric", func(t *testing.T) {
+		before := authAuditTotalLoss.Load()
+		h := &Handlers{Deps: Deps{
+			AppEnv:          "staging",
+			JWTSecret:       secret,
+			AuthAudit:       &failingAuthAuditStore{failErr: errors.New("db down")},
+			AuthAuditOutbox: brokenOutbox(t),
+		}}
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/auth/refresh", nil)
+
+		err := h.recordAuthAuditWithPolicy(c, postgres.AuthAuditEvent{
+			EventType: "auth.refresh",
+			Outcome:   "success",
+			ActorID:   &uid,
+		}, AuditRequired)
+		if !errors.Is(err, ErrAuthAuditUnavailable) {
+			t.Fatalf("want ErrAuthAuditUnavailable, got %v", err)
+		}
+		if authAuditTotalLoss.Load() != before+1 {
+			t.Fatalf("expected authAuditTotalLoss to increment by 1")
+		}
+	})
+
+	t.Run("logout completes revocation even when both audit DB and spool fail", func(t *testing.T) {
+		before := authAuditTotalLoss.Load()
+		revoked := false
+		authSvc := &auditTestAuthService{
+			revokeSessionFn: func(_ context.Context, rawRefresh string) error {
+				revoked = rawRefresh == "raw-refresh"
+				return nil
+			},
+		}
+		h := &Handlers{Deps: Deps{
+			AppEnv:          "staging",
+			JWTSecret:       secret,
+			Auth:            authSvc,
+			AuthAudit:       &failingAuthAuditStore{failErr: errors.New("db down")},
+			AuthAuditOutbox: brokenOutbox(t),
+		}}
+		r := gin.New()
+		r.POST("/api/auth/logout", h.AuthLogout)
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+		req.AddCookie(&http.Cookie{Name: RefreshCookieName, Value: "raw-refresh"})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected logout 200 even on total audit loss, got %d body=%s", w.Code, w.Body.String())
+		}
+		if !revoked {
+			t.Fatal("expected session revocation to succeed")
+		}
+		if authAuditTotalLoss.Load() != before+1 {
+			t.Fatalf("expected authAuditTotalLoss to increment by 1")
+		}
+	})
+
+	t.Run("healthz returns 503 in staging when Audit infrastructure is nil", func(t *testing.T) {
+		r := gin.New()
+		r.GET("/healthz", healthHandler(Deps{AppEnv: "staging"}))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("want 503, got %d", w.Code)
+		}
+	})
+}

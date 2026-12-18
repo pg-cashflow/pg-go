@@ -30,8 +30,12 @@ func registerPublicRoutes(r *gin.Engine, d Deps, h *Handlers, healthHandler gin.
 	r.POST("/webhooks/cashfree/kyc", h.CashfreeKYCWebhook)
 }
 
-func healthHandler() gin.HandlerFunc {
+func healthHandler(d Deps) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if (d.AppEnv == "production" || d.AppEnv == "staging") && (d.AuthAudit == nil || d.AuthAuditOutbox == nil) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "degraded"})
+			return
+		}
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	}
 }
