@@ -121,6 +121,9 @@ func (r *MFARepo) EnableTOTPAndReplaceRecoveryCodes(ctx context.Context, userID 
 				return fmt.Errorf("insert recovery code: %w", err)
 			}
 		}
+		if _, err := tx.Exec(ctx, `SELECT mfa_complete_initial_owner_bootstrap($1)`, userID); err != nil {
+			return fmt.Errorf("complete initial owner bootstrap: %w", err)
+		}
 		return nil
 	})
 }

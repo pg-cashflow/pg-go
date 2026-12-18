@@ -83,48 +83,51 @@ func TestValidateTargetAndAuthorize(t *testing.T) {
 	}
 
 	t.Run("rejects manager target in CLI", func(t *testing.T) {
-		if _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleManager, verifier, admins, "tok-ops1", "", allowlist, false, now); err == nil {
+		if _, _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleManager, verifier, admins, "tok-ops1", "", allowlist, false, now); err == nil {
 			t.Fatalf("expected manager CLI target to be rejected")
 		}
-		if _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleManager, verifier, admins, "tok-ops1", "", allowlist, true, now); err == nil {
+		if _, _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleManager, verifier, admins, "tok-ops1", "", allowlist, true, now); err == nil {
 			t.Fatalf("expected manager CLI target to be rejected even with initial-owner flag")
 		}
 	})
 
 	t.Run("rejects stale auth_time (>5m)", func(t *testing.T) {
-		if _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, admins, "tok-stale", "", allowlist, false, now); err == nil {
+		if _, _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, admins, "tok-stale", "", allowlist, false, now); err == nil {
 			t.Fatalf("expected stale auth_time to fail")
 		}
 	})
 
 	t.Run("rejects unverified email", func(t *testing.T) {
-		if _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, admins, "tok-unverified", "", allowlist, false, now); err == nil {
+		if _, _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, admins, "tok-unverified", "", allowlist, false, now); err == nil {
 			t.Fatalf("expected unverified email to fail")
 		}
 	})
 
 	t.Run("rejects non-allowlisted admin", func(t *testing.T) {
-		if _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, admins, "tok-nonadmin", "", allowlist, false, now); err == nil {
+		if _, _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, admins, "tok-nonadmin", "", allowlist, false, now); err == nil {
 			t.Fatalf("expected non-allowlisted email to fail")
 		}
 	})
 
 	t.Run("rejects repeated UID for platform_ops two-person approval", func(t *testing.T) {
-		if _, _, err := validateTargetAndAuthorize(context.Background(), domain.RolePlatformOps, verifier, admins, "tok-ops1", "tok-ops1", allowlist, false, now); err == nil {
+		if _, _, _, err := validateTargetAndAuthorize(context.Background(), domain.RolePlatformOps, verifier, admins, "tok-ops1", "tok-ops1", allowlist, false, now); err == nil {
 			t.Fatalf("expected repeated UID to fail")
 		}
 	})
 
 	t.Run("rejects non-platform_ops approver", func(t *testing.T) {
-		if _, _, err := validateTargetAndAuthorize(context.Background(), domain.RolePlatformOps, verifier, admins, "tok-ops1", "tok-owner-appro", allowlist, false, now); err == nil {
+		if _, _, _, err := validateTargetAndAuthorize(context.Background(), domain.RolePlatformOps, verifier, admins, "tok-ops1", "tok-owner-appro", allowlist, false, now); err == nil {
 			t.Fatalf("expected non-platform_ops approver to fail")
 		}
 	})
 
 	t.Run("accepts two distinct platform_ops admins", func(t *testing.T) {
-		iss, app, err := validateTargetAndAuthorize(context.Background(), domain.RolePlatformOps, verifier, admins, "tok-ops1", "tok-ops2", allowlist, false, now)
+		iss, app, usedInit, err := validateTargetAndAuthorize(context.Background(), domain.RolePlatformOps, verifier, admins, "tok-ops1", "tok-ops2", allowlist, false, now)
 		if err != nil {
 			t.Fatalf("expected valid two-person approval, got: %v", err)
+		}
+		if usedInit {
+			t.Fatalf("did not expect initial-owner exception for platform_ops")
 		}
 		if iss.UID != "uid-ops1" || app == nil || app.UID != "uid-ops2" {
 			t.Fatalf("unexpected issuer/approver: %+v %+v", iss, app)
@@ -132,28 +135,44 @@ func TestValidateTargetAndAuthorize(t *testing.T) {
 	})
 
 	t.Run("C2-AUTH-01-E-FAILOPEN: missing identity rejected without flag, allowed only for owner with flag", func(t *testing.T) {
-		if _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, admins, "tok-unreg", "", allowlist, false, now); err == nil {
+		if _, _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, admins, "tok-unreg", "", allowlist, false, now); err == nil {
 			t.Fatalf("expected unregistered identity to be rejected when -allow-initial-owner-bootstrap is false")
 		}
-		if _, _, err := validateTargetAndAuthorize(context.Background(), domain.RolePlatformOps, verifier, admins, "tok-unreg", "tok-ops2", allowlist, true, now); err == nil {
+		if _, _, _, err := validateTargetAndAuthorize(context.Background(), domain.RolePlatformOps, verifier, admins, "tok-unreg", "tok-ops2", allowlist, true, now); err == nil {
 			t.Fatalf("expected -allow-initial-owner-bootstrap to be rejected for platform_ops")
 		}
-		iss, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, admins, "tok-unreg", "", allowlist, true, now)
+		iss, _, usedInit, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, admins, "tok-unreg", "", allowlist, true, now)
 		if err != nil {
 			t.Fatalf("expected unregistered allowlisted admin with explicit flag for owner to pass CLI check, got: %v", err)
+		}
+		if !usedInit {
+			t.Fatalf("expected usedInitialOwnerException=true for unregistered initial owner")
 		}
 		if iss.UID != "uid-unreg" {
 			t.Fatalf("unexpected issuer UID: %s", iss.UID)
 		}
 	})
 
+	t.Run("C2-AUTH-01-INITIAL-02: registered issuer does not activate initial-owner exception even when flag is set", func(t *testing.T) {
+		iss, _, usedInit, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, admins, "tok-ops1", "", allowlist, true, now)
+		if err != nil {
+			t.Fatalf("expected registered issuer to succeed, got: %v", err)
+		}
+		if usedInit {
+			t.Fatalf("expected usedInitialOwnerException=false for registered issuer even with flag=true")
+		}
+		if iss.UID != "uid-ops1" {
+			t.Fatalf("unexpected issuer UID: %s", iss.UID)
+		}
+	})
+
 	t.Run("C2-AUTH-01-E-FAILOPEN: database timeout or permission error always fails closed even with flag", func(t *testing.T) {
 		timeoutLookup := stubAdminLookup{err: context.DeadlineExceeded}
-		if _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, timeoutLookup, "tok-unreg", "", allowlist, true, now); err == nil {
+		if _, _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, timeoutLookup, "tok-unreg", "", allowlist, true, now); err == nil {
 			t.Fatalf("expected database timeout to fail closed")
 		}
 		permLookup := stubAdminLookup{err: errors.New("permission denied for function mfa_lookup_admin_by_firebase_uid")}
-		if _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, permLookup, "tok-unreg", "", allowlist, true, now); err == nil {
+		if _, _, _, err := validateTargetAndAuthorize(context.Background(), domain.RoleOwner, verifier, permLookup, "tok-unreg", "", allowlist, true, now); err == nil {
 			t.Fatalf("expected database permission error to fail closed")
 		}
 	})

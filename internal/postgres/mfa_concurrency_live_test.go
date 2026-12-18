@@ -310,7 +310,17 @@ func TestLiveMFA_MaintCLI_PermissionsAndRLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateAdminBootstrapTokenWithID failed: %v", err)
 	}
-	// Initial owner bootstrap must reject when an active owner already exists.
+	// Initial owner bootstrap must reject when a second active owner already exists (C2-AUTH-01-INITIAL-TEST-01).
+	secondOwnerID := uuid.New()
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO users (id, phone, email, role, property_id)
+		VALUES ($1, '+919900022299', 'second-owner@example.com', 'owner', $2)
+	`, secondOwnerID, propID); err != nil {
+		t.Fatalf("seed second active owner: %v", err)
+	}
+	defer func() {
+		_, _ = adminPool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, secondOwnerID)
+	}()
 	if _, err := maintRepo.CreateAdminBootstrapTokenWithID(ctx, BootstrapTokenInput{
 		UserID:                     ownerID,
 		TargetRole:                 "owner",
@@ -322,7 +332,7 @@ func TestLiveMFA_MaintCLI_PermissionsAndRLS(t *testing.T) {
 		ExpiresAt:                  time.Now().UTC().Add(15 * time.Minute),
 		AllowInitialOwnerBootstrap: true,
 	}); err == nil {
-		t.Fatalf("expected initial-owner bootstrap to fail when active owner exists")
+		t.Fatalf("expected initial-owner bootstrap to fail when a second active owner exists")
 	}
 	revoked, err := maintRepo.RevokeAdminBootstrapToken(ctx, tokID, "delivery_failed")
 	if err != nil || !revoked {
@@ -392,5 +402,218 @@ func TestLiveMFA_MaintCLI_PermissionsAndRLS(t *testing.T) {
 	}
 	if mgrIssuerUID == nil || *mgrIssuerUID != ownerID || mgrIssuerFB != nil {
 		t.Fatalf("unexpected manager issuer columns: user_id=%v fb=%v", mgrIssuerUID, mgrIssuerFB)
+	}
+}
+
+// TestLiveMFA_InitialOwnerStateMachine verifies C2-AUTH-01-INITIAL-01 and C2-AUTH-01-INITIAL-02
+// against real PostgreSQL 17 using pgapp_maint for CLI issuance and pgapp_app for TOTP completion.
+func TestLiveMFA_InitialOwnerStateMachine(t *testing.T) {
+	adminPool, _ := setupLiveTestPool(t, 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	maintPool := openLiveMaintPool(t, ctx)
+	maintRepo := NewMFARepo(maintPool)
+	appRepo := NewMFARepo(adminPool)
+
+	// Clean up any pre-existing test owners/state on the disposable test DB.
+	var existingOwners int
+	if err := adminPool.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled_at IS NULL`).Scan(&existingOwners); err != nil {
+		t.Fatalf("check existing owners: %v", err)
+	}
+	if existingOwners > 0 {
+		t.Skip("skipping TestLiveMFA_InitialOwnerStateMachine: disposable test DB has pre-existing active owners")
+	}
+
+	propID := uuid.New()
+	initOwnerID := uuid.New()
+	regOpsID := uuid.New()
+
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+		VALUES ($1, 'Init Prop', '1 Init St', '+919900033311', 'init@upi', 'Init Owner', $2, $3)
+	`, propID, "init-owner-"+initOwnerID.String()[:8]+"@example.com", "INI"+initOwnerID.String()[:6]); err != nil {
+		t.Fatalf("seed property: %v", err)
+	}
+	defer func() {
+		_, _ = adminPool.Exec(context.Background(), `DELETE FROM mfa_bootstrap_state WHERE id = 1`)
+		_, _ = adminPool.Exec(context.Background(), `DELETE FROM users WHERE id = ANY($1)`, []uuid.UUID{initOwnerID, regOpsID})
+		_, _ = adminPool.Exec(context.Background(), `DELETE FROM properties WHERE id = $1`, propID)
+	}()
+
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO users (id, phone, email, role, property_id, firebase_uid) VALUES
+		($1, '+919900033311', 'init-owner@example.com', 'owner', $3, NULL),
+		($2, '+919900033312', 'reg-ops@example.com', 'platform_ops', NULL, 'fb-reg-ops')
+	`, initOwnerID, regOpsID, propID); err != nil {
+		t.Fatalf("seed users: %v", err)
+	}
+
+	// 1. Registered issuer cannot use initial-owner exception (C2-AUTH-01-INITIAL-02).
+	if _, err := maintRepo.CreateAdminBootstrapTokenWithID(ctx, BootstrapTokenInput{
+		UserID:                     initOwnerID,
+		TargetRole:                 "owner",
+		PropertyID:                 &propID,
+		TokenHash:                  "reg-init-hash-" + uuid.NewString(),
+		FirebaseProjectID:          "proj-1",
+		IssuerUID:                  "fb-reg-ops",
+		IssuerEmail:                "reg-ops@example.com",
+		ExpiresAt:                  time.Now().UTC().Add(15 * time.Minute),
+		AllowInitialOwnerBootstrap: true,
+	}); err == nil {
+		t.Fatalf("expected registered issuer to be rejected when AllowInitialOwnerBootstrap=true")
+	}
+
+	// 2. Concurrent initial-owner issuance produces exactly 1 winner.
+	var wins int
+	var firstTokID uuid.UUID
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			id, err := maintRepo.CreateAdminBootstrapTokenWithID(ctx, BootstrapTokenInput{
+				UserID:                     initOwnerID,
+				TargetRole:                 "owner",
+				PropertyID:                 &propID,
+				TokenHash:                  "conc-init-hash-" + uuid.NewString(),
+				FirebaseProjectID:          "proj-1",
+				IssuerUID:                  "fb-init-admin-" + string(rune('a'+idx)),
+				IssuerEmail:                "init@example.com",
+				ExpiresAt:                  time.Now().UTC().Add(15 * time.Minute),
+				AllowInitialOwnerBootstrap: true,
+			})
+			if err == nil {
+				mu.Lock()
+				wins++
+				firstTokID = id
+				mu.Unlock()
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if wins != 1 {
+		t.Fatalf("expected exactly 1 concurrent initial-owner winner, got %d", wins)
+	}
+
+	// 3. Active pending token blocks a second issuance.
+	if _, err := maintRepo.CreateAdminBootstrapTokenWithID(ctx, BootstrapTokenInput{
+		UserID:                     initOwnerID,
+		TargetRole:                 "owner",
+		PropertyID:                 &propID,
+		TokenHash:                  "dup-init-hash-" + uuid.NewString(),
+		FirebaseProjectID:          "proj-1",
+		IssuerUID:                  "fb-init-admin-a",
+		IssuerEmail:                "init@example.com",
+		ExpiresAt:                  time.Now().UTC().Add(15 * time.Minute),
+		AllowInitialOwnerBootstrap: true,
+	}); err == nil {
+		t.Fatalf("expected second issuance while pending token is active to be rejected")
+	}
+
+	// 4. Revoke pending token -> state becomes 'revoked' -> reissuance succeeds.
+	if revoked, err := maintRepo.RevokeAdminBootstrapToken(ctx, firstTokID, "delivery_failed"); err != nil || !revoked {
+		t.Fatalf("revoke initial token failed: revoked=%v err=%v", revoked, err)
+	}
+	tok2Hash := "reissue-revoked-" + uuid.NewString()
+	tok2ID, err := maintRepo.CreateAdminBootstrapTokenWithID(ctx, BootstrapTokenInput{
+		UserID:                     initOwnerID,
+		TargetRole:                 "owner",
+		PropertyID:                 &propID,
+		TokenHash:                  tok2Hash,
+		FirebaseProjectID:          "proj-1",
+		IssuerUID:                  "fb-init-admin-a",
+		IssuerEmail:                "init@example.com",
+		ExpiresAt:                  time.Now().UTC().Add(15 * time.Minute),
+		AllowInitialOwnerBootstrap: true,
+	})
+	if err != nil {
+		t.Fatalf("expected reissuance after revocation to succeed, got: %v", err)
+	}
+
+	// 5. Expired pending token -> reissuance succeeds.
+	if _, err := adminPool.Exec(ctx, `UPDATE user_mfa_bootstrap_tokens SET expires_at = NOW() - interval '1 minute' WHERE id = $1`, tok2ID); err != nil {
+		t.Fatalf("expire tok2: %v", err)
+	}
+	tok3Hash := "reissue-expired-" + uuid.NewString()
+	if _, err := maintRepo.CreateAdminBootstrapTokenWithID(ctx, BootstrapTokenInput{
+		UserID:                     initOwnerID,
+		TargetRole:                 "owner",
+		PropertyID:                 &propID,
+		TokenHash:                  tok3Hash,
+		FirebaseProjectID:          "proj-1",
+		IssuerUID:                  "fb-init-admin-a",
+		IssuerEmail:                "init@example.com",
+		ExpiresAt:                  time.Now().UTC().Add(15 * time.Minute),
+		AllowInitialOwnerBootstrap: true,
+	}); err != nil {
+		t.Fatalf("expected reissuance after expiry to succeed, got: %v", err)
+	}
+
+	// 6. Consumed token with pending TOTP blocks reissuance.
+	ok, err := appRepo.ConsumeBootstrapAndUpsertPendingTOTP(ctx, initOwnerID, "owner", &propID, tok3Hash, []byte("secret-bytes"))
+	if err != nil || !ok {
+		t.Fatalf("ConsumeBootstrapAndUpsertPendingTOTP failed: ok=%v err=%v", ok, err)
+	}
+	if _, err := maintRepo.CreateAdminBootstrapTokenWithID(ctx, BootstrapTokenInput{
+		UserID:                     initOwnerID,
+		TargetRole:                 "owner",
+		PropertyID:                 &propID,
+		TokenHash:                  "while-totp-pending-" + uuid.NewString(),
+		FirebaseProjectID:          "proj-1",
+		IssuerUID:                  "fb-init-admin-a",
+		IssuerEmail:                "init@example.com",
+		ExpiresAt:                  time.Now().UTC().Add(15 * time.Minute),
+		AllowInitialOwnerBootstrap: true,
+	}); err == nil {
+		t.Fatalf("expected reissuance while TOTP enrollment is pending to be rejected")
+	}
+
+	// 7. Crisis rollback: recovery-code persistence failure must roll back TOTP activation,
+	//    recovery codes, and bootstrap completion, leaving mfa_bootstrap_state recoverable ('pending').
+	if err := appRepo.EnableTOTPAndReplaceRecoveryCodes(ctx, initOwnerID, 200, []string{"rc-hash-1", "rc-hash-1"}); err == nil {
+		t.Fatalf("expected duplicate recovery code hash to fail persistence")
+	}
+	var totpEnabledAfterFail bool
+	var rcCountAfterFail int
+	var stateAfterFail string
+	if err := adminPool.QueryRow(ctx, `SELECT enabled FROM user_mfa_totp WHERE user_id = $1`, initOwnerID).Scan(&totpEnabledAfterFail); err != nil {
+		t.Fatalf("check totp after rollback: %v", err)
+	}
+	if err := adminPool.QueryRow(ctx, `SELECT COUNT(*) FROM user_mfa_recovery_codes WHERE user_id = $1`, initOwnerID).Scan(&rcCountAfterFail); err != nil {
+		t.Fatalf("check recovery codes after rollback: %v", err)
+	}
+	if err := adminPool.QueryRow(ctx, `SELECT status FROM mfa_bootstrap_state WHERE id = 1`).Scan(&stateAfterFail); err != nil {
+		t.Fatalf("check bootstrap state after rollback: %v", err)
+	}
+	if totpEnabledAfterFail || rcCountAfterFail != 0 || stateAfterFail != "pending" {
+		t.Fatalf("expected full rollback (enabled=false, rc=0, status=pending), got enabled=%v rc=%d status=%q",
+			totpEnabledAfterFail, rcCountAfterFail, stateAfterFail)
+	}
+
+	// 8. Successful retry enables TOTP + recovery codes -> state becomes 'completed' -> permanently rejected thereafter.
+	if err := appRepo.EnableTOTPAndReplaceRecoveryCodes(ctx, initOwnerID, 200, []string{"rc-hash-1", "rc-hash-2"}); err != nil {
+		t.Fatalf("EnableTOTPAndReplaceRecoveryCodes retry failed: %v", err)
+	}
+	var stateStatus string
+	if err := adminPool.QueryRow(ctx, `SELECT status FROM mfa_bootstrap_state WHERE id = 1`).Scan(&stateStatus); err != nil || stateStatus != "completed" {
+		t.Fatalf("expected mfa_bootstrap_state.status='completed', got %q (err=%v)", stateStatus, err)
+	}
+	if _, err := maintRepo.CreateAdminBootstrapTokenWithID(ctx, BootstrapTokenInput{
+		UserID:                     initOwnerID,
+		TargetRole:                 "owner",
+		PropertyID:                 &propID,
+		TokenHash:                  "after-completed-" + uuid.NewString(),
+		FirebaseProjectID:          "proj-1",
+		IssuerUID:                  "fb-init-admin-a",
+		IssuerEmail:                "init@example.com",
+		ExpiresAt:                  time.Now().UTC().Add(15 * time.Minute),
+		AllowInitialOwnerBootstrap: true,
+	}); err == nil {
+		t.Fatalf("expected initial-owner bootstrap to be permanently rejected after completion")
 	}
 }
