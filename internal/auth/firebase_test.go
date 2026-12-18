@@ -113,6 +113,12 @@ func (stubTenantsNone) GetByPhone(context.Context, string) (*domain.Tenant, erro
 	return nil, pgx.ErrNoRows
 }
 
+func newTestFirebaseSvc(otp OTPRepository, users UserRepository, tenants TenantRepository, props PropertyRepository, gw sms.SMSGateway, otpSec, jwtSec string) *Service {
+	svc := NewService(otp, users, tenants, props, gw, otpSec, jwtSec)
+	svc.SetAtomicAudit(&stubAtomicAudit{})
+	return svc
+}
+
 func TestVerifyFirebaseAndIssueTokenOwner(t *testing.T) {
 	phone := "+919999000001"
 	uid := "firebase-owner-1"
@@ -123,7 +129,7 @@ func TestVerifyFirebaseAndIssueTokenOwner(t *testing.T) {
 		phone: {ID: pid, OwnerPhone: phone, OwnerEmail: "owner@test.com"},
 	}
 
-	svc := NewService(&stubOTP{}, users, tenants, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, tenants, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: uid, phone: phone})
 
 	token, user, err := svc.VerifyFirebaseAndIssueToken(context.Background(), "fake-firebase-token", "")
@@ -145,7 +151,7 @@ func TestVerifyFirebaseAndIssueTokenOwner(t *testing.T) {
 }
 
 func TestVerifyFirebaseNotConfigured(t *testing.T) {
-	svc := NewService(&stubOTP{}, &stubUsers{}, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, &stubUsers{}, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 	_, _, err := svc.VerifyFirebaseAndIssueToken(context.Background(), "token", "")
 	if err != ErrFirebaseNotConfigured {
 		t.Fatalf("expected ErrFirebaseNotConfigured, got %v", err)
@@ -153,7 +159,7 @@ func TestVerifyFirebaseNotConfigured(t *testing.T) {
 }
 
 func TestVerifyFirebaseRejectsNoPhoneAndNoEmail(t *testing.T) {
-	svc := NewService(&stubOTP{}, &stubUsers{}, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, &stubUsers{}, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: "empty-claims", phone: "", email: ""})
 	_, _, err := svc.VerifyFirebaseAndIssueToken(context.Background(), "token", "")
 	if !errors.Is(err, ErrInvalidFirebaseToken) {
@@ -172,7 +178,7 @@ func TestVerifyFirebaseGoogleOwnerEmailMatch(t *testing.T) {
 		"+919876543210": {ID: pid, OwnerPhone: storedPhone, OwnerEmail: "owner.test@gmail.com"},
 	}
 
-	svc := NewService(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{
 		uid:           uid,
 		email:         email,
@@ -210,7 +216,7 @@ func TestVerifyFirebaseConvergencePhoneAndGoogle(t *testing.T) {
 		phone: {ID: pid, OwnerPhone: phone, OwnerEmail: email},
 	}
 
-	svc := NewService(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 
 	// Step 1: Owner logs in via Phone OTP
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: phoneUID, phone: phone})
@@ -234,7 +240,7 @@ func TestVerifyFirebaseRejectsUnverifiedEmail(t *testing.T) {
 		"+919876543210": {ID: uuid.New(), OwnerPhone: "+919876543210", OwnerEmail: "unverified@test.com"},
 	}
 
-	svc := NewService(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{
 		uid:           "unverified-uid",
 		email:         "unverified@test.com",
@@ -258,7 +264,7 @@ func TestMultiPropertyOwnerConsistentBinding(t *testing.T) {
 		phone: {ID: pid1, OwnerPhone: phone, OwnerEmail: email},
 	}
 
-	svc := NewService(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 
 	// Phone login
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: "uid-phone", phone: phone})
@@ -301,7 +307,7 @@ func TestVerifyFirebaseProvisioningInsertConflictEmail(t *testing.T) {
 		"+919876543210": {ID: pid, OwnerPhone: "+919876543210", OwnerEmail: email},
 	}
 	users := &conflictUsersStub{stubUsers: stubUsers{}}
-	svc := NewService(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: "race-uid", email: email, emailVerified: true})
 
 	_, _, err := svc.VerifyFirebaseAndIssueToken(context.Background(), "token1", "")
@@ -324,7 +330,7 @@ func TestVerifyFirebaseProvisioningInsertConflictPhone(t *testing.T) {
 		phone: {ID: pid, OwnerPhone: phone, OwnerEmail: "owner-phone@test.com"},
 	}
 	users := &conflictUsersStub{stubUsers: stubUsers{}}
-	svc := NewService(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: "race-phone-uid", phone: phone})
 
 	_, _, err := svc.VerifyFirebaseAndIssueToken(context.Background(), "token1", "")
@@ -343,7 +349,7 @@ func TestVerifyFirebaseProvisioningInsertConflictPhone(t *testing.T) {
 func TestVerifyFirebaseProvisioningInsertConflictUID(t *testing.T) {
 	uid := "race-uid-direct"
 	users := &conflictUsersStub{stubUsers: stubUsers{}, attempts: 1}
-	svc := NewService(&stubOTP{}, users, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 
 	existing := &domain.User{ID: uuid.New(), FirebaseUID: &uid, Phone: "+919876543212"}
 	_ = users.stubUsers.Create(context.Background(), existing)
@@ -363,7 +369,7 @@ func TestVerifyFirebaseLinksExistingUser(t *testing.T) {
 	uid := "firebase-link-1"
 	existing := &domain.User{ID: uuid.New(), Phone: phone, Role: domain.RoleOwner}
 	users := &stubUsers{byPhone: map[string]*domain.User{phone: existing}}
-	svc := NewService(&stubOTP{}, users, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: uid, phone: phone})
 
 	_, user, err := svc.VerifyFirebaseAndIssueToken(context.Background(), "token", "")
@@ -386,7 +392,7 @@ func TestVerifyFirebaseFindsByUID(t *testing.T) {
 		byPhone:    map[string]*domain.User{phone: existing},
 		byFirebase: map[string]*domain.User{uid: existing},
 	}
-	svc := NewService(&stubOTP{}, users, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: uid, phone: phone})
 
 	_, user, err := svc.VerifyFirebaseAndIssueToken(context.Background(), "token", "")
@@ -399,7 +405,7 @@ func TestVerifyFirebaseFindsByUID(t *testing.T) {
 }
 
 func TestVerifyFirebaseNoAccount(t *testing.T) {
-	svc := NewService(&stubOTP{}, &stubUsers{}, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, &stubUsers{}, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: "firebase-unknown", phone: "+919999000099"})
 	_, _, err := svc.VerifyFirebaseAndIssueToken(context.Background(), "token", "")
 	if !errors.Is(err, ErrNoAccount) {
@@ -414,7 +420,7 @@ func TestVerifyFirebaseInviteCreatesPendingTenant(t *testing.T) {
 		"owner-not-this": {ID: pid, InviteCode: "ABCD1234"},
 	}
 	users := &stubUsers{byPhone: map[string]*domain.User{}}
-	svc := NewService(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, stubTenantsNone{}, props, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: "firebase-join", phone: phone})
 
 	_, user, err := svc.VerifyFirebaseAndIssueToken(context.Background(), "token", "abcd1234")
@@ -430,7 +436,7 @@ func TestVerifyFirebaseInviteCreatesPendingTenant(t *testing.T) {
 }
 
 func TestVerifyFirebaseBadInvite(t *testing.T) {
-	svc := NewService(&stubOTP{}, &stubUsers{}, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, &stubUsers{}, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: "firebase-bad", phone: "+919999000077"})
 	_, _, err := svc.VerifyFirebaseAndIssueToken(context.Background(), "token", "NOPE0000")
 	if !errors.Is(err, ErrInvalidInvite) {
@@ -470,7 +476,7 @@ func TestVerifyFirebaseTenantCreatedWith10DigitPhone(t *testing.T) {
 		},
 	}
 	users := &stubUsers{byPhone: map[string]*domain.User{}}
-	svc := NewService(&stubOTP{}, users, tenants, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, tenants, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: "firebase-tenant-1", phone: "9876543210"})
 
@@ -516,7 +522,7 @@ func TestVerifyFirebaseReLinkGuards(t *testing.T) {
 	users.byFirebase[initialUID] = users.byPhone[phone]
 	users.byEmail = map[string]*domain.User{email: users.byPhone[phone]}
 
-	svc := NewService(&stubOTP{}, users, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 
 	// 1. Attacker signs in with the same phone via phone OTP, getting a different UID without verified email
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: attackerUID, phone: phone})
@@ -555,7 +561,7 @@ func TestVerifyFirebaseAndIssueToken_OwnerWithoutEmailDeniedRelink(t *testing.T)
 	}
 	users.byFirebase[initialUID] = users.byPhone[phone]
 
-	svc := NewService(&stubOTP{}, users, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, stubTenantsNone{}, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 
 	// Attacker tries to relink using the phone with a new Firebase UID
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: attackerUID, phone: phone})
@@ -598,7 +604,7 @@ func TestVerifyFirebaseAndIssueToken_TenantDeniedRelinkWithoutMatchingEmail(t *t
 			Status:     domain.TenantStatusActive,
 		},
 	}
-	svc := NewService(&stubOTP{}, users, tenants, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
+	svc := newTestFirebaseSvc(&stubOTP{}, users, tenants, stubProps{}, sms.NoopGateway{}, "otp-secret", "jwt-secret-long-enough")
 
 	// Recycled SIM holder tries to log in with the same phone but new Firebase UID
 	svc.SetFirebaseVerifier(stubFirebaseVerifier{uid: attackerUID, phone: phone})

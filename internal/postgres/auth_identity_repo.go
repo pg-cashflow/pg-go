@@ -129,7 +129,7 @@ func (r *AuthIdentityRepo) LinkUserIdentityAtomic(
 	ctx context.Context,
 	userID uuid.UUID,
 	projectID, firebaseUID, provider, linkMethod string,
-	auditTxFn func(ctx context.Context, tx pgx.Tx) error,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
 ) error {
 	return r.identRepo.LinkUserIdentityAtomic(ctx, userID, projectID, firebaseUID, provider, linkMethod, auditTxFn)
 }
@@ -138,7 +138,7 @@ func (r *AuthIdentityRepo) MergeUserIdentityAtomic(
 	ctx context.Context,
 	targetUserID, sourceUserID uuid.UUID,
 	projectID, firebaseUID, provider string,
-	auditTxFn func(ctx context.Context, tx pgx.Tx) error,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
 ) error {
 	return r.identRepo.MergeUserIdentityAtomic(ctx, targetUserID, sourceUserID, projectID, firebaseUID, provider, auditTxFn)
 }

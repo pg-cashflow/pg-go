@@ -51,18 +51,27 @@ func (r *RefreshTokenRepo) StoreRefreshTokenWithAuditHook(
 	ctx context.Context,
 	rt *domain.RefreshToken,
 	ev AuthAuditEvent,
-	auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) error,
+	auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) (func(), error),
 ) error {
-	return ExecuteInTx(ctx, r.db, func(tx pgx.Tx) error {
+	var onCommit func()
+	if err := ExecuteInTx(ctx, r.db, func(tx pgx.Tx) error {
 		if err := r.storeRefreshToken(ctx, tx, rt); err != nil {
 			return err
 		}
 		ev.SessionFamilyID = &rt.FamilyID
 		if auditTxFn != nil {
-			return auditTxFn(ctx, tx, ev)
+			var aerr error
+			onCommit, aerr = auditTxFn(ctx, tx, ev)
+			return aerr
 		}
 		return NewAuthAuditRepo(tx).Record(ctx, ev)
-	})
+	}); err != nil {
+		return err
+	}
+	if onCommit != nil {
+		onCommit()
+	}
+	return nil
 }
 
 func (r *RefreshTokenRepo) storeRefreshToken(ctx context.Context, db DBTX, rt *domain.RefreshToken) error {
@@ -280,12 +289,12 @@ func (r *RefreshTokenRepo) RotateTokenWithAuditHookTx(
 	oldHash string,
 	newRT *domain.RefreshToken,
 	successEv, replayEv *AuthAuditEvent,
-	auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) error,
+	auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) (func(), error),
 ) (*domain.RefreshToken, error) {
 	return r.rotateTokenTx(ctx, oldHash, newRT, successEv, replayEv, auditTxFn)
 }
 
-func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *AuthAuditEvent, auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) error) (*domain.RefreshToken, error) {
+func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *AuthAuditEvent, auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) (func(), error)) (*domain.RefreshToken, error) {
 	var tx pgx.Tx
 	var err error
 
@@ -494,14 +503,17 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 		return nil, fmt.Errorf("revoke current token: %w", err)
 	}
 
+	var onCommit func()
 	if successEv != nil {
 		ev := *successEv
 		ev.ActorID = &newRT.UserID
 		ev.SubjectUserID = &newRT.UserID
 		ev.SessionFamilyID = &newRT.FamilyID
 		if auditTxFn != nil {
-			if err := auditTxFn(ctx, tx, ev); err != nil {
-				return nil, fmt.Errorf("record refresh audit event: %w", err)
+			var aerr error
+			onCommit, aerr = auditTxFn(ctx, tx, ev)
+			if aerr != nil {
+				return nil, fmt.Errorf("record refresh audit event: %w", aerr)
 			}
 		} else if err := NewAuthAuditRepo(tx).Record(ctx, ev); err != nil {
 			return nil, fmt.Errorf("record refresh audit event: %w", err)
@@ -512,6 +524,9 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 		if err := tx.Commit(ctx); err != nil {
 			return nil, fmt.Errorf("commit rotate token tx: %w", err)
 		}
+	}
+	if onCommit != nil {
+		onCommit()
 	}
 
 	return newRT, nil

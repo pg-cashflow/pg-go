@@ -20,6 +20,7 @@ var (
 	authAuditRepoMissing      atomic.Uint64
 	authAuditDeliveryRetries  atomic.Uint64
 	authAuditDeliveryRecover  atomic.Uint64
+	authAuditReceiptFailures  atomic.Uint64
 	authAuditTotalLoss        atomic.Uint64
 	authAuditEventsMu         sync.Mutex
 	authAuditEventsByTypeOutc = make(map[string]uint64)
@@ -50,6 +51,11 @@ func RecordAuthAuditTotalLoss() {
 	authAuditTotalLoss.Add(1)
 }
 
+// RecordAuthAuditReceiptFailure increments the counter when spool preparation succeeded but transactional receipt insertion failed.
+func RecordAuthAuditReceiptFailure() {
+	authAuditReceiptFailures.Add(1)
+}
+
 type apiAtomicAuditTelemetry struct{}
 
 // NewAtomicAuditTelemetry returns an auth.AtomicAuditTelemetry backed by the API metrics counters.
@@ -59,6 +65,10 @@ func NewAtomicAuditTelemetry() auth.AtomicAuditTelemetry {
 
 func (apiAtomicAuditTelemetry) RecordDBWriteFailure(_ string) {
 	RecordAuthAuditWriteFailure()
+}
+
+func (apiAtomicAuditTelemetry) RecordReceiptFailure(_ string) {
+	RecordAuthAuditReceiptFailure()
 }
 
 func (apiAtomicAuditTelemetry) RecordTotalLoss(_ string) {
@@ -96,6 +106,7 @@ type MetricsResponse struct {
 	AuthAuditRepoMissing       uint64                           `json:"auth_audit_repository_missing_total"`
 	AuthAuditDeliveryRetries   uint64                           `json:"auth_audit_delivery_retries_total"`
 	AuthAuditDeliveryRecovered uint64                           `json:"auth_audit_delivery_recovered_total"`
+	AuthAuditReceiptFailures   uint64                           `json:"auth_audit_receipt_failures_total"`
 	AuthAuditTotalLoss         uint64                           `json:"auth_audit_total_loss_total"`
 	AuthAuditReadiness         *auth.AuthAuditReadinessSnapshot `json:"auth_audit_readiness,omitempty"`
 }
@@ -257,6 +268,10 @@ auth_audit_delivery_recovered_total %d
 # HELP auth_audit_total_loss_total Total authentication audit events lost when both database and durable spool failed.
 # TYPE auth_audit_total_loss_total counter
 auth_audit_total_loss_total %d
+
+# HELP auth_audit_receipt_failures_total Total transactional spool receipt insertion failures after successful spool prepare.
+# TYPE auth_audit_receipt_failures_total counter
+auth_audit_receipt_failures_total %d
 `,
 			rtMetrics.NumGoroutine,
 			rtMetrics.AllocBytes,
@@ -273,6 +288,7 @@ auth_audit_total_loss_total %d
 			authAuditDeliveryRetries.Load(),
 			authAuditDeliveryRecover.Load(),
 			authAuditTotalLoss.Load(),
+			authAuditReceiptFailures.Load(),
 		)
 
 		if outboxMetrics != nil {
@@ -353,6 +369,7 @@ auth_audit_recoveries_total %d
 		AuthAuditRepoMissing:       authAuditRepoMissing.Load(),
 		AuthAuditDeliveryRetries:   authAuditDeliveryRetries.Load(),
 		AuthAuditDeliveryRecovered: authAuditDeliveryRecover.Load(),
+		AuthAuditReceiptFailures:   authAuditReceiptFailures.Load(),
 		AuthAuditTotalLoss:         authAuditTotalLoss.Load(),
 		AuthAuditReadiness:         readinessSnap,
 	})

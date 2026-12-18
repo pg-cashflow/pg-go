@@ -169,17 +169,24 @@ func (m *memMFARepo) RevokeAllUserElevations(_ context.Context, userID uuid.UUID
 	return nil
 }
 
-func (m *memMFARepo) ConfirmTOTPEnrollmentAndElevate(ctx context.Context, userID, familyID uuid.UUID, step int64, codeHashes []string, method string, expiresAt time.Time, auditTxFn func(context.Context, pgx.Tx) error) error {
-	if err := auditTxFn(ctx, nil); err != nil {
+func (m *memMFARepo) ConfirmTOTPEnrollmentAndElevate(ctx context.Context, userID, familyID uuid.UUID, step int64, codeHashes []string, method string, expiresAt time.Time, auditTxFn func(context.Context, pgx.Tx) (func(), error)) error {
+	onCommit, err := auditTxFn(ctx, nil)
+	if err != nil {
 		return err
 	}
 	if err := m.EnableTOTPAndReplaceRecoveryCodes(ctx, userID, step, codeHashes); err != nil {
 		return err
 	}
-	return m.ElevateSessionFamily(ctx, userID, familyID, method, expiresAt)
+	if err := m.ElevateSessionFamily(ctx, userID, familyID, method, expiresAt); err != nil {
+		return err
+	}
+	if onCommit != nil {
+		onCommit()
+	}
+	return nil
 }
 
-func (m *memMFARepo) ConsumeTOTPStepAndElevate(ctx context.Context, userID, familyID uuid.UUID, step int64, method string, expiresAt time.Time, auditTxFn func(context.Context, pgx.Tx) error) (bool, error) {
+func (m *memMFARepo) ConsumeTOTPStepAndElevate(ctx context.Context, userID, familyID uuid.UUID, step int64, method string, expiresAt time.Time, auditTxFn func(context.Context, pgx.Tx) (func(), error)) (bool, error) {
 	m.mu.Lock()
 	st, ok := m.totp[userID]
 	if !ok || !st.Enabled || st.LastUsedStep >= step {
@@ -187,7 +194,8 @@ func (m *memMFARepo) ConsumeTOTPStepAndElevate(ctx context.Context, userID, fami
 		return false, nil
 	}
 	m.mu.Unlock()
-	if err := auditTxFn(ctx, nil); err != nil {
+	onCommit, err := auditTxFn(ctx, nil)
+	if err != nil {
 		return false, err
 	}
 	consumed, err := m.ConsumeTOTPStep(ctx, userID, step)
@@ -197,10 +205,13 @@ func (m *memMFARepo) ConsumeTOTPStepAndElevate(ctx context.Context, userID, fami
 	if err := m.ElevateSessionFamily(ctx, userID, familyID, method, expiresAt); err != nil {
 		return false, err
 	}
+	if onCommit != nil {
+		onCommit()
+	}
 	return true, nil
 }
 
-func (m *memMFARepo) ConsumeRecoveryCodeAndElevate(ctx context.Context, userID, familyID uuid.UUID, codeHash, method string, expiresAt time.Time, auditTxFn func(context.Context, pgx.Tx) error) (bool, error) {
+func (m *memMFARepo) ConsumeRecoveryCodeAndElevate(ctx context.Context, userID, familyID uuid.UUID, codeHash, method string, expiresAt time.Time, auditTxFn func(context.Context, pgx.Tx) (func(), error)) (bool, error) {
 	m.mu.Lock()
 	codes := m.recovery[userID]
 	used, ok := codes[codeHash]
@@ -209,7 +220,8 @@ func (m *memMFARepo) ConsumeRecoveryCodeAndElevate(ctx context.Context, userID, 
 		return false, nil
 	}
 	m.mu.Unlock()
-	if err := auditTxFn(ctx, nil); err != nil {
+	onCommit, err := auditTxFn(ctx, nil)
+	if err != nil {
 		return false, err
 	}
 	consumed, err := m.ConsumeRecoveryCode(ctx, userID, codeHash)
@@ -219,13 +231,16 @@ func (m *memMFARepo) ConsumeRecoveryCodeAndElevate(ctx context.Context, userID, 
 	if err := m.ElevateSessionFamily(ctx, userID, familyID, method, expiresAt); err != nil {
 		return false, err
 	}
+	if onCommit != nil {
+		onCommit()
+	}
 	return true, nil
 }
 
 type noopAtomicAudit struct{}
 
-func (noopAtomicAudit) RecordInTx(context.Context, pgx.Tx, postgres.AuthAuditEvent) error {
-	return nil
+func (noopAtomicAudit) RecordInTx(context.Context, pgx.Tx, postgres.AuthAuditEvent) (func(), error) {
+	return func() {}, nil
 }
 
 func (m *memMFARepo) CreateManagerBootstrapToken(_ context.Context, _, ownerPropID, managerID uuid.UUID, tokenHash, _ string, expiresAt time.Time) error {

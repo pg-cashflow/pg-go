@@ -228,12 +228,13 @@ func (r *MFARepo) ConfirmTOTPEnrollmentAndElevate(
 	codeHashes []string,
 	method string,
 	expiresAt time.Time,
-	auditTxFn func(ctx context.Context, tx pgx.Tx) error,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
 ) error {
 	if auditTxFn == nil {
 		return fmt.Errorf("mfa: atomic audit hook is required")
 	}
-	return WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+	var onCommit func()
+	if err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE user_mfa_totp
 			SET enabled = true,
@@ -269,8 +270,16 @@ func (r *MFARepo) ConfirmTOTPEnrollmentAndElevate(
 		if err := elevateSessionFamilyTx(ctx, tx, userID, familyID, method, expiresAt); err != nil {
 			return fmt.Errorf("elevate session family: %w", err)
 		}
-		return auditTxFn(ctx, tx)
-	})
+		var aerr error
+		onCommit, aerr = auditTxFn(ctx, tx)
+		return aerr
+	}); err != nil {
+		return err
+	}
+	if onCommit != nil {
+		onCommit()
+	}
+	return nil
 }
 
 // ConsumeTOTPStepAndElevate atomically consumes a TOTP step, elevates the session family,
@@ -281,12 +290,13 @@ func (r *MFARepo) ConsumeTOTPStepAndElevate(
 	step int64,
 	method string,
 	expiresAt time.Time,
-	auditTxFn func(ctx context.Context, tx pgx.Tx) error,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
 ) (bool, error) {
 	if auditTxFn == nil {
 		return false, fmt.Errorf("mfa: atomic audit hook is required")
 	}
 	var consumed bool
+	var onCommit func()
 	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE user_mfa_totp
@@ -309,14 +319,19 @@ func (r *MFARepo) ConsumeTOTPStepAndElevate(
 		if err := elevateSessionFamilyTx(ctx, tx, userID, familyID, method, expiresAt); err != nil {
 			return fmt.Errorf("elevate session family: %w", err)
 		}
-		if err := auditTxFn(ctx, tx); err != nil {
-			return err
+		var aerr error
+		onCommit, aerr = auditTxFn(ctx, tx)
+		if aerr != nil {
+			return aerr
 		}
 		consumed = true
 		return nil
 	})
 	if err != nil {
 		return false, err
+	}
+	if consumed && onCommit != nil {
+		onCommit()
 	}
 	return consumed, nil
 }
@@ -329,12 +344,13 @@ func (r *MFARepo) ConsumeRecoveryCodeAndElevate(
 	codeHash string,
 	method string,
 	expiresAt time.Time,
-	auditTxFn func(ctx context.Context, tx pgx.Tx) error,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
 ) (bool, error) {
 	if auditTxFn == nil {
 		return false, fmt.Errorf("mfa: atomic audit hook is required")
 	}
 	var consumed bool
+	var onCommit func()
 	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE user_mfa_recovery_codes
@@ -353,14 +369,19 @@ func (r *MFARepo) ConsumeRecoveryCodeAndElevate(
 		if err := elevateSessionFamilyTx(ctx, tx, userID, familyID, method, expiresAt); err != nil {
 			return fmt.Errorf("elevate session family: %w", err)
 		}
-		if err := auditTxFn(ctx, tx); err != nil {
-			return err
+		var aerr error
+		onCommit, aerr = auditTxFn(ctx, tx)
+		if aerr != nil {
+			return aerr
 		}
 		consumed = true
 		return nil
 	})
 	if err != nil {
 		return false, err
+	}
+	if consumed && onCommit != nil {
+		onCommit()
 	}
 	return consumed, nil
 }

@@ -159,8 +159,8 @@ func (s *Service) SetAuditHMACKey(key string) {
 }
 
 type auditedHookRefreshRepo interface {
-	StoreRefreshTokenWithAuditHook(ctx context.Context, rt *domain.RefreshToken, ev postgres.AuthAuditEvent, auditTxFn func(ctx context.Context, tx pgx.Tx, ev postgres.AuthAuditEvent) error) error
-	RotateTokenWithAuditHookTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *postgres.AuthAuditEvent, auditTxFn func(ctx context.Context, tx pgx.Tx, ev postgres.AuthAuditEvent) error) (*domain.RefreshToken, error)
+	StoreRefreshTokenWithAuditHook(ctx context.Context, rt *domain.RefreshToken, ev postgres.AuthAuditEvent, auditTxFn func(ctx context.Context, tx pgx.Tx, ev postgres.AuthAuditEvent) (func(), error)) error
+	RotateTokenWithAuditHookTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *postgres.AuthAuditEvent, auditTxFn func(ctx context.Context, tx pgx.Tx, ev postgres.AuthAuditEvent) (func(), error)) (*domain.RefreshToken, error)
 }
 
 type auditedRefreshRepo interface {
@@ -769,10 +769,28 @@ func (s *Service) safeCreateUser(ctx context.Context, u *domain.User) error {
 }
 
 func (s *Service) linkIdentity(ctx context.Context, userID uuid.UUID, ident FirebaseIdentity, linkMethod string) error {
-	if repo, ok := s.users.(UserIdentityRepository); ok {
-		return repo.LinkUserIdentity(ctx, userID, ident.ProjectID, ident.UID, ident.Provider, linkMethod)
+	if s.atomicAudit == nil {
+		return ErrAtomicAuditUnavailable
 	}
-	return s.users.LinkFirebaseUID(ctx, userID, ident.UID)
+	atomicRepo, ok := s.users.(AtomicUserIdentityRepository)
+	if !ok {
+		return ErrAtomicAuditUnavailable
+	}
+	eventType := "auth.identity.auto_link"
+	if linkMethod == "signup_phone" || linkMethod == "signup_email" || linkMethod == "firebase_signup" {
+		eventType = "auth.identity.signup_link"
+	}
+	ev := postgres.AuthAuditEvent{
+		EventType:     eventType,
+		Outcome:       "success",
+		ActorID:       &userID,
+		SubjectUserID: &userID,
+		AuthMethod:    "firebase",
+		Metadata:      map[string]any{"link_method": linkMethod},
+	}
+	return atomicRepo.LinkUserIdentityAtomic(ctx, userID, ident.ProjectID, ident.UID, ident.Provider, linkMethod, func(txCtx context.Context, tx pgx.Tx) (func(), error) {
+		return s.atomicAudit.RecordInTx(txCtx, tx, ev)
+	})
 }
 
 // ListIdentities returns all external Firebase identities linked to the user.
@@ -799,8 +817,8 @@ func (s *Service) ListIdentities(ctx context.Context, userID uuid.UUID) ([]UserI
 // AtomicUserIdentityRepository supports single-transaction identity linking/merging
 // with mandatory central auth_audit_events persistence.
 type AtomicUserIdentityRepository interface {
-	LinkUserIdentityAtomic(ctx context.Context, userID uuid.UUID, projectID, firebaseUID, provider, linkMethod string, auditTxFn func(ctx context.Context, tx pgx.Tx) error) error
-	MergeUserIdentityAtomic(ctx context.Context, targetUserID, sourceUserID uuid.UUID, projectID, firebaseUID, provider string, auditTxFn func(ctx context.Context, tx pgx.Tx) error) error
+	LinkUserIdentityAtomic(ctx context.Context, userID uuid.UUID, projectID, firebaseUID, provider, linkMethod string, auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error)) error
+	MergeUserIdentityAtomic(ctx context.Context, targetUserID, sourceUserID uuid.UUID, projectID, firebaseUID, provider string, auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error)) error
 }
 
 // LinkIdentity attaches a Firebase identity (typically after client-side linkWithCredential)
@@ -838,7 +856,7 @@ func (s *Service) LinkIdentity(ctx context.Context, userID uuid.UUID, idToken st
 		SubjectUserID: &userID,
 		AuthMethod:    "firebase",
 	}
-	return atomicRepo.LinkUserIdentityAtomic(ctx, userID, ident.ProjectID, ident.UID, ident.Provider, "firebase_link", func(txCtx context.Context, tx pgx.Tx) error {
+	return atomicRepo.LinkUserIdentityAtomic(ctx, userID, ident.ProjectID, ident.UID, ident.Provider, "firebase_link", func(txCtx context.Context, tx pgx.Tx) (func(), error) {
 		return s.atomicAudit.RecordInTx(txCtx, tx, ev)
 	})
 }
@@ -897,7 +915,7 @@ func (s *Service) MergeIdentity(ctx context.Context, currentUserID uuid.UUID, cu
 		SubjectUserID: &currentUserID,
 		AuthMethod:    "firebase",
 	}
-	return atomicRepo.MergeUserIdentityAtomic(ctx, currentUserID, sourceUserID, secIdent.ProjectID, secIdent.UID, secIdent.Provider, func(txCtx context.Context, tx pgx.Tx) error {
+	return atomicRepo.MergeUserIdentityAtomic(ctx, currentUserID, sourceUserID, secIdent.ProjectID, secIdent.UID, secIdent.Provider, func(txCtx context.Context, tx pgx.Tx) (func(), error) {
 		return s.atomicAudit.RecordInTx(txCtx, tx, ev)
 	})
 }
@@ -974,7 +992,7 @@ func (s *Service) IssueSessionWithClient(ctx context.Context, user *domain.User,
 			ClientIPFingerprint: s.auditIPFingerprint(ipAddress),
 			Metadata:            map[string]any{"role": string(user.Role)},
 		}
-		if err := hooked.StoreRefreshTokenWithAuditHook(ctx, rt, ev, func(txCtx context.Context, tx pgx.Tx, auditEv postgres.AuthAuditEvent) error {
+		if err := hooked.StoreRefreshTokenWithAuditHook(ctx, rt, ev, func(txCtx context.Context, tx pgx.Tx, auditEv postgres.AuthAuditEvent) (func(), error) {
 			return s.atomicAudit.RecordInTx(txCtx, tx, auditEv)
 		}); err != nil {
 			return "", "", fmt.Errorf("store refresh token with audit: %w", err)
@@ -1151,7 +1169,7 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 			IdentityFingerprint: identFP,
 			ClientIPFingerprint: s.auditIPFingerprint(ipAddress),
 		}
-		rotatedRT, err = hooked.RotateTokenWithAuditHookTx(ctx, oldHash, newRT, successEv, replayEv, func(txCtx context.Context, tx pgx.Tx, auditEv postgres.AuthAuditEvent) error {
+		rotatedRT, err = hooked.RotateTokenWithAuditHookTx(ctx, oldHash, newRT, successEv, replayEv, func(txCtx context.Context, tx pgx.Tx, auditEv postgres.AuthAuditEvent) (func(), error) {
 			return s.atomicAudit.RecordInTx(txCtx, tx, auditEv)
 		})
 	} else if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {

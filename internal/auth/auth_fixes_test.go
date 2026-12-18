@@ -120,22 +120,38 @@ func (r *stubF1UserRepo) MergeUserIdentity(_ context.Context, targetUserID, _ uu
 	return nil
 }
 
-func (r *stubF1UserRepo) LinkUserIdentityAtomic(ctx context.Context, userID uuid.UUID, projectID, firebaseUID, provider, linkMethod string, auditTxFn func(context.Context, pgx.Tx) error) error {
-	if auditTxFn != nil {
-		if err := auditTxFn(ctx, nil); err != nil {
-			return err
-		}
+func (r *stubF1UserRepo) LinkUserIdentityAtomic(ctx context.Context, userID uuid.UUID, projectID, firebaseUID, provider, linkMethod string, auditTxFn func(context.Context, pgx.Tx) (func(), error)) error {
+	if auditTxFn == nil {
+		return errors.New("auditTxFn required")
 	}
-	return r.LinkUserIdentity(ctx, userID, projectID, firebaseUID, provider, linkMethod)
+	onCommit, err := auditTxFn(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := r.LinkUserIdentity(ctx, userID, projectID, firebaseUID, provider, linkMethod); err != nil {
+		return err
+	}
+	if onCommit != nil {
+		onCommit()
+	}
+	return nil
 }
 
-func (r *stubF1UserRepo) MergeUserIdentityAtomic(ctx context.Context, targetUserID, sourceUserID uuid.UUID, projectID, firebaseUID, provider string, auditTxFn func(context.Context, pgx.Tx) error) error {
-	if auditTxFn != nil {
-		if err := auditTxFn(ctx, nil); err != nil {
-			return err
-		}
+func (r *stubF1UserRepo) MergeUserIdentityAtomic(ctx context.Context, targetUserID, sourceUserID uuid.UUID, projectID, firebaseUID, provider string, auditTxFn func(context.Context, pgx.Tx) (func(), error)) error {
+	if auditTxFn == nil {
+		return errors.New("auditTxFn required")
 	}
-	return r.MergeUserIdentity(ctx, targetUserID, sourceUserID, projectID, firebaseUID, provider)
+	onCommit, err := auditTxFn(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := r.MergeUserIdentity(ctx, targetUserID, sourceUserID, projectID, firebaseUID, provider); err != nil {
+		return err
+	}
+	if onCommit != nil {
+		onCommit()
+	}
+	return nil
 }
 
 type stubFixesFirebaseVerifier struct {

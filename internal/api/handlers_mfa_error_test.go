@@ -41,8 +41,8 @@ type failingAtomicAudit struct {
 	err error
 }
 
-func (f *failingAtomicAudit) RecordInTx(_ context.Context, _ pgx.Tx, _ postgres.AuthAuditEvent) error {
-	return f.err
+func (f *failingAtomicAudit) RecordInTx(_ context.Context, _ pgx.Tx, _ postgres.AuthAuditEvent) (func(), error) {
+	return nil, f.err
 }
 
 func TestMFAHandlers_ErrorMappingAndAuditFailurePolicy(t *testing.T) {

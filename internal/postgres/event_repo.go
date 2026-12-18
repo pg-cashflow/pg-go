@@ -266,8 +266,8 @@ func (r *UserRepo) LinkUserIdentity(ctx context.Context, userID uuid.UUID, proje
 	}
 	var tx pgx.Tx
 	var err error
-	if _, ok := r.db.(beginner); ok {
-		return r.LinkUserIdentityAtomic(ctx, userID, projectID, firebaseUID, provider, linkMethod, nil)
+	if b, ok := r.db.(beginner); ok {
+		return r.linkUserIdentityTx(ctx, b, userID, projectID, firebaseUID, provider, linkMethod, nil)
 	}
 	if t, ok := r.db.(pgx.Tx); ok {
 		tx = t
@@ -358,12 +358,52 @@ func (r *UserRepo) LinkUserIdentity(ctx context.Context, userID uuid.UUID, proje
 }
 
 // LinkUserIdentityAtomic links an external Firebase identity, records user_identity_audit_events,
-// and executes auditTxFn inside the same PostgreSQL transaction.
+// and executes mandatory auditTxFn inside the same PostgreSQL transaction.
 func (r *UserRepo) LinkUserIdentityAtomic(
 	ctx context.Context,
 	userID uuid.UUID,
 	projectID, firebaseUID, provider, linkMethod string,
-	auditTxFn func(ctx context.Context, tx pgx.Tx) error,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
+) error {
+	if auditTxFn == nil {
+		return fmt.Errorf("link identity atomic: central audit hook is required")
+	}
+	type beginner interface {
+		Begin(context.Context) (pgx.Tx, error)
+	}
+	if b, ok := r.db.(beginner); ok {
+		return r.linkUserIdentityTx(ctx, b, userID, projectID, firebaseUID, provider, linkMethod, auditTxFn)
+	}
+	if t, ok := r.db.(pgx.Tx); ok {
+		return r.linkUserIdentityWithTx(ctx, t, false, userID, projectID, firebaseUID, provider, linkMethod, auditTxFn)
+	}
+	return fmt.Errorf("link identity: requires pool or tx")
+}
+
+func (r *UserRepo) linkUserIdentityTx(
+	ctx context.Context,
+	b interface {
+		Begin(context.Context) (pgx.Tx, error)
+	},
+	userID uuid.UUID,
+	projectID, firebaseUID, provider, linkMethod string,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
+) error {
+	tx, err := b.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("link identity: begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	return r.linkUserIdentityWithTx(ctx, tx, true, userID, projectID, firebaseUID, provider, linkMethod, auditTxFn)
+}
+
+func (r *UserRepo) linkUserIdentityWithTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	commitTx bool,
+	userID uuid.UUID,
+	projectID, firebaseUID, provider, linkMethod string,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
 ) error {
 	if provider == "" {
 		provider = "firebase"
@@ -371,26 +411,10 @@ func (r *UserRepo) LinkUserIdentityAtomic(
 	if linkMethod == "" {
 		linkMethod = "firebase_link"
 	}
-	type beginner interface {
-		Begin(context.Context) (pgx.Tx, error)
-	}
-	var tx pgx.Tx
-	var err error
-	if b, ok := r.db.(beginner); ok {
-		tx, err = b.Begin(ctx)
-		if err != nil {
-			return fmt.Errorf("link identity: begin tx: %w", err)
-		}
-		defer tx.Rollback(ctx) //nolint:errcheck
-	} else if t, ok := r.db.(pgx.Tx); ok {
-		tx = t
-	} else {
-		return fmt.Errorf("link identity: requires pool or tx")
-	}
 
 	var existingOwner uuid.UUID
 	var existingStatus string
-	err = tx.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
 		SELECT user_id, status FROM user_identities
 		WHERE firebase_project_id = $1 AND firebase_uid = $2
 		FOR UPDATE`,
@@ -409,13 +433,21 @@ func (r *UserRepo) LinkUserIdentityAtomic(
 			projectID, firebaseUID); err != nil {
 			return fmt.Errorf("link identity: touch auth ts: %w", err)
 		}
+		var onCommit func()
 		if auditTxFn != nil {
-			if err := auditTxFn(ctx, tx); err != nil {
+			var aerr error
+			onCommit, aerr = auditTxFn(ctx, tx)
+			if aerr != nil {
+				return aerr
+			}
+		}
+		if commitTx {
+			if err := tx.Commit(ctx); err != nil {
 				return err
 			}
 		}
-		if _, ok := r.db.(beginner); ok {
-			return tx.Commit(ctx)
+		if onCommit != nil {
+			onCommit()
 		}
 		return nil
 	}
@@ -441,13 +473,21 @@ func (r *UserRepo) LinkUserIdentityAtomic(
 		userID, projectID, firebaseUID, provider, linkMethod); err != nil {
 		return fmt.Errorf("link identity: append audit event: %w", err)
 	}
+	var onCommit func()
 	if auditTxFn != nil {
-		if err := auditTxFn(ctx, tx); err != nil {
+		var aerr error
+		onCommit, aerr = auditTxFn(ctx, tx)
+		if aerr != nil {
+			return aerr
+		}
+	}
+	if commitTx {
+		if err := tx.Commit(ctx); err != nil {
 			return err
 		}
 	}
-	if _, ok := r.db.(beginner); ok {
-		return tx.Commit(ctx)
+	if onCommit != nil {
+		onCommit()
 	}
 	return nil
 }
@@ -455,87 +495,28 @@ func (r *UserRepo) LinkUserIdentityAtomic(
 // MergeUserIdentity atomically reassigns a secondary Firebase UID from sourceUserID to targetUserID
 // and records an immutable audit event.
 func (r *UserRepo) MergeUserIdentity(ctx context.Context, targetUserID, sourceUserID uuid.UUID, projectID, firebaseUID, provider string) error {
-	if provider == "" {
-		provider = "firebase"
-	}
-	var err error
-	type beginner interface {
-		Begin(context.Context) (pgx.Tx, error)
-	}
-	var tx pgx.Tx
-	if b, ok := r.db.(beginner); ok {
-		tx, err = b.Begin(ctx)
-		if err != nil {
-			return fmt.Errorf("begin merge identity tx: %w", err)
-		}
-		defer tx.Rollback(ctx)
-	} else if t, ok := r.db.(pgx.Tx); ok {
-		tx = t
-	} else {
-		return fmt.Errorf("merge user identity requires pool or tx")
-	}
-
-	// Lock identity row if present
-	var existingOwner uuid.UUID
-	err = tx.QueryRow(ctx, `
-		SELECT user_id FROM user_identities
-		WHERE firebase_project_id = $1 AND firebase_uid = $2
-		FOR UPDATE`, projectID, firebaseUID).Scan(&existingOwner)
-	if err != nil && err != pgx.ErrNoRows {
-		return fmt.Errorf("lock identity for merge: %w", err)
-	}
-	if err == nil {
-		if _, err := tx.Exec(ctx, `
-			UPDATE user_identities
-			SET user_id = $1, status = 'active', link_method = 'verified_merge', linked_at = NOW(), last_authenticated_at = NOW()
-			WHERE firebase_project_id = $2 AND firebase_uid = $3`,
-			targetUserID, projectID, firebaseUID); err != nil {
-			return fmt.Errorf("reassign user identity: %w", err)
-		}
-	} else {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO user_identities (user_id, firebase_project_id, firebase_uid, provider, status, link_method, last_authenticated_at)
-			VALUES ($1, $2, $3, $4, 'active', 'verified_merge', NOW())`,
-			targetUserID, projectID, firebaseUID, provider); err != nil {
-			return fmt.Errorf("insert merged user identity: %w", err)
-		}
-	}
-
-	// Clear legacy firebase_uid on sourceUserID if it pointed to this UID so it can't shadow.
-	if sourceUserID != uuid.Nil && sourceUserID != targetUserID {
-		if _, err := tx.Exec(ctx, `UPDATE users SET firebase_uid = NULL WHERE id = $1 AND firebase_uid = $2`, sourceUserID, firebaseUID); err != nil {
-			return fmt.Errorf("clear source legacy firebase_uid: %w", err)
-		}
-		if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = NOW() WHERE user_id = $1 AND revoked = FALSE`, sourceUserID); err != nil {
-			return fmt.Errorf("revoke source user tokens: %w", err)
-		}
-	}
-
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO user_identity_audit_events (user_id, actor_user_id, event_type, firebase_project_id, firebase_uid, source_user_id, metadata)
-		VALUES ($1, $1, 'identity_merged', $2, $3, NULLIF($4::text, '')::uuid, jsonb_build_object('provider', $5::text))`,
-		targetUserID, projectID, firebaseUID, func() string {
-			if sourceUserID == uuid.Nil {
-				return ""
-			}
-			return sourceUserID.String()
-		}(), provider); err != nil {
-		return fmt.Errorf("audit identity merge: %w", err)
-	}
-
-	if _, ok := r.db.(beginner); ok {
-		return tx.Commit(ctx)
-	}
-	return nil
+	return r.mergeUserIdentity(ctx, targetUserID, sourceUserID, projectID, firebaseUID, provider, nil)
 }
 
 // MergeUserIdentityAtomic reassigns a secondary Firebase UID from sourceUserID to targetUserID,
-// records user_identity_audit_events, and executes auditTxFn inside the same PostgreSQL transaction.
+// records user_identity_audit_events, and executes mandatory auditTxFn inside the same PostgreSQL transaction.
 func (r *UserRepo) MergeUserIdentityAtomic(
 	ctx context.Context,
 	targetUserID, sourceUserID uuid.UUID,
 	projectID, firebaseUID, provider string,
-	auditTxFn func(ctx context.Context, tx pgx.Tx) error,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
+) error {
+	if auditTxFn == nil {
+		return fmt.Errorf("merge identity atomic: central audit hook is required")
+	}
+	return r.mergeUserIdentity(ctx, targetUserID, sourceUserID, projectID, firebaseUID, provider, auditTxFn)
+}
+
+func (r *UserRepo) mergeUserIdentity(
+	ctx context.Context,
+	targetUserID, sourceUserID uuid.UUID,
+	projectID, firebaseUID, provider string,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
 ) error {
 	if provider == "" {
 		provider = "firebase"
@@ -545,29 +526,63 @@ func (r *UserRepo) MergeUserIdentityAtomic(
 		Begin(context.Context) (pgx.Tx, error)
 	}
 	var tx pgx.Tx
+	commitTx := false
 	if b, ok := r.db.(beginner); ok {
 		tx, err = b.Begin(ctx)
 		if err != nil {
 			return fmt.Errorf("begin merge identity tx: %w", err)
 		}
 		defer tx.Rollback(ctx)
+		commitTx = true
 	} else if t, ok := r.db.(pgx.Tx); ok {
 		tx = t
 	} else {
 		return fmt.Errorf("merge user identity requires pool or tx")
 	}
 
-	_, err = tx.Exec(ctx, `
-		INSERT INTO user_identities (user_id, firebase_project_id, firebase_uid, provider, link_method, status)
-		VALUES ($1, $2, $3, $4, 'explicit_merge', 'active')
-		ON CONFLICT (firebase_project_id, firebase_uid) DO UPDATE
-		SET user_id = EXCLUDED.user_id,
-		    link_method = 'explicit_merge',
-		    status = 'active',
-		    last_authenticated_at = NOW()
-	`, targetUserID, projectID, firebaseUID, provider)
-	if err != nil {
-		return fmt.Errorf("merge identity upsert: %w", err)
+	// Lock identity row if present and enforce ownership inside the transaction (F-08).
+	var existingOwner uuid.UUID
+	var existingStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT user_id, status FROM user_identities
+		WHERE firebase_project_id = $1 AND firebase_uid = $2
+		FOR UPDATE`, projectID, firebaseUID).Scan(&existingOwner, &existingStatus)
+	if err != nil && err != pgx.ErrNoRows {
+		return fmt.Errorf("lock identity for merge: %w", err)
+	}
+	if err == nil {
+		if existingStatus == "revoked" {
+			return fmt.Errorf("identity has been revoked and cannot be merged")
+		}
+		if existingOwner != targetUserID && (sourceUserID == uuid.Nil || existingOwner != sourceUserID) {
+			return fmt.Errorf("identity already linked to another account")
+		}
+		tag, uerr := tx.Exec(ctx, `
+			UPDATE user_identities
+			SET user_id = $1, status = 'active', link_method = 'verified_merge', linked_at = NOW(), last_authenticated_at = NOW()
+			WHERE firebase_project_id = $2
+			  AND firebase_uid = $3
+			  AND user_id = $4
+			  AND status <> 'revoked'`,
+			targetUserID, projectID, firebaseUID, existingOwner)
+		if uerr != nil {
+			return fmt.Errorf("reassign user identity: %w", uerr)
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("merge identity conditional update failed: concurrent owner/status change")
+		}
+	} else {
+		tag, ierr := tx.Exec(ctx, `
+			INSERT INTO user_identities (user_id, firebase_project_id, firebase_uid, provider, status, link_method, last_authenticated_at)
+			VALUES ($1, $2, $3, $4, 'active', 'verified_merge', NOW())
+			ON CONFLICT (firebase_project_id, firebase_uid) DO NOTHING`,
+			targetUserID, projectID, firebaseUID, provider)
+		if ierr != nil {
+			return fmt.Errorf("insert merged user identity: %w", ierr)
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("merge identity insert conflicted — concurrent claim detected for (project=%s uid=%s)", projectID, firebaseUID)
+		}
 	}
 
 	if sourceUserID != uuid.Nil && sourceUserID != targetUserID {
@@ -591,14 +606,22 @@ func (r *UserRepo) MergeUserIdentityAtomic(
 		return fmt.Errorf("audit identity merge: %w", err)
 	}
 
+	var onCommit func()
 	if auditTxFn != nil {
-		if err := auditTxFn(ctx, tx); err != nil {
-			return err
+		var aerr error
+		onCommit, aerr = auditTxFn(ctx, tx)
+		if aerr != nil {
+			return aerr
 		}
 	}
 
-	if _, ok := r.db.(beginner); ok {
-		return tx.Commit(ctx)
+	if commitTx {
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+	}
+	if onCommit != nil {
+		onCommit()
 	}
 	return nil
 }

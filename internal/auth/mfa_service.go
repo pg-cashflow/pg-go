@@ -53,9 +53,9 @@ type MFARepository interface {
 // AtomicMFARepository executes MFA state transitions, family elevation, and required
 // audit persistence in a single PostgreSQL transaction.
 type AtomicMFARepository interface {
-	ConfirmTOTPEnrollmentAndElevate(ctx context.Context, userID, familyID uuid.UUID, step int64, codeHashes []string, method string, expiresAt time.Time, auditTxFn func(ctx context.Context, tx pgx.Tx) error) error
-	ConsumeTOTPStepAndElevate(ctx context.Context, userID, familyID uuid.UUID, step int64, method string, expiresAt time.Time, auditTxFn func(ctx context.Context, tx pgx.Tx) error) (bool, error)
-	ConsumeRecoveryCodeAndElevate(ctx context.Context, userID, familyID uuid.UUID, codeHash, method string, expiresAt time.Time, auditTxFn func(ctx context.Context, tx pgx.Tx) error) (bool, error)
+	ConfirmTOTPEnrollmentAndElevate(ctx context.Context, userID, familyID uuid.UUID, step int64, codeHashes []string, method string, expiresAt time.Time, auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error)) error
+	ConsumeTOTPStepAndElevate(ctx context.Context, userID, familyID uuid.UUID, step int64, method string, expiresAt time.Time, auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error)) (bool, error)
+	ConsumeRecoveryCodeAndElevate(ctx context.Context, userID, familyID uuid.UUID, codeHash, method string, expiresAt time.Time, auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error)) (bool, error)
 }
 
 // MFAElevationLookup is an optional extension of UserLookup for authoritative DB checks in middleware.
@@ -259,7 +259,7 @@ func (s *Service) ConfirmTOTPEnrollment(ctx context.Context, user *domain.User, 
 		hashes,
 		mfaElevationMethodTOTP,
 		time.Now().UTC().Add(RefreshTokenTTL),
-		func(txCtx context.Context, tx pgx.Tx) error {
+		func(txCtx context.Context, tx pgx.Tx) (func(), error) {
 			return s.atomicAudit.RecordInTx(txCtx, tx, ev)
 		},
 	); err != nil {
@@ -319,7 +319,7 @@ func (s *Service) VerifyTOTPAndElevate(ctx context.Context, user *domain.User, f
 		step,
 		mfaElevationMethodTOTP,
 		time.Now().UTC().Add(RefreshTokenTTL),
-		func(txCtx context.Context, tx pgx.Tx) error {
+		func(txCtx context.Context, tx pgx.Tx) (func(), error) {
 			return s.atomicAudit.RecordInTx(txCtx, tx, ev)
 		},
 	)
@@ -371,7 +371,7 @@ func (s *Service) VerifyRecoveryCodeAndElevate(ctx context.Context, user *domain
 		HashRecoveryCode(recoveryCode),
 		mfaElevationMethodCode,
 		time.Now().UTC().Add(RefreshTokenTTL),
-		func(txCtx context.Context, tx pgx.Tx) error {
+		func(txCtx context.Context, tx pgx.Tx) (func(), error) {
 			return s.atomicAudit.RecordInTx(txCtx, tx, ev)
 		},
 	)

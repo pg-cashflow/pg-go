@@ -7,37 +7,55 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes verifies that every
-// parameterized /api/owner, /api/manager, and /api/tenant route registered on
-// the Gin router is explicitly tracked as covered by TestIDORMatrix_CrossPropertyAndCrossTenant
-// or TestIDORMatrix_AllRemainingParameterizedRoutes.
+// TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes enforces an explicit
+// classification for every parameterized /api/owner, /api/manager, and /api/tenant route:
+//   - in_memory_seeded: verified with seeded foreign objects, attacker's own property
+//     context, exact 403/404 assertions, state checks, and positive controls.
+//   - postgres_integration_pending: backed by concrete *postgres.*Repo types; requires
+//     live PostgreSQL integration tests (NOT counted as covered).
 func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := NewRouter(Deps{JWTSecret: "idor-inventory-test-secret-32-bytes"})
 
-	// Route key format: "<METHOD> <PATH>"
-	covered := map[string]bool{
-		// Owner (80 covered)
-		"POST /api/owner/properties/:id/switch":                              true,
-		"PATCH /api/owner/properties/:id/payment-mode":                       true,
-		"PATCH /api/owner/tenants/:id":                                       true,
-		"POST /api/owner/tenants/:id/notice":                                 true,
-		"POST /api/owner/dues/:id/waive":                                     true,
-		"GET /api/owner/dues/:id/qr":                                         true,
-		"GET /api/owner/dues/:id/pay":                                        true,
-		"POST /api/owner/finance/expenses/:id/void":                          true,
-		"POST /api/owner/finance/expenses/:id/payments":                      true,
+	inMemorySeeded := map[string]bool{
+		// Owner (18 seeded)
+		"POST /api/owner/properties/:id/switch":         true,
+		"PATCH /api/owner/properties/:id/payment-mode":  true,
+		"PATCH /api/owner/tenants/:id":                  true,
+		"POST /api/owner/tenants/:id/notice":            true,
+		"POST /api/owner/tenants/:id/vacate":            true,
+		"POST /api/owner/tenants/:id/attach-phone":      true,
+		"POST /api/owner/tenants/:id/prorate":           true,
+		"GET /api/owner/tenants/:id/id-photo":           true,
+		"POST /api/owner/dues/:id/waive":                true,
+		"POST /api/owner/dues/:id/match":                true,
+		"POST /api/owner/dues/:id/mark-cash-paid":       true,
+		"GET /api/owner/dues/:id/qr":                    true,
+		"GET /api/owner/dues/:id/pay":                   true,
+		"POST /api/owner/dues/:id/pay":                  true,
+		"POST /api/owner/finance/expenses/:id/void":     true,
+		"POST /api/owner/finance/expenses/:id/payments": true,
+		"GET /api/owner/kyc/:id/document":               true,
+		"POST /api/owner/kyc/:id/approve":               true,
+		// Manager (2 seeded)
+		"POST /api/manager/finance/expenses/:id/void":     true,
+		"POST /api/manager/finance/expenses/:id/payments": true,
+		// Tenant (7 seeded)
+		"GET /api/tenant/payments/:id/receipt":              true,
+		"GET /api/tenant/dues/:id/qr":                       true,
+		"GET /api/tenant/dues/:id/pay":                      true,
+		"POST /api/tenant/dues/:id/pay":                     true,
+		"POST /api/tenant/dues/:id/pay/verify":              true,
+		"POST /api/tenant/payments/orders/:order_id/verify": true,
+		"POST /api/tenant/dues/:id/reports":                 true,
+	}
+
+	postgresIntegrationPending := map[string]bool{
+		// Owner (62 pending live PostgreSQL integration)
 		"POST /api/owner/slot-invites/:id/revoke":                            true,
 		"POST /api/owner/waitlist/:room_id/offer":                            true,
 		"POST /api/owner/join-requests/:id/activate":                         true,
 		"POST /api/owner/join-requests/:id/reject":                           true,
-		"POST /api/owner/tenants/:id/vacate":                                 true,
-		"POST /api/owner/tenants/:id/attach-phone":                           true,
-		"POST /api/owner/tenants/:id/prorate":                                true,
-		"GET /api/owner/tenants/:id/id-photo":                                true,
-		"POST /api/owner/dues/:id/match":                                     true,
-		"POST /api/owner/dues/:id/mark-cash-paid":                            true,
-		"POST /api/owner/dues/:id/pay":                                       true,
 		"POST /api/owner/payments/orders/:order_id/verify":                   true,
 		"POST /api/owner/dues/:id/token":                                     true,
 		"POST /api/owner/payment-reports/:id/confirm":                        true,
@@ -80,8 +98,6 @@ func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 		"POST /api/owner/tenants/:id/kyc/guardian-consent/request-otp":       true,
 		"POST /api/owner/tenants/:id/kyc/guardian-consent/approve":           true,
 		"POST /api/owner/tenants/:id/kyc/guardian-consent/reject":            true,
-		"GET /api/owner/kyc/:id/document":                                    true,
-		"POST /api/owner/kyc/:id/approve":                                    true,
 		"POST /api/owner/kyc/:id/reject":                                     true,
 		"POST /api/owner/tenants/:id/departures":                             true,
 		"POST /api/owner/departures/:id/inspect":                             true,
@@ -98,9 +114,7 @@ func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 		"GET /api/owner/settlements/:id":                                     true,
 		"POST /api/owner/settlements/:id/resolve":                            true,
 		"PUT /api/owner/staff/:id/status":                                    true,
-		// Manager (9 covered)
-		"POST /api/manager/finance/expenses/:id/void":              true,
-		"POST /api/manager/finance/expenses/:id/payments":          true,
+		// Manager (7 pending live PostgreSQL integration)
 		"POST /api/manager/slot-invites/:id/revoke":                true,
 		"POST /api/manager/inspections/items/:id/resolve":          true,
 		"POST /api/manager/hazards/:id/resolve":                    true,
@@ -108,19 +122,10 @@ func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 		"POST /api/manager/payments/:id/refund/requests":           true,
 		"POST /api/manager/payments/:id/refunds/:refund_id/cancel": true,
 		"GET /api/manager/payments/:id/refunds":                    true,
-		// Tenant (9 covered)
-		"GET /api/tenant/payments/:id/receipt":             true,
-		"GET /api/tenant/dues/:id/qr":                      true,
-		"GET /api/tenant/dues/:id/pay":                     true,
-		"POST /api/tenant/dues/:id/pay":                    true,
-		"POST /api/tenant/dues/:id/pay/verify":             true,
-		"POST /api/tenant/payments/orders/:order_id/verify": true,
-		"POST /api/tenant/dues/:id/reports":                true,
-		"POST /api/tenant/rewards/:id/redeem":              true,
-		"POST /api/tenant/inspections/items/:id/dispute":   true,
+		// Tenant (2 pending live PostgreSQL integration)
+		"POST /api/tenant/rewards/:id/redeem":            true,
+		"POST /api/tenant/inspections/items/:id/dispute": true,
 	}
-
-	pending := map[string]bool{}
 
 	seen := make(map[string]bool)
 	for _, rt := range r.Routes() {
@@ -134,22 +139,22 @@ func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 		}
 		key := rt.Method + " " + rt.Path
 		seen[key] = true
-		if covered[key] && pending[key] {
-			t.Fatalf("route %q is in both covered and pending maps", key)
+		if inMemorySeeded[key] && postgresIntegrationPending[key] {
+			t.Fatalf("route %q is in both in_memory_seeded and postgres_integration_pending", key)
 		}
-		if !covered[key] && !pending[key] {
-			t.Fatalf("unclassified parameterized route %q — add it to covered (with TestIDORMatrix test) or pending", key)
+		if !inMemorySeeded[key] && !postgresIntegrationPending[key] {
+			t.Fatalf("unclassified parameterized route %q", key)
 		}
 	}
 
-	for key := range covered {
+	for key := range inMemorySeeded {
 		if !seen[key] {
-			t.Fatalf("stale covered route %q is no longer registered", key)
+			t.Fatalf("stale in_memory_seeded route %q is no longer registered", key)
 		}
 	}
-	for key := range pending {
+	for key := range postgresIntegrationPending {
 		if !seen[key] {
-			t.Fatalf("stale pending route %q is no longer registered", key)
+			t.Fatalf("stale postgres_integration_pending route %q is no longer registered", key)
 		}
 	}
 }

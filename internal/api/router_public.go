@@ -32,7 +32,7 @@ func registerPublicRoutes(r *gin.Engine, d Deps, h *Handlers, healthHandler gin.
 
 func healthHandler(d Deps) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if (d.AppEnv == "production" || d.AppEnv == "staging") && (d.AuthAudit == nil || d.AuthAuditOutbox == nil) {
+		if (d.AppEnv == "production" || d.AppEnv == "staging") && (d.AuthAudit == nil || d.AuthAuditOutbox == nil || d.AuthAuditReadiness == nil) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{
 				"status": "degraded",
 				"checks": gin.H{"auth_audit": "unavailable"},

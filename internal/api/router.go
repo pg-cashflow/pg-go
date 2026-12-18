@@ -170,6 +170,9 @@ func NewRouter(d Deps) *gin.Engine {
 		if d.AuthAuditOutbox == nil {
 			panic("api: AuthAuditOutbox is required in production/staging")
 		}
+		if d.AuthAuditReadiness == nil {
+			panic("api: AuthAuditReadiness is required in production/staging")
+		}
 		if strings.TrimSpace(d.AuthAuditHMAC) == "" {
 			panic("api: AuthAuditHMAC is required in production/staging")
 		}

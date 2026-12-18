@@ -423,13 +423,50 @@ func TestAuthAuditPolicy_TotalLossBehavior(t *testing.T) {
 		}
 	})
 
-	t.Run("healthz returns 503 in staging when Audit infrastructure is nil", func(t *testing.T) {
+	t.Run("healthz returns 503 in staging when Audit infrastructure or readiness is nil", func(t *testing.T) {
 		r := gin.New()
 		r.GET("/healthz", healthHandler(Deps{AppEnv: "staging"}))
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 		if w.Code != http.StatusServiceUnavailable {
-			t.Fatalf("want 503, got %d", w.Code)
+			t.Fatalf("want 503 when audit deps nil, got %d", w.Code)
+		}
+
+		outbox, _ := NewAuthAuditDurableOutbox("")
+		r2 := gin.New()
+		r2.GET("/healthz", healthHandler(Deps{
+			AppEnv:          "staging",
+			AuthAudit:       &failingAuthAuditStore{},
+			AuthAuditOutbox: outbox,
+		}))
+		w2 := httptest.NewRecorder()
+		r2.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		if w2.Code != http.StatusServiceUnavailable {
+			t.Fatalf("want 503 when AuthAuditReadiness is nil in staging, got %d", w2.Code)
+		}
+	})
+
+	t.Run("F-07D2: NewRouter panics in staging and production when AuthAuditReadiness is nil", func(t *testing.T) {
+		outbox, _ := NewAuthAuditDurableOutbox("")
+		for _, env := range []string{"staging", "production"} {
+			t.Run(env, func(t *testing.T) {
+				defer func() {
+					r := recover()
+					if r == nil {
+						t.Fatalf("expected NewRouter to panic in %s when AuthAuditReadiness is nil", env)
+					}
+					if !strings.Contains(r.(string), "AuthAuditReadiness") {
+						t.Fatalf("expected panic about AuthAuditReadiness, got: %v", r)
+					}
+				}()
+				NewRouter(Deps{
+					AppEnv:          env,
+					Pool:            &pgxpool.Pool{},
+					AuthAudit:       &failingAuthAuditStore{},
+					AuthAuditOutbox: outbox,
+					AuthAuditHMAC:   strings.Repeat("a", 32),
+				})
+			})
 		}
 	})
 }
