@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/payment"
 )
 
 type batch2PollIntentRepo struct {
@@ -37,8 +38,8 @@ func (f *batch2PollFetcher) FetchSuccessfulPayment(_ context.Context, _ string) 
 
 type batch2PollSettler struct{}
 
-func (s *batch2PollSettler) SettleGatewayOrder(_ context.Context, _, _, _ string, _ int64, _ *domain.PaymentIntent, _ []byte) error {
-	return nil
+func (s *batch2PollSettler) SettleGatewayOrder(_ context.Context, _, _, _ string, _ int64, _ string, _ *domain.PaymentIntent, _ []byte) (payment.SettlementOutcome, error) {
+	return payment.OutcomeSettled, nil
 }
 
 type batch2UnmatchedCall struct {

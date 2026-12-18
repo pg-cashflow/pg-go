@@ -49,9 +49,10 @@ type OrderGatewaySettler interface {
 		cfPaymentID string,
 		txnID string,
 		amountPaise int64,
+		paymentCurrency string,
 		intent *domain.PaymentIntent,
 		rawPayload []byte,
-	) error
+	) (payment.SettlementOutcome, error)
 }
 
 type RefundStaleRepo interface {
@@ -194,7 +195,31 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 			case <-time.After(50 * time.Millisecond):
 			}
 		}
-		cfID, bankRef, amount, ok, err := j.Client.FetchSuccessfulPayment(ctx, intent.ProviderOrderID)
+		var cfID, bankRef, paymentCurrency string
+		var amount int64
+		var ok bool
+		var err error
+		settleCtx := ctx
+		if detailFetcher, hasDetails := j.Client.(interface {
+			FetchSuccessfulPaymentDetails(ctx context.Context, orderID string) (*cashfree.PaymentAttempt, bool, error)
+		}); hasDetails {
+			var det *cashfree.PaymentAttempt
+			det, ok, err = detailFetcher.FetchSuccessfulPaymentDetails(ctx, intent.ProviderOrderID)
+			if err == nil && ok && det != nil {
+				cfID = det.CFPaymentID
+				bankRef = det.BankReference
+				amount = det.AmountPaise
+				paymentCurrency = det.Currency
+				if pt, ptOK := cashfree.ParsePaymentTime(det.PaymentTime); ptOK {
+					settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
+				}
+			}
+		} else {
+			cfID, bankRef, amount, ok, err = j.Client.FetchSuccessfulPayment(ctx, intent.ProviderOrderID)
+			if err == nil && ok {
+				paymentCurrency = "INR"
+			}
+		}
 		if err != nil {
 			log.Error("cashfree poll fetch", "order", intent.ProviderOrderID, "err", err)
 			var multiErr *cashfree.AmbiguousMultiCaptureError
@@ -248,17 +273,7 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 		}
 		bankRefTrimmed := strings.TrimSpace(bankRef)
 		intentCopy := intent
-		settleCtx := ctx
-		if detailFetcher, hasDetails := j.Client.(interface {
-			FetchSuccessfulPaymentDetails(ctx context.Context, orderID string) (*cashfree.PaymentAttempt, bool, error)
-		}); hasDetails {
-			if det, detOK, detErr := detailFetcher.FetchSuccessfulPaymentDetails(ctx, intent.ProviderOrderID); detErr == nil && detOK && det != nil {
-				if pt, ok := cashfree.ParsePaymentTime(det.PaymentTime); ok {
-					settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
-				}
-			}
-		}
-		if err := j.OrderSettler.SettleGatewayOrder(settleCtx, intent.ProviderOrderID, cfID, bankRefTrimmed, amount, &intentCopy, nil); err != nil {
+		if _, err := j.OrderSettler.SettleGatewayOrder(settleCtx, intent.ProviderOrderID, cfID, bankRefTrimmed, amount, paymentCurrency, &intentCopy, nil); err != nil {
 			log.Error("cashfree poll settle order", "order", intent.ProviderOrderID, "err", err)
 		}
 		if tErr := j.Intents.Touch(ctx, intent.ID); tErr != nil {

@@ -95,6 +95,7 @@ func (m *mockVerifyCFClient) FetchOrderPayments(_ context.Context, orderID strin
 			CFPaymentID:   m.cfID,
 			PaymentStatus: "SUCCESS",
 			AmountPaise:   m.amount,
+			Currency:      "INR",
 			BankReference: m.bankRef,
 		}}, nil
 	}

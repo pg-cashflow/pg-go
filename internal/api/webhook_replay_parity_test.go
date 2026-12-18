@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/payment"
 )
 
 func signHMACSHA256(secret, message string) string {
@@ -214,9 +215,9 @@ type mockParitySettler struct {
 	settled bool
 }
 
-func (m *mockParitySettler) SettleGatewayOrder(_ context.Context, _ string, _ string, _ string, _ int64, _ *domain.PaymentIntent, _ []byte) error {
+func (m *mockParitySettler) SettleGatewayOrder(_ context.Context, _ string, _ string, _ string, _ int64, _ string, _ *domain.PaymentIntent, _ []byte) (payment.SettlementOutcome, error) {
 	m.settled = true
-	return nil
+	return payment.OutcomeSettled, nil
 }
 
 type mockParityIntentStore struct {

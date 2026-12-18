@@ -439,19 +439,24 @@ func (h *Handlers) handlePaymentSuccessWebhook(c *gin.Context, succ cashfree.Suc
 	if pt, ok := cashfree.ParsePaymentTime(succ.PaymentTime); ok {
 		settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
 	}
-	if err := h.SettleGatewayOrder(settleCtx, succ.OrderID, succ.CFPaymentID, bankRef, succ.AmountPaise, intent, evtRecord.RawPayload); err != nil {
+	outcome, err := h.SettleGatewayOrder(settleCtx, succ.OrderID, succ.CFPaymentID, bankRef, succ.AmountPaise, succ.PaymentCurrency, intent, evtRecord.RawPayload)
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "settle failed"})
 		return
 	}
 
-	if idempotencyHeader != "" && h.GatewayPaymentRepo != nil {
+	if idempotencyHeader != "" && h.GatewayPaymentRepo != nil && outcome != payment.OutcomeQuarantined {
 		_, _ = h.GatewayPaymentRepo.RecordProcessedEvent(ctx, "cashfree", "WEBHOOK_IDEMPOTENCY", idempotencyHeader, "")
 	}
 
 	// When Pool is nil (e.g. unit-test mocks without a DB transaction), mark the webhook event
-	// processed explicitly and fail loudly if the audit update errors.
+	// status explicitly and fail loudly if the audit update errors.
 	if h.Pool == nil && h.GatewayPaymentRepo != nil && evtRecord.ID != uuid.Nil {
-		if err := h.GatewayPaymentRepo.UpdateWebhookEventStatus(ctx, evtRecord.ID, "processed", nil); err != nil {
+		targetStatus := "processed"
+		if outcome == payment.OutcomeQuarantined {
+			targetStatus = "unmatched"
+		}
+		if err := h.GatewayPaymentRepo.UpdateWebhookEventStatus(ctx, evtRecord.ID, targetStatus, nil); err != nil {
 			slog.Error("PAYMENT_SUCCESS_WEBHOOK: failed to update audit event status", "order_id", succ.OrderID, "err", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update audit event status"})
 			return
@@ -469,17 +474,18 @@ func (h *Handlers) SettleGatewayOrder(
 	cfPaymentID string,
 	txnID string,
 	amountPaise int64,
+	paymentCurrency string,
 	intent *domain.PaymentIntent,
 	rawPayload []byte,
-) error {
+) (payment.SettlementOutcome, error) {
 	if h.OrderSettler != nil {
-		return h.OrderSettler.SettleGatewayOrder(ctx, orderID, cfPaymentID, txnID, amountPaise, intent, rawPayload)
+		return h.OrderSettler.SettleGatewayOrder(ctx, orderID, cfPaymentID, txnID, amountPaise, paymentCurrency, intent, rawPayload)
 	}
 	settler := h.getOrderSettler()
 	if settler == nil {
-		return errors.New("order settlement service unavailable")
+		return "", errors.New("order settlement service unavailable")
 	}
-	return settler.SettleGatewayOrder(ctx, orderID, cfPaymentID, txnID, amountPaise, intent, rawPayload)
+	return settler.SettleGatewayOrder(ctx, orderID, cfPaymentID, txnID, amountPaise, paymentCurrency, intent, rawPayload)
 }
 
 func (h *Handlers) getOrderSettler() payment.OrderGatewaySettler {

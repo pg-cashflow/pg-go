@@ -154,9 +154,9 @@ type webhookCtxSettler struct {
 	gotOK    bool
 }
 
-func (s *webhookCtxSettler) SettleGatewayOrder(ctx context.Context, _, _, _ string, _ int64, _ *domain.PaymentIntent, _ []byte) error {
+func (s *webhookCtxSettler) SettleGatewayOrder(ctx context.Context, _, _, _ string, _ int64, _ string, _ *domain.PaymentIntent, _ []byte) (payment.SettlementOutcome, error) {
 	s.gotEvtID, s.gotOK = payment.WebhookEventIDFromContext(ctx)
-	return nil
+	return payment.OutcomeSettled, nil
 }
 
 type failingAuditGatewayRepo struct {

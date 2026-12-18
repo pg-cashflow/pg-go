@@ -256,7 +256,8 @@ func (h *Handlers) verifyAndClassifyOrder(ctx context.Context, orderID string, i
 			if pt, ok := cashfree.ParsePaymentTime(s.PaymentTime); ok {
 				settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
 			}
-			if err := h.SettleGatewayOrder(settleCtx, orderID, s.CFPaymentID, txn, s.AmountPaise, intent, nil); err != nil {
+			outcome, err := h.SettleGatewayOrder(settleCtx, orderID, s.CFPaymentID, txn, s.AmountPaise, s.Currency, intent, nil)
+			if err != nil || outcome == payment.OutcomeQuarantined {
 				setVerifyCache(orderID, verifyCacheEntry{checkedAt: time.Now(), paid: false, status: "PENDING"})
 				return false, "PENDING"
 			}
@@ -294,28 +295,51 @@ func (h *Handlers) verifyAndClassifyOrder(ctx context.Context, orderID string, i
 		}
 	}
 
-	cfID, bankRef, amount, ok, err := h.CashfreeClient.FetchSuccessfulPayment(ctx, orderID)
-	if err != nil || !ok || amount <= 0 {
-		setVerifyCache(orderID, verifyCacheEntry{checkedAt: time.Now(), paid: false, status: "PENDING"})
-		return false, "PENDING"
-	}
-	txn := bankRef
-	if txn == "" {
-		txn = cfID
-	}
-	settleCtx := ctx
+	var cfID, bankRef, paymentCurrency string
+	var amount int64
 	if detailFetcher, hasDetails := h.CashfreeClient.(interface {
 		FetchSuccessfulPaymentDetails(ctx context.Context, orderID string) (*cashfree.PaymentAttempt, bool, error)
 	}); hasDetails {
-		if det, detOK, detErr := detailFetcher.FetchSuccessfulPaymentDetails(ctx, orderID); detErr == nil && detOK && det != nil {
-			if pt, ok := cashfree.ParsePaymentTime(det.PaymentTime); ok {
-				settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
-			}
+		det, detOK, detErr := detailFetcher.FetchSuccessfulPaymentDetails(ctx, orderID)
+		if detErr != nil || !detOK || det == nil || det.AmountPaise <= 0 {
+			setVerifyCache(orderID, verifyCacheEntry{checkedAt: time.Now(), paid: false, status: "PENDING"})
+			return false, "PENDING"
 		}
-	}
-	if err := h.SettleGatewayOrder(settleCtx, orderID, cfID, txn, amount, intent, nil); err != nil {
-		setVerifyCache(orderID, verifyCacheEntry{checkedAt: time.Now(), paid: false, status: "PENDING"})
-		return false, "PENDING"
+		cfID = det.CFPaymentID
+		bankRef = det.BankReference
+		amount = det.AmountPaise
+		paymentCurrency = det.Currency
+		settleCtx := ctx
+		if pt, ok := cashfree.ParsePaymentTime(det.PaymentTime); ok {
+			settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
+		}
+		txn := bankRef
+		if txn == "" {
+			txn = cfID
+		}
+		outcome, err := h.SettleGatewayOrder(settleCtx, orderID, cfID, txn, amount, paymentCurrency, intent, nil)
+		if err != nil || outcome == payment.OutcomeQuarantined {
+			setVerifyCache(orderID, verifyCacheEntry{checkedAt: time.Now(), paid: false, status: "PENDING"})
+			return false, "PENDING"
+		}
+	} else {
+		var ok bool
+		var err error
+		cfID, bankRef, amount, ok, err = h.CashfreeClient.FetchSuccessfulPayment(ctx, orderID)
+		if err != nil || !ok || amount <= 0 {
+			setVerifyCache(orderID, verifyCacheEntry{checkedAt: time.Now(), paid: false, status: "PENDING"})
+			return false, "PENDING"
+		}
+		txn := bankRef
+		if txn == "" {
+			txn = cfID
+		}
+		// FetchSuccessfulPayment rejects non-INR with NonINRCurrencyError; only INR reaches here.
+		outcome, err := h.SettleGatewayOrder(ctx, orderID, cfID, txn, amount, "INR", intent, nil)
+		if err != nil || outcome == payment.OutcomeQuarantined {
+			setVerifyCache(orderID, verifyCacheEntry{checkedAt: time.Now(), paid: false, status: "PENDING"})
+			return false, "PENDING"
+		}
 	}
 	setVerifyCache(orderID, verifyCacheEntry{
 		checkedAt: time.Now(),

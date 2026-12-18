@@ -152,13 +152,13 @@ func TestOrderSettlementService_Deduplication(t *testing.T) {
 
 	ctx := context.Background()
 	// First settlement call succeeds
-	err := svc.SettleGatewayOrder(ctx, "order-123", "cf_pay_1", "txn_1", 10000, nil, nil)
+	_, err := svc.SettleGatewayOrder(ctx, "order-123", "cf_pay_1", "txn_1", 10000, "INR", nil, nil)
 	if err != nil {
 		t.Fatalf("first settlement failed: %v", err)
 	}
 
 	// Second settlement call with identical cfPaymentID is deduplicated (returns nil without duplicate work)
-	err = svc.SettleGatewayOrder(ctx, "order-123", "cf_pay_1", "txn_1", 10000, nil, nil)
+	_, err = svc.SettleGatewayOrder(ctx, "order-123", "cf_pay_1", "txn_1", 10000, "INR", nil, nil)
 	if err != nil {
 		t.Fatalf("duplicate settlement failed: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestOrderSettlementService_AmountMismatch(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	err := svc.SettleGatewayOrder(ctx, "order-mismatch", "cf_pay_err", "txn_err", 40000, nil, nil)
+	_, err := svc.SettleGatewayOrder(ctx, "order-mismatch", "cf_pay_err", "txn_err", 40000, "INR", nil, nil)
 	if err == nil {
 		t.Fatal("expected error on amount mismatch, got nil")
 	}
@@ -216,7 +216,7 @@ func TestOrderSettlementService_SupersededIntentIsHeldAsUnmatchedReceipt(t *test
 		Payments:           paySvc,
 	})
 
-	if err := svc.SettleGatewayOrder(context.Background(), "order-superseded", "cf_late", "utr-late", 10000, nil, nil); err != nil {
+	if _, err := svc.SettleGatewayOrder(context.Background(), "order-superseded", "cf_late", "utr-late", 10000, "INR", nil, nil); err != nil {
 		t.Fatalf("settlement returned error: %v", err)
 	}
 	if gwRepo.unmatchedCount != 1 {
@@ -269,7 +269,7 @@ func TestOrderSettlementService_MultiDueSnapshot(t *testing.T) {
 	})
 
 	ctx := context.Background()
-	err := svc.SettleGatewayOrder(ctx, "order-multi", "cf_multi_pay_1", "txn_multi_1", 7000, nil, nil)
+	_, err := svc.SettleGatewayOrder(ctx, "order-multi", "cf_multi_pay_1", "txn_multi_1", 7000, "INR", nil, nil)
 	if err != nil {
 		t.Fatalf("multi-due settlement failed: %v", err)
 	}
@@ -312,10 +312,10 @@ func TestOrderSettlementService_SharedBankReferenceDifferentCFPaymentID(t *testi
 	intent1 := &domain.PaymentIntent{ID: uuid.New(), DueID: dueID1, ProviderOrderID: "order-f1-1", AmountPaise: 5000, Status: domain.IntentCreated}
 	intent2 := &domain.PaymentIntent{ID: uuid.New(), DueID: dueID2, ProviderOrderID: "order-f1-2", AmountPaise: 5000, Status: domain.IntentCreated}
 
-	if err := svc.SettleGatewayOrder(context.Background(), "order-f1-1", "cf_pay_f1_1", "SHARED_UTR_999", 5000, intent1, nil); err != nil {
+	if _, err := svc.SettleGatewayOrder(context.Background(), "order-f1-1", "cf_pay_f1_1", "SHARED_UTR_999", 5000, "INR", intent1, nil); err != nil {
 		t.Fatalf("first payment failed: %v", err)
 	}
-	if err := svc.SettleGatewayOrder(context.Background(), "order-f1-2", "cf_pay_f1_2", "SHARED_UTR_999", 5000, intent2, nil); err != nil {
+	if _, err := svc.SettleGatewayOrder(context.Background(), "order-f1-2", "cf_pay_f1_2", "SHARED_UTR_999", 5000, "INR", intent2, nil); err != nil {
 		t.Fatalf("second payment with shared bank_reference failed: %v", err)
 	}
 
@@ -340,7 +340,7 @@ func TestHandlePostRollbackCollision_NonCanonicalConstraintQuarantinesAndFails(t
 		err:            domain.ErrDuplicateTxn,
 	}
 
-	err := svc.handlePostRollbackCollision(context.Background(), coll, "order-coll-1", "cf_pay_coll_1", intent, 10000, []byte(`{}`), uuid.Nil, false)
+	_, err := svc.handlePostRollbackCollision(context.Background(), coll, "order-coll-1", "cf_pay_coll_1", intent, 10000, []byte(`{}`), uuid.Nil, false)
 	if err == nil {
 		t.Fatal("expected non-canonical 23505 collision to return retryable error, got nil")
 	}

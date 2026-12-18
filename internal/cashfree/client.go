@@ -366,14 +366,6 @@ func (c *Client) FetchSuccessfulPaymentDetails(ctx context.Context, orderID stri
 			if p.CFPaymentID == "" {
 				return nil, false, fmt.Errorf("cashfree fetch: order %q has SUCCESS payment with missing or blank cf_payment_id", orderID)
 			}
-			if p.Currency != "INR" {
-				return nil, false, &NonINRCurrencyError{
-					OrderID:     orderID,
-					CFPaymentID: p.CFPaymentID,
-					AmountPaise: p.AmountPaise,
-					Currency:    p.Currency,
-				}
-			}
 			if _, dup := seen[p.CFPaymentID]; !dup {
 				seen[p.CFPaymentID] = struct{}{}
 				successes = append(successes, p)
@@ -397,6 +389,14 @@ func (c *Client) FetchSuccessfulPayment(ctx context.Context, orderID string) (cf
 	s, ok, err := c.FetchSuccessfulPaymentDetails(ctx, orderID)
 	if err != nil || !ok || s == nil {
 		return "", "", 0, ok, err
+	}
+	if !strings.EqualFold(strings.TrimSpace(s.Currency), "INR") {
+		return "", "", 0, false, &NonINRCurrencyError{
+			OrderID:     orderID,
+			CFPaymentID: s.CFPaymentID,
+			AmountPaise: s.AmountPaise,
+			Currency:    s.Currency,
+		}
 	}
 	return s.CFPaymentID, s.BankReference, s.AmountPaise, true, nil
 }

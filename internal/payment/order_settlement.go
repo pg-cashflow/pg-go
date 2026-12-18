@@ -54,6 +54,15 @@ func ProviderPaymentAtFromContext(ctx context.Context) (*time.Time, bool) {
 	return &u, true
 }
 
+// SettlementOutcome classifies the durable result of SettleGatewayOrder.
+type SettlementOutcome string
+
+const (
+	OutcomeSettled          SettlementOutcome = "settled"
+	OutcomeQuarantined      SettlementOutcome = "quarantined"
+	OutcomeAlreadyProcessed SettlementOutcome = "already_processed"
+)
+
 // OrderGatewaySettler settles a captured provider order canonically and idempotently.
 type OrderGatewaySettler interface {
 	SettleGatewayOrder(
@@ -62,9 +71,15 @@ type OrderGatewaySettler interface {
 		cfPaymentID string,
 		txnID string,
 		amountPaise int64,
+		paymentCurrency string,
 		intent *domain.PaymentIntent,
 		rawPayload []byte,
-	) error
+	) (SettlementOutcome, error)
+}
+
+// CurrencyAwareUnmatchedReceiptRepository persists unmatched receipts with explicit currency.
+type CurrencyAwareUnmatchedReceiptRepository interface {
+	RecordUnmatchedReceiptWithCurrency(ctx context.Context, orderID, cfPaymentID string, intentID *uuid.UUID, amountPaise int64, currency, reason string, payload []byte) error
 }
 
 // GatewayPaymentRepository provides persistence for gateway payments, audit events, and allocations.
@@ -162,40 +177,127 @@ func nonEmptyStrPtr(s string) *string {
 // It enforces top-down hierarchical locking (tenants -> dues -> payment_intents),
 // natural key deduplication on cf_payment_id, snapshot-based multi-due allocation,
 // unapplied payment handling, and ledger outbox mirroring.
+func (s *OrderSettlementService) quarantineNonINR(
+	ctx context.Context,
+	orderID string,
+	cfPaymentID string,
+	intent *domain.PaymentIntent,
+	amountPaise int64,
+	storeCurr string,
+	reason string,
+	rawPayload []byte,
+) (SettlementOutcome, error) {
+	var intentIDPtr *uuid.UUID
+	if intent != nil && intent.ID != uuid.Nil {
+		intentIDPtr = &intent.ID
+	}
+	if s.pool != nil {
+		evtID, hasEvtID := WebhookEventIDFromContext(ctx)
+		err := postgres.WithinTx(ctx, s.pool, func(tx pgx.Tx) error {
+			txPayRepo := postgres.NewPaymentRepo(tx)
+			if err := txPayRepo.RecordUnmatchedReceiptWithCurrency(ctx, orderID, cfPaymentID, intentIDPtr, amountPaise, storeCurr, reason, rawPayload); err != nil {
+				return err
+			}
+			if hasEvtID {
+				r := reason
+				if err := txPayRepo.UpdateWebhookEventStatus(ctx, evtID, "unmatched", &r); err != nil {
+					return fmt.Errorf("update webhook event status for currency quarantine: %w", err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return "", err
+		}
+		return OutcomeQuarantined, nil
+	}
+	if s.gatewayPaymentRepo == nil {
+		return "", errors.New("quarantine repository unavailable for non-INR capture")
+	}
+	if curRepo, ok := s.gatewayPaymentRepo.(CurrencyAwareUnmatchedReceiptRepository); ok {
+		if err := curRepo.RecordUnmatchedReceiptWithCurrency(ctx, orderID, cfPaymentID, intentIDPtr, amountPaise, storeCurr, reason, rawPayload); err != nil {
+			return "", err
+		}
+		return OutcomeQuarantined, nil
+	}
+	if err := s.gatewayPaymentRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, intentIDPtr, amountPaise, reason, rawPayload); err != nil {
+		return "", err
+	}
+	return OutcomeQuarantined, nil
+}
+
 func (s *OrderSettlementService) SettleGatewayOrder(
 	ctx context.Context,
 	orderID string,
 	cfPaymentID string,
-	bankRef string,
+	txnID string,
 	amountPaise int64,
+	paymentCurrency string,
 	intent *domain.PaymentIntent,
 	rawPayload []byte,
-) error {
+) (SettlementOutcome, error) {
+	bankRef := txnID
 	if strings.TrimSpace(cfPaymentID) == "" {
-		return errors.New("settle payment failed: cf_payment_id cannot be blank")
+		return "", errors.New("settle payment failed: cf_payment_id cannot be blank")
 	}
 	if intent == nil && s.intentStore != nil {
 		var err error
 		intent, err = s.intentStore.GetByOrderID(ctx, orderID)
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
 	if intent == nil {
-		return errors.New("payment intent unavailable")
+		return "", errors.New("payment intent unavailable")
+	}
+
+	normCurr := strings.ToUpper(strings.TrimSpace(paymentCurrency))
+	if normCurr != "INR" {
+		storeCurr := normCurr
+		reason := "currency_mismatch"
+		if storeCurr == "" {
+			storeCurr = "UNKNOWN"
+			reason = "currency_missing"
+		}
+		return s.quarantineNonINR(ctx, orderID, cfPaymentID, intent, amountPaise, storeCurr, reason, rawPayload)
 	}
 
 	if intent.AmountPaise > 0 && amountPaise != intent.AmountPaise {
 		if s.gatewayPaymentRepo != nil {
 			_ = s.gatewayPaymentRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, &intent.ID, amountPaise, "amount_mismatch", rawPayload)
 		}
-		return fmt.Errorf("settle amount mismatch: expected %d paise, got %d paise", intent.AmountPaise, amountPaise)
+		return "", fmt.Errorf("settle amount mismatch: expected %d paise, got %d paise", intent.AmountPaise, amountPaise)
 	}
 
 	if s.pool != nil && s.gatewayPaymentRepo != nil {
 		evtID, hasEvtID := WebhookEventIDFromContext(ctx)
+		outcome := OutcomeSettled
 		txErr := postgres.WithinTx(ctx, s.pool, func(tx pgx.Tx) error {
 			txPayRepo := postgres.NewPaymentRepo(tx)
+			var priorCurr string
+			errPrior := tx.QueryRow(ctx, `
+				SELECT UPPER(COALESCE(currency, ''))
+				FROM unmatched_gateway_receipts
+				WHERE provider = 'cashfree' AND provider_payment_id = $1 AND status = 'held'
+				ORDER BY created_at DESC LIMIT 1 FOR UPDATE
+			`, cfPaymentID).Scan(&priorCurr)
+			if errPrior == nil {
+				if priorCurr != "" && priorCurr != "UNKNOWN" && priorCurr != "INR" {
+					// Previously confirmed non-INR vs later INR: hold for investigation.
+					outcome = OutcomeQuarantined
+					return nil
+				}
+				if _, err := tx.Exec(ctx, `
+					UPDATE unmatched_gateway_receipts
+					SET status = 'resolved', currency = 'INR', updated_at = NOW()
+					WHERE provider = 'cashfree' AND provider_payment_id = $1 AND status = 'held' AND currency = 'UNKNOWN'
+				`, cfPaymentID); err != nil {
+					return fmt.Errorf("resolve unknown-currency unmatched receipt: %w", err)
+				}
+			} else if !errors.Is(errPrior, pgx.ErrNoRows) {
+				return fmt.Errorf("check prior unmatched receipt currency: %w", errPrior)
+			}
+
 			if err := func() error {
 				txDueRepo := postgres.NewDueRepo(tx)
 				txIntentRepo := postgres.NewPaymentIntentRepo(tx)
@@ -206,6 +308,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 					return err
 				}
 				if !firstSeen {
+					outcome = OutcomeAlreadyProcessed
 					return nil // already processed by either webhook, verify, or poller
 				}
 
@@ -257,6 +360,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 					// If this exact payment was already recorded, return idempotently.
 					var existingCount int
 					if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM payments WHERE cf_payment_id = $1`, cfPaymentID).Scan(&existingCount); err == nil && existingCount > 0 {
+						outcome = OutcomeAlreadyProcessed
 						return nil
 					}
 					// Otherwise, this is a distinct additional successful capture for an already-paid order/intent.
@@ -271,6 +375,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 					// must never be allocated to live dues, even when those dues remain open.
 					var existingCount int
 					if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM payments WHERE cf_payment_id = $1`, cfPaymentID).Scan(&existingCount); err == nil && existingCount > 0 {
+						outcome = OutcomeAlreadyProcessed
 						return nil
 					}
 
@@ -462,47 +567,56 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 						return err
 					}
 				}
+				outcome = OutcomeQuarantined
 				return nil
 			}(); err != nil {
 				return err
 			}
 			if hasEvtID {
-				if err := txPayRepo.UpdateWebhookEventStatus(ctx, evtID, "processed", nil); err != nil {
+				statusToSet := "processed"
+				var reasonPtr *string
+				if outcome == OutcomeQuarantined {
+					statusToSet = "unmatched"
+				}
+				if err := txPayRepo.UpdateWebhookEventStatus(ctx, evtID, statusToSet, reasonPtr); err != nil {
 					return fmt.Errorf("update webhook event status: %w", err)
 				}
 			}
 			return nil
 		})
 		if txErr == nil {
-			return nil
+			return outcome, nil
 		}
 		var coll *settlementCollisionError
 		if errors.As(txErr, &coll) {
 			return s.handlePostRollbackCollision(ctx, coll, orderID, cfPaymentID, intent, amountPaise, rawPayload, evtID, hasEvtID)
 		}
-		return txErr
+		return "", txErr
 	}
 
 	// Fallback path for unit tests without a database pool
 	if s.gatewayPaymentRepo != nil && cfPaymentID != "" {
 		firstSeen, err := s.gatewayPaymentRepo.RecordProcessedEvent(ctx, "cashfree", "PAYMENT_SETTLED", cfPaymentID, "")
 		if err != nil {
-			return err
+			return "", err
 		}
 		if !firstSeen {
-			return nil
+			return OutcomeAlreadyProcessed, nil
 		}
 	}
 	if cfPaymentID != "" && s.intentStore != nil {
 		if existing, err := s.intentStore.GetByCFPaymentID(ctx, cfPaymentID); err == nil && existing != nil && existing.Status == domain.IntentPaid {
-			return nil
+			return OutcomeAlreadyProcessed, nil
 		}
 	}
 	if intent.Status == domain.IntentSuperseded {
 		if s.gatewayPaymentRepo == nil {
-			return errors.New("superseded Cashfree capture requires unmatched-receipt persistence")
+			return "", errors.New("superseded Cashfree capture requires unmatched-receipt persistence")
 		}
-		return s.gatewayPaymentRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, &intent.ID, amountPaise, "session_superseded", rawPayload)
+		if err := s.gatewayPaymentRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, &intent.ID, amountPaise, "session_superseded", rawPayload); err != nil {
+			return "", err
+		}
+		return OutcomeQuarantined, nil
 	}
 	if s.payments != nil {
 		var duesToSettle []domain.PaymentIntentDue
@@ -540,18 +654,18 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 				if errors.Is(err, ErrDueNotOpen) || errors.Is(err, ErrEmptyTxnID) {
 					continue
 				}
-				return err
+				return "", err
 			}
 			settledCount++
 		}
 		if settledCount == 0 {
-			return nil
+			return OutcomeAlreadyProcessed, nil
 		}
 	}
 	if cfPaymentID != "" && s.intentStore != nil {
 		_ = s.intentStore.MarkPaid(ctx, intent.ID, cfPaymentID)
 	}
-	return nil
+	return OutcomeSettled, nil
 }
 
 type existingPaymentIdentity struct {
@@ -601,7 +715,7 @@ func (s *OrderSettlementService) handlePostRollbackCollision(
 	rawPayload []byte,
 	evtID uuid.UUID,
 	hasEvtID bool,
-) error {
+) (SettlementOutcome, error) {
 	var intentIDPtr *uuid.UUID
 	if intent != nil && intent.ID != uuid.Nil {
 		intentIDPtr = &intent.ID
@@ -635,22 +749,22 @@ func (s *OrderSettlementService) handlePostRollbackCollision(
 			if verifyExistingPaymentIdentity(existing, orderID, intent, expectedTenantID, amountPaise) {
 				if hasEvtID {
 					if uErr := postgres.NewPaymentRepo(s.pool).UpdateWebhookEventStatus(ctx, evtID, "processed", nil); uErr != nil {
-						return fmt.Errorf("update webhook event status after idempotent duplicate: %w", uErr)
+						return "", fmt.Errorf("update webhook event status after idempotent duplicate: %w", uErr)
 					}
 				}
-				return nil
+				return OutcomeAlreadyProcessed, nil
 			}
 			// Identity mismatch on same cf_payment_id: fall through to quarantine as unmatched receipt.
 		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("verify existing cf_payment_id %s after collision: %w", cfPaymentID, err)
+			return "", fmt.Errorf("verify existing cf_payment_id %s after collision: %w", cfPaymentID, err)
 		}
 	}
 
 	if s.gatewayPaymentRepo == nil {
-		return fmt.Errorf("unmatched receipt persistence unavailable after collision (%s): %w", coll.constraintName, coll)
+		return "", fmt.Errorf("unmatched receipt persistence unavailable after collision (%s): %w", coll.constraintName, coll)
 	}
 	if recErr := s.gatewayPaymentRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, intentIDPtr, amountPaise, "duplicate_payment", rawPayload); recErr != nil {
-		return fmt.Errorf("record unmatched receipt after collision (%s): %w", coll.constraintName, recErr)
+		return "", fmt.Errorf("record unmatched receipt after collision (%s): %w", coll.constraintName, recErr)
 	}
-	return coll
+	return "", coll
 }

@@ -86,21 +86,22 @@ func (s *pollStubOrderSettler) SettleGatewayOrder(
 	cfPaymentID string,
 	bankRef string,
 	amountPaise int64,
+	_ string,
 	intent *domain.PaymentIntent,
 	_ []byte,
-) error {
+) (payment.SettlementOutcome, error) {
 	s.n++
 	s.orderID = orderID
 	s.cfID = cfPaymentID
 	s.bankRef = bankRef
 	s.amount = amountPaise
 	if s.err != nil {
-		return s.err
+		return "", s.err
 	}
 	if s.intents != nil && intent != nil && cfPaymentID != "" {
 		_ = s.intents.MarkPaid(ctx, intent.ID, cfPaymentID)
 	}
-	return nil
+	return payment.OutcomeSettled, nil
 }
 
 func TestCashfreePollSettlesOpenDue(t *testing.T) {

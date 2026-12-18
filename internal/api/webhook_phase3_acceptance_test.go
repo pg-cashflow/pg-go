@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pg-cashflow/pg-go/internal/payment"
+
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -158,15 +160,15 @@ type phase3MockOrderSettler struct {
 	failErr      error
 }
 
-func (s *phase3MockOrderSettler) SettleGatewayOrder(_ context.Context, orderID, _ string, _ string, _ int64, _ *domain.PaymentIntent, _ []byte) error {
+func (s *phase3MockOrderSettler) SettleGatewayOrder(_ context.Context, orderID, _ string, _ string, _ int64, _ string, _ *domain.PaymentIntent, _ []byte) (payment.SettlementOutcome, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.settleCalls++
 	if s.failErr != nil {
-		return s.failErr
+		return "", s.failErr
 	}
 	s.settledOrder = orderID
-	return nil
+	return payment.OutcomeSettled, nil
 }
 
 type phase3MockIntentStore struct {

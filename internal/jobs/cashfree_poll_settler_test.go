@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/payment"
 )
 
 type stubOrderSettler struct {
@@ -25,16 +26,20 @@ func (s *stubOrderSettler) SettleGatewayOrder(
 	cfPaymentID string,
 	txnID string,
 	amountPaise int64,
+	_ string,
 	intent *domain.PaymentIntent,
 	_ []byte,
-) error {
+) (payment.SettlementOutcome, error) {
 	s.n++
 	s.orderID = orderID
 	s.cfPaymentID = cfPaymentID
 	s.txnID = txnID
 	s.amountPaise = amountPaise
 	s.intent = intent
-	return s.err
+	if s.err != nil {
+		return "", s.err
+	}
+	return payment.OutcomeSettled, nil
 }
 
 func TestCashfreePollWithOrderSettler_SettlesEvenIfDueClosed(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/payment"
 )
 
 type spyOrderSettler struct {
@@ -27,15 +28,16 @@ func (s *spyOrderSettler) SettleGatewayOrder(
 	cfPaymentID string,
 	txnID string,
 	amountPaise int64,
+	_ string,
 	_ *domain.PaymentIntent,
 	_ []byte,
-) error {
+) (payment.SettlementOutcome, error) {
 	s.calls++
 	s.orderID = orderID
 	s.cfPaymentID = cfPaymentID
 	s.txnID = txnID
 	s.amountPaise = amountPaise
-	return nil
+	return payment.OutcomeSettled, nil
 }
 
 type stubWebhookIntentStore struct {

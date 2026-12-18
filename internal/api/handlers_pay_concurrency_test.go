@@ -758,7 +758,7 @@ func TestI_VerifyFirstThenWebhook(t *testing.T) {
 	}}
 
 	// 1. Verify runs first (e.g. tenant browser polling)
-	err := h.SettleGatewayOrder(context.Background(), orderID, cfPaymentID, "BANK_REF_1", amount, intent, nil)
+	_, err := h.SettleGatewayOrder(context.Background(), orderID, cfPaymentID, "BANK_REF_1", amount, "INR", intent, nil)
 	if err != nil {
 		t.Fatalf("verify SettleGatewayOrder failed: %v", err)
 	}
@@ -861,7 +861,7 @@ func TestJ_WebhookFirstThenVerify(t *testing.T) {
 	}
 
 	// 2. Verify runs second
-	err := h.SettleGatewayOrder(context.Background(), orderID, cfPaymentID, "BANK_REF_2", amount, intent, nil)
+	_, err := h.SettleGatewayOrder(context.Background(), orderID, cfPaymentID, "BANK_REF_2", amount, "INR", intent, nil)
 	if err != nil {
 		t.Fatalf("verify SettleGatewayOrder failed: %v", err)
 	}

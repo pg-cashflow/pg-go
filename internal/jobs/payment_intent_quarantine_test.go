@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/payment"
 )
 
 type quarantineStoreStub struct {
@@ -93,10 +94,13 @@ type quarantineSettlerStub struct {
 	err    error
 }
 
-func (s *quarantineSettlerStub) SettleGatewayOrder(_ context.Context, order, cfID, _ string, amount int64, intent *domain.PaymentIntent, _ []byte) error {
+func (s *quarantineSettlerStub) SettleGatewayOrder(_ context.Context, order, cfID, _ string, amount int64, _ string, intent *domain.PaymentIntent, _ []byte) (payment.SettlementOutcome, error) {
 	s.calls++
 	s.order, s.cfID, s.amount, s.intent = order, cfID, amount, intent
-	return s.err
+	if s.err != nil {
+		return "", s.err
+	}
+	return payment.OutcomeSettled, nil
 }
 
 func newQuarantineItem() domain.PaymentIntentQuarantine {

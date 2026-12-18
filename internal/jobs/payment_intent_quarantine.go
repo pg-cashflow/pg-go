@@ -30,7 +30,7 @@ type PaymentIntentQuarantineGateway interface {
 }
 
 type PaymentIntentQuarantineSettler interface {
-	SettleGatewayOrder(ctx context.Context, orderID, cfPaymentID, txnID string, amountPaise int64, intent *domain.PaymentIntent, rawPayload []byte) error
+	SettleGatewayOrder(ctx context.Context, orderID, cfPaymentID, txnID string, amountPaise int64, paymentCurrency string, intent *domain.PaymentIntent, rawPayload []byte) (payment.SettlementOutcome, error)
 }
 
 // PaymentIntentQuarantineJob actively closes old Cashfree orders and only
@@ -242,7 +242,31 @@ func terminalStateConfirmedAgain(item domain.PaymentIntentQuarantine, providerSt
 }
 
 func (j *PaymentIntentQuarantineJob) settleIfPaidResult(ctx context.Context, item domain.PaymentIntentQuarantine) (bool, error) {
-	cfID, bankRef, amount, ok, err := j.Gateway.FetchSuccessfulPayment(ctx, item.ProviderOrderID)
+	var cfID, bankRef, paymentCurrency string
+	var amount int64
+	var ok bool
+	var err error
+	settleCtx := ctx
+	if detailFetcher, hasDetails := j.Gateway.(interface {
+		FetchSuccessfulPaymentDetails(ctx context.Context, orderID string) (*cashfree.PaymentAttempt, bool, error)
+	}); hasDetails {
+		var det *cashfree.PaymentAttempt
+		det, ok, err = detailFetcher.FetchSuccessfulPaymentDetails(ctx, item.ProviderOrderID)
+		if err == nil && ok && det != nil {
+			cfID = det.CFPaymentID
+			bankRef = det.BankReference
+			amount = det.AmountPaise
+			paymentCurrency = det.Currency
+			if pt, ptOK := cashfree.ParsePaymentTime(det.PaymentTime); ptOK {
+				settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
+			}
+		}
+	} else {
+		cfID, bankRef, amount, ok, err = j.Gateway.FetchSuccessfulPayment(ctx, item.ProviderOrderID)
+		if err == nil && ok {
+			paymentCurrency = "INR"
+		}
+	}
 	if err != nil {
 		return false, fmt.Errorf("fetch successful provider payment: %w", err)
 	}
@@ -267,18 +291,12 @@ func (j *PaymentIntentQuarantineJob) settleIfPaidResult(ctx context.Context, ite
 			Status:          domain.IntentSuperseded,
 		}
 	}
-	settleCtx := ctx
-	if detailFetcher, hasDetails := j.Gateway.(interface {
-		FetchSuccessfulPaymentDetails(ctx context.Context, orderID string) (*cashfree.PaymentAttempt, bool, error)
-	}); hasDetails {
-		if det, detOK, detErr := detailFetcher.FetchSuccessfulPaymentDetails(ctx, item.ProviderOrderID); detErr == nil && detOK && det != nil {
-			if pt, ok := cashfree.ParsePaymentTime(det.PaymentTime); ok {
-				settleCtx = payment.WithProviderPaymentAt(settleCtx, pt)
-			}
-		}
-	}
-	if err := j.Settler.SettleGatewayOrder(settleCtx, item.ProviderOrderID, cfID, txnID, amount, &intent, nil); err != nil {
+	outcome, err := j.Settler.SettleGatewayOrder(settleCtx, item.ProviderOrderID, cfID, txnID, amount, paymentCurrency, &intent, nil)
+	if err != nil {
 		return false, fmt.Errorf("settle quarantined Cashfree payment: %w", err)
+	}
+	if outcome == payment.OutcomeQuarantined {
+		return false, nil
 	}
 	return true, nil
 }
