@@ -71,16 +71,16 @@ func slogMetricsTokenOnce() {
 
 // MetricsResponse holds operational database, runtime, and performance telemetry.
 type MetricsResponse struct {
-	Status    string           `json:"status"`
-	Runtime   RuntimeMetrics   `json:"runtime"`
-	Database  DatabaseMetrics  `json:"database"`
-	QueryPerf              QueryPerfSummary `json:"query_performance"`
-	Outbox                     *OutboxMetrics `json:"outbox,omitempty"`
-	AuthAuditWriteFailures     uint64         `json:"auth_audit_write_failures_total"`
-	AuthAuditRepoMissing       uint64         `json:"auth_audit_repository_missing_total"`
-	AuthAuditDeliveryRetries   uint64         `json:"auth_audit_delivery_retries_total"`
-	AuthAuditDeliveryRecovered uint64         `json:"auth_audit_delivery_recovered_total"`
-	AuthAuditTotalLoss         uint64         `json:"auth_audit_total_loss_total"`
+	Status                     string           `json:"status"`
+	Runtime                    RuntimeMetrics   `json:"runtime"`
+	Database                   DatabaseMetrics  `json:"database"`
+	QueryPerf                  QueryPerfSummary `json:"query_performance"`
+	Outbox                     *OutboxMetrics   `json:"outbox,omitempty"`
+	AuthAuditWriteFailures     uint64           `json:"auth_audit_write_failures_total"`
+	AuthAuditRepoMissing       uint64           `json:"auth_audit_repository_missing_total"`
+	AuthAuditDeliveryRetries   uint64           `json:"auth_audit_delivery_retries_total"`
+	AuthAuditDeliveryRecovered uint64           `json:"auth_audit_delivery_recovered_total"`
+	AuthAuditTotalLoss         uint64           `json:"auth_audit_total_loss_total"`
 }
 
 type OutboxMetrics struct {

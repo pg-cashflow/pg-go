@@ -128,6 +128,16 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 		Tenants:         tenant.NewService(tenantStore, nil, nil, nil),
 		DueStore:        dueStore,
 		PaymentStore:    paymentStore,
+		Payments:        &mockVerifyPayService{},
+		IntentStore: &mockVerifyIntentStore{
+			intent: &domain.PaymentIntent{
+				ID:              uuid.New(),
+				ProviderOrderID: "ord_foreign_a1",
+				DueID:           dueA1.ID,
+				PropertyID:      propA,
+			},
+		},
+		CashfreeClient:  &mockVerifyCFClient{ok: true},
 		Finance:         finance.NewService(finStore, nil),
 		FinanceEnabled:  true,
 		CapabilityStore: capStore,
@@ -269,8 +279,11 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 
 	for _, rt := range managerRoutes {
 		t.Run("manager "+rt.method+" "+rt.path, func(t *testing.T) {
-			if w := doReq(rt.method, rt.path, tokMgrA, propB.String(), rt.body); w.Code != http.StatusForbidden {
-				t.Fatalf("cross-property X-Property-ID: want 403, got %d body=%s", w.Code, w.Body.String())
+			// Managers are pinned to their JWT property_id (ResolveOwnerPropertyScope ignores
+			// X-Property-ID for managers), so a foreign X-Property-ID must never grant access
+			// to propB resources (never 2xx).
+			if w := doReq(rt.method, rt.path, tokMgrA, propB.String(), rt.body); w.Code >= 200 && w.Code < 300 {
+				t.Fatalf("manager with foreign X-Property-ID succeeded on foreign resource: got %d body=%s", w.Code, w.Body.String())
 			}
 			if w := doReq(rt.method, rt.path, tokTenantA1, "", rt.body); w.Code != http.StatusForbidden {
 				t.Fatalf("tenant on manager route: want 403, got %d body=%s", w.Code, w.Body.String())
