@@ -75,8 +75,12 @@ func TestOwnerFinancialStatementsAndReopenEndpoints(t *testing.T) {
 		Finance:        finSvc,
 		FinanceEnabled: true,
 		Payments:       &dummyPaymentSummaryBuilder{},
-		UserStore:      &refundStepUpUserStore{owners: []domain.User{{ID: ownerID}}, user: &domain.User{ID: ownerID, Phone: "+919000000001"}},
-		Auth:           &refundStepUpAuthService{validOTP: "123456"},
+		PropertyStore: &scopeTestPropertyStore{
+			props:  map[uuid.UUID]*domain.Property{propID: {ID: propID}},
+			owners: map[uuid.UUID]map[uuid.UUID]bool{propID: {ownerID: true}},
+		},
+		UserStore: &refundStepUpUserStore{owners: []domain.User{{ID: ownerID}}, user: &domain.User{ID: ownerID, Phone: "+919000000001"}},
+		Auth:      &refundStepUpAuthService{validOTP: "123456"},
 	}
 	router := NewRouter(deps)
 

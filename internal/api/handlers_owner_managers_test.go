@@ -127,6 +127,27 @@ func (s *inMemoryCapabilityStore) RevokeAll(_ context.Context, _, userID uuid.UU
 	return nil
 }
 
+type managerTestOwnerPropertyStore struct{}
+
+func (s *managerTestOwnerPropertyStore) GetByID(_ context.Context, id uuid.UUID) (*domain.Property, error) {
+	return &domain.Property{ID: id}, nil
+}
+func (s *managerTestOwnerPropertyStore) List(_ context.Context) ([]domain.Property, error) {
+	return nil, nil
+}
+func (s *managerTestOwnerPropertyStore) GetByOwnerPhone(_ context.Context, _ string) (*domain.Property, error) {
+	return nil, nil
+}
+func (s *managerTestOwnerPropertyStore) GetByInviteCode(_ context.Context, _ string) (*domain.Property, error) {
+	return nil, nil
+}
+func (s *managerTestOwnerPropertyStore) Create(_ context.Context, _ *domain.Property) error {
+	return nil
+}
+func (s *managerTestOwnerPropertyStore) IsOwner(_ context.Context, _, _ uuid.UUID) (bool, error) {
+	return true, nil
+}
+
 func setupManagerTestRouter(userStore *inMemoryUserStore, capStore *inMemoryCapabilityStore, jwtSecret string) (*gin.Engine, *Handlers) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
@@ -135,6 +156,7 @@ func setupManagerTestRouter(userStore *inMemoryUserStore, capStore *inMemoryCapa
 		UserStore:       userStore,
 		CapabilityStore: capStore,
 		AuthUserRepo:    userStore,
+		PropertyStore:   &managerTestOwnerPropertyStore{},
 	}}
 
 	owner := router.Group("/api/owner", auth.RequireOwner(jwtSecret, nil), h.ResolveOwnerPropertyScope())

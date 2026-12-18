@@ -220,6 +220,10 @@ func TestOwnerCreateManager_CapabilityGrantFailure(t *testing.T) {
 		JWTSecret:       jwtSecret,
 		UserStore:       store,
 		CapabilityStore: capStore,
+		PropertyStore: &scopeTestPropertyStore{
+			props:  map[uuid.UUID]*domain.Property{propID: {ID: propID}},
+			owners: map[uuid.UUID]map[uuid.UUID]bool{propID: {ownerID: true}},
+		},
 	}}
 
 	owner := router.Group("/api/owner", auth.RequireOwner(jwtSecret, nil), h.ResolveOwnerPropertyScope())
@@ -248,8 +252,9 @@ func TestOwnerCreateManager_RoleAndPropertyProtection(t *testing.T) {
 	propID := uuid.New()
 	otherPropID := uuid.New()
 
+	ownerID := uuid.New()
 	ownerToken, err := issueTestToken(jwtSecret, &domain.User{
-		ID:         uuid.New(),
+		ID:         ownerID,
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
 	})
@@ -271,6 +276,10 @@ func TestOwnerCreateManager_RoleAndPropertyProtection(t *testing.T) {
 			JWTSecret:       jwtSecret,
 			UserStore:       store,
 			CapabilityStore: capStore,
+			PropertyStore: &scopeTestPropertyStore{
+				props:  map[uuid.UUID]*domain.Property{propID: {ID: propID}},
+				owners: map[uuid.UUID]map[uuid.UUID]bool{propID: {ownerID: true}},
+			},
 		}}
 		owner := router.Group("/api/owner", auth.RequireOwner(jwtSecret, nil), h.ResolveOwnerPropertyScope())
 		owner.POST("/managers", h.OwnerCreateManager)
@@ -309,6 +318,10 @@ func TestOwnerCreateManager_RoleAndPropertyProtection(t *testing.T) {
 			JWTSecret:       jwtSecret,
 			UserStore:       store,
 			CapabilityStore: capStore,
+			PropertyStore: &scopeTestPropertyStore{
+				props:  map[uuid.UUID]*domain.Property{propID: {ID: propID}},
+				owners: map[uuid.UUID]map[uuid.UUID]bool{propID: {ownerID: true}},
+			},
 		}}
 		owner := router.Group("/api/owner", auth.RequireOwner(jwtSecret, nil), h.ResolveOwnerPropertyScope())
 		owner.POST("/managers", h.OwnerCreateManager)
@@ -348,6 +361,10 @@ func TestOwnerCreateManager_RoleAndPropertyProtection(t *testing.T) {
 			JWTSecret:       jwtSecret,
 			UserStore:       store,
 			CapabilityStore: capStore,
+			PropertyStore: &scopeTestPropertyStore{
+				props:  map[uuid.UUID]*domain.Property{propID: {ID: propID}},
+				owners: map[uuid.UUID]map[uuid.UUID]bool{propID: {ownerID: true}},
+			},
 		}}
 		owner := router.Group("/api/owner", auth.RequireOwner(jwtSecret, nil), h.ResolveOwnerPropertyScope())
 		owner.POST("/managers", h.OwnerCreateManager)
