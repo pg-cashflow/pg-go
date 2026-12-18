@@ -177,6 +177,9 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	authSvc.SetAtomicAudit(auth.NewDefaultAtomicAuthAudit(authAuditOutbox, authAuditReadiness, api.NewAtomicAuditTelemetry()))
 	authSvc.SetMailer(mail)
 	authSvc.SetRefreshTokenRepo(refreshRepo)
+	if err := authSvc.ValidateAtomicAuditDependencies(); err != nil {
+		return nil, fmt.Errorf("auth atomic audit: %w", err)
+	}
 	authSvc.SetRefreshGraceKey(cfg.RefreshGraceKey)
 	authSvc.SetRequireRefreshGraceKey(cfg.AppEnv == "production" || cfg.AppEnv == "staging")
 	authSvc.SetAuditHMACKey(cfg.AuthAuditHMACSecret)

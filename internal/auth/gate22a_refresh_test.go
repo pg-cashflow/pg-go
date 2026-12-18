@@ -10,7 +10,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
 type preflightSpyRefreshRepo struct {
@@ -33,6 +35,13 @@ func (r *preflightSpyRefreshRepo) GetRefreshTokenByHash(_ context.Context, _ str
 func (r *preflightSpyRefreshRepo) RotateTokenTx(_ context.Context, _ string, _ *domain.RefreshToken) (*domain.RefreshToken, error) {
 	r.rotateCalled = true
 	return nil, errors.New("RotateTokenTx should not have been called")
+}
+func (r *preflightSpyRefreshRepo) StoreRefreshTokenWithAuditHook(_ context.Context, _ *domain.RefreshToken, _ postgres.AuthAuditEvent, _ func(context.Context, pgx.Tx, postgres.AuthAuditEvent) (func(), error)) (func(), error) {
+	return nil, nil
+}
+func (r *preflightSpyRefreshRepo) RotateTokenWithAuditHookTx(_ context.Context, _ string, _ *domain.RefreshToken, _, _ *postgres.AuthAuditEvent, _ func(context.Context, pgx.Tx, postgres.AuthAuditEvent) (func(), error)) (*domain.RefreshToken, func(), error) {
+	r.rotateCalled = true
+	return nil, nil, errors.New("RotateTokenWithAuditHookTx should not have been called")
 }
 func (r *preflightSpyRefreshRepo) RevokeFamily(_ context.Context, _ uuid.UUID) error {
 	return r.revokeFamilyErr
@@ -106,6 +115,7 @@ func TestRotateRefreshToken_PreflightTransientErrorsDoNotConsumeToken(t *testing
 		repo := &preflightSpyRefreshRepo{getErr: transient}
 		svc := NewService(nil, &stubErrUserRepo{}, nil, nil, nil, "test-otp-hmac-secret-32-chars!!", "test-jwt-secret-at-least-32-chars!!")
 		svc.SetRefreshTokenRepo(repo)
+		svc.SetAtomicAudit(&stubAtomicAudit{})
 
 		_, _, _, err := svc.RotateRefreshTokenWithClient(ctx, "raw-token-123", "ua", "127.0.0.1")
 		if !errors.Is(err, transient) {
@@ -122,6 +132,7 @@ func TestRotateRefreshToken_PreflightTransientErrorsDoNotConsumeToken(t *testing
 		}
 		svc := NewService(nil, &stubErrUserRepo{err: transient}, nil, nil, nil, "test-otp-hmac-secret-32-chars!!", "test-jwt-secret-at-least-32-chars!!")
 		svc.SetRefreshTokenRepo(repo)
+		svc.SetAtomicAudit(&stubAtomicAudit{})
 
 		_, _, _, err := svc.RotateRefreshTokenWithClient(ctx, "raw-token-123", "ua", "127.0.0.1")
 		if !errors.Is(err, transient) {
@@ -139,6 +150,7 @@ func TestRotateRefreshToken_PreflightTransientErrorsDoNotConsumeToken(t *testing
 		u := &domain.User{ID: uid, Role: domain.RoleTenant, TenantID: &tid}
 		svc := NewService(nil, &stubErrUserRepo{user: u}, &stubErrTenantRepo{err: transient}, nil, nil, "test-otp-hmac-secret-32-chars!!", "test-jwt-secret-at-least-32-chars!!")
 		svc.SetRefreshTokenRepo(repo)
+		svc.SetAtomicAudit(&stubAtomicAudit{})
 
 		_, _, _, err := svc.RotateRefreshTokenWithClient(ctx, "raw-token-123", "ua", "127.0.0.1")
 		if !errors.Is(err, transient) {
@@ -164,6 +176,7 @@ func TestRotateRefreshToken_RevokeFamilyErrorPropagated(t *testing.T) {
 	u := &domain.User{ID: uid, Role: domain.RoleOwner, DisabledAt: &now}
 	svc := NewService(nil, &stubErrUserRepo{user: u}, nil, nil, nil, "test-otp-hmac-secret-32-chars!!", "test-jwt-secret-at-least-32-chars!!")
 	svc.SetRefreshTokenRepo(repo)
+	svc.SetAtomicAudit(&stubAtomicAudit{})
 
 	_, _, _, err := svc.RotateRefreshTokenWithClient(ctx, "raw-token-123", "ua", "127.0.0.1")
 	if !errors.Is(err, revokeErr) {

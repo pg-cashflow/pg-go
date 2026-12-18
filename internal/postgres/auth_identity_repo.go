@@ -109,20 +109,8 @@ func (r *AuthIdentityRepo) SetPropertyID(ctx context.Context, userID, propertyID
 	return err
 }
 
-func (r *AuthIdentityRepo) LinkFirebaseUID(ctx context.Context, userID uuid.UUID, firebaseUID string) error {
-	return r.identRepo.LinkFirebaseUID(ctx, userID, firebaseUID)
-}
-
 func (r *AuthIdentityRepo) ListUserIdentities(ctx context.Context, userID uuid.UUID) ([]domain.UserIdentity, error) {
 	return r.identRepo.ListUserIdentities(ctx, userID)
-}
-
-func (r *AuthIdentityRepo) LinkUserIdentity(ctx context.Context, userID uuid.UUID, projectID, firebaseUID, provider, linkMethod string) error {
-	return r.identRepo.LinkUserIdentity(ctx, userID, projectID, firebaseUID, provider, linkMethod)
-}
-
-func (r *AuthIdentityRepo) MergeUserIdentity(ctx context.Context, targetUserID, sourceUserID uuid.UUID, projectID, firebaseUID, provider string) error {
-	return r.identRepo.MergeUserIdentity(ctx, targetUserID, sourceUserID, projectID, firebaseUID, provider)
 }
 
 func (r *AuthIdentityRepo) LinkUserIdentityAtomic(
@@ -130,7 +118,7 @@ func (r *AuthIdentityRepo) LinkUserIdentityAtomic(
 	userID uuid.UUID,
 	projectID, firebaseUID, provider, linkMethod string,
 	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
-) error {
+) (func(), error) {
 	return r.identRepo.LinkUserIdentityAtomic(ctx, userID, projectID, firebaseUID, provider, linkMethod, auditTxFn)
 }
 
@@ -139,7 +127,7 @@ func (r *AuthIdentityRepo) MergeUserIdentityAtomic(
 	targetUserID, sourceUserID uuid.UUID,
 	projectID, firebaseUID, provider string,
 	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
-) error {
+) (func(), error) {
 	return r.identRepo.MergeUserIdentityAtomic(ctx, targetUserID, sourceUserID, projectID, firebaseUID, provider, auditTxFn)
 }
 

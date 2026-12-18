@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
 type stubF1UserRepo struct {
@@ -120,38 +121,38 @@ func (r *stubF1UserRepo) MergeUserIdentity(_ context.Context, targetUserID, _ uu
 	return nil
 }
 
-func (r *stubF1UserRepo) LinkUserIdentityAtomic(ctx context.Context, userID uuid.UUID, projectID, firebaseUID, provider, linkMethod string, auditTxFn func(context.Context, pgx.Tx) (func(), error)) error {
+func (r *stubF1UserRepo) LinkUserIdentityAtomic(ctx context.Context, userID uuid.UUID, projectID, firebaseUID, provider, linkMethod string, auditTxFn func(context.Context, pgx.Tx) (func(), error)) (func(), error) {
 	if auditTxFn == nil {
-		return errors.New("auditTxFn required")
+		return nil, errors.New("auditTxFn required")
 	}
 	onCommit, err := auditTxFn(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := r.LinkUserIdentity(ctx, userID, projectID, firebaseUID, provider, linkMethod); err != nil {
-		return err
+		return nil, err
 	}
 	if onCommit != nil {
 		onCommit()
 	}
-	return nil
+	return nil, nil
 }
 
-func (r *stubF1UserRepo) MergeUserIdentityAtomic(ctx context.Context, targetUserID, sourceUserID uuid.UUID, projectID, firebaseUID, provider string, auditTxFn func(context.Context, pgx.Tx) (func(), error)) error {
+func (r *stubF1UserRepo) MergeUserIdentityAtomic(ctx context.Context, targetUserID, sourceUserID uuid.UUID, projectID, firebaseUID, provider string, auditTxFn func(context.Context, pgx.Tx) (func(), error)) (func(), error) {
 	if auditTxFn == nil {
-		return errors.New("auditTxFn required")
+		return nil, errors.New("auditTxFn required")
 	}
 	onCommit, err := auditTxFn(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := r.MergeUserIdentity(ctx, targetUserID, sourceUserID, projectID, firebaseUID, provider); err != nil {
-		return err
+		return nil, err
 	}
 	if onCommit != nil {
 		onCommit()
 	}
-	return nil
+	return nil, nil
 }
 
 type stubFixesFirebaseVerifier struct {
@@ -264,6 +265,40 @@ type stubF3RefreshRepo struct {
 func (s *stubF3RefreshRepo) StoreRefreshToken(_ context.Context, _ *domain.RefreshToken) error {
 	return nil
 }
+func (s *stubF3RefreshRepo) StoreRefreshTokenWithAuditHook(ctx context.Context, _ *domain.RefreshToken, ev postgres.AuthAuditEvent, auditTxFn func(context.Context, pgx.Tx, postgres.AuthAuditEvent) (func(), error)) (func(), error) {
+	if auditTxFn == nil {
+		return nil, ErrAtomicAuditUnavailable
+	}
+	onCommit, err := auditTxFn(ctx, nil, ev)
+	if err != nil {
+		return nil, err
+	}
+	if onCommit != nil {
+		onCommit()
+	}
+	return nil, nil
+}
+func (s *stubF3RefreshRepo) RotateTokenWithAuditHookTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, _ *postgres.AuthAuditEvent, auditTxFn func(context.Context, pgx.Tx, postgres.AuthAuditEvent) (func(), error)) (*domain.RefreshToken, func(), error) {
+	if auditTxFn == nil {
+		return nil, nil, ErrAtomicAuditUnavailable
+	}
+	rt, err := s.RotateTokenTx(ctx, oldHash, newRT)
+	if err != nil {
+		return nil, nil, err
+	}
+	var ev postgres.AuthAuditEvent
+	if successEv != nil {
+		ev = *successEv
+	}
+	onCommit, err := auditTxFn(ctx, nil, ev)
+	if err != nil {
+		return nil, nil, err
+	}
+	if onCommit != nil {
+		onCommit()
+	}
+	return rt, nil, nil
+}
 func (s *stubF3RefreshRepo) GetRefreshTokenByHash(_ context.Context, _ string) (*domain.RefreshToken, error) {
 	return s.rt, nil
 }
@@ -298,6 +333,7 @@ func TestRefreshSession_F3_SingleUserLookup(t *testing.T) {
 		refreshRepo: rtRepo,
 		otpSecret:   "otp-secret-32-chars-minimum-len",
 		jwtSecret:   "jwt-secret-32-chars-minimum-len",
+		atomicAudit: &stubAtomicAudit{},
 	}
 	_, _, u, err := svc.RotateRefreshTokenWithClient(context.Background(), "plain-refresh", "ua", "127.0.0.1")
 	if err != nil {

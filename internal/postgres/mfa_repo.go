@@ -233,7 +233,6 @@ func (r *MFARepo) ConfirmTOTPEnrollmentAndElevate(
 	if auditTxFn == nil {
 		return fmt.Errorf("mfa: atomic audit hook is required")
 	}
-	var onCommit func()
 	if err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE user_mfa_totp
@@ -270,14 +269,16 @@ func (r *MFARepo) ConfirmTOTPEnrollmentAndElevate(
 		if err := elevateSessionFamilyTx(ctx, tx, userID, familyID, method, expiresAt); err != nil {
 			return fmt.Errorf("elevate session family: %w", err)
 		}
-		var aerr error
-		onCommit, aerr = auditTxFn(ctx, tx)
-		return aerr
+		onCommit, aerr := auditTxFn(ctx, tx)
+		if aerr != nil {
+			return aerr
+		}
+		if !AddPostCommit(ctx, tx, onCommit) {
+			return fmt.Errorf("mfa: cannot defer post-commit callback without PostCommitQueue")
+		}
+		return nil
 	}); err != nil {
 		return err
-	}
-	if onCommit != nil {
-		onCommit()
 	}
 	return nil
 }
@@ -296,7 +297,6 @@ func (r *MFARepo) ConsumeTOTPStepAndElevate(
 		return false, fmt.Errorf("mfa: atomic audit hook is required")
 	}
 	var consumed bool
-	var onCommit func()
 	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE user_mfa_totp
@@ -319,19 +319,18 @@ func (r *MFARepo) ConsumeTOTPStepAndElevate(
 		if err := elevateSessionFamilyTx(ctx, tx, userID, familyID, method, expiresAt); err != nil {
 			return fmt.Errorf("elevate session family: %w", err)
 		}
-		var aerr error
-		onCommit, aerr = auditTxFn(ctx, tx)
+		onCommit, aerr := auditTxFn(ctx, tx)
 		if aerr != nil {
 			return aerr
+		}
+		if !AddPostCommit(ctx, tx, onCommit) {
+			return fmt.Errorf("mfa: cannot defer post-commit callback without PostCommitQueue")
 		}
 		consumed = true
 		return nil
 	})
 	if err != nil {
 		return false, err
-	}
-	if consumed && onCommit != nil {
-		onCommit()
 	}
 	return consumed, nil
 }
@@ -350,7 +349,6 @@ func (r *MFARepo) ConsumeRecoveryCodeAndElevate(
 		return false, fmt.Errorf("mfa: atomic audit hook is required")
 	}
 	var consumed bool
-	var onCommit func()
 	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE user_mfa_recovery_codes
@@ -369,19 +367,18 @@ func (r *MFARepo) ConsumeRecoveryCodeAndElevate(
 		if err := elevateSessionFamilyTx(ctx, tx, userID, familyID, method, expiresAt); err != nil {
 			return fmt.Errorf("elevate session family: %w", err)
 		}
-		var aerr error
-		onCommit, aerr = auditTxFn(ctx, tx)
+		onCommit, aerr := auditTxFn(ctx, tx)
 		if aerr != nil {
 			return aerr
+		}
+		if !AddPostCommit(ctx, tx, onCommit) {
+			return fmt.Errorf("mfa: cannot defer post-commit callback without PostCommitQueue")
 		}
 		consumed = true
 		return nil
 	})
 	if err != nil {
 		return false, err
-	}
-	if consumed && onCommit != nil {
-		onCommit()
 	}
 	return consumed, nil
 }

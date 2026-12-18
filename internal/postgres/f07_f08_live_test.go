@@ -40,7 +40,7 @@ func TestLiveF07_F08_AtomicAuditAndMergeConcurrency(t *testing.T) {
 		repo := NewUserRepo(maintPool)
 
 		// User B legitimately links the identity first.
-		err := repo.LinkUserIdentityAtomic(ctx, userB, projectID, firebaseUID, "google.com", "firebase_link", func(txCtx context.Context, tx pgx.Tx) (func(), error) {
+		_, err := repo.LinkUserIdentityAtomic(ctx, userB, projectID, firebaseUID, "google.com", "firebase_link", func(txCtx context.Context, tx pgx.Tx) (func(), error) {
 			return func() {}, NewAuthAuditRepo(tx).Record(txCtx, AuthAuditEvent{
 				EventType: "auth.identity.link", Outcome: "success", ActorID: &userB, SubjectUserID: &userB,
 			})
@@ -55,7 +55,7 @@ func TestLiveF07_F08_AtomicAuditAndMergeConcurrency(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			errs[0] = repo.MergeUserIdentityAtomic(ctx, userC, uuid.Nil, projectID, firebaseUID, "google.com", func(txCtx context.Context, tx pgx.Tx) (func(), error) {
+			_, errs[0] = repo.MergeUserIdentityAtomic(ctx, userC, uuid.Nil, projectID, firebaseUID, "google.com", func(txCtx context.Context, tx pgx.Tx) (func(), error) {
 				return func() {}, NewAuthAuditRepo(tx).Record(txCtx, AuthAuditEvent{
 					EventType: "auth.identity.merge", Outcome: "success", ActorID: &userC, SubjectUserID: &userC,
 				})
@@ -63,7 +63,7 @@ func TestLiveF07_F08_AtomicAuditAndMergeConcurrency(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			errs[1] = repo.MergeUserIdentityAtomic(ctx, userA, userC, projectID, firebaseUID, "google.com", func(txCtx context.Context, tx pgx.Tx) (func(), error) {
+			_, errs[1] = repo.MergeUserIdentityAtomic(ctx, userA, userC, projectID, firebaseUID, "google.com", func(txCtx context.Context, tx pgx.Tx) (func(), error) {
 				return func() {}, NewAuthAuditRepo(tx).Record(txCtx, AuthAuditEvent{
 					EventType: "auth.identity.merge", Outcome: "success", ActorID: &userA, SubjectUserID: &userA,
 				})
@@ -90,7 +90,7 @@ func TestLiveF07_F08_AtomicAuditAndMergeConcurrency(t *testing.T) {
 		firebaseUID := "fb-rollback-" + uuid.NewString()
 		wantErr := errors.New("central audit failure")
 
-		err := repo.LinkUserIdentityAtomic(ctx, userA, projectID, firebaseUID, "google.com", "firebase_link", func(context.Context, pgx.Tx) (func(), error) {
+		_, err := repo.LinkUserIdentityAtomic(ctx, userA, projectID, firebaseUID, "google.com", "firebase_link", func(context.Context, pgx.Tx) (func(), error) {
 			return nil, wantErr
 		})
 		if !errors.Is(err, wantErr) {
@@ -117,7 +117,7 @@ func TestLiveF07_F08_AtomicAuditAndMergeConcurrency(t *testing.T) {
 		}
 
 		wantErr := errors.New("abort refresh store")
-		err := rtRepo.StoreRefreshTokenWithAuditHook(ctx, rt, AuthAuditEvent{EventType: "auth.login", Outcome: "success"}, func(context.Context, pgx.Tx, AuthAuditEvent) (func(), error) {
+		_, err := rtRepo.StoreRefreshTokenWithAuditHook(ctx, rt, AuthAuditEvent{EventType: "auth.login", Outcome: "success"}, func(context.Context, pgx.Tx, AuthAuditEvent) (func(), error) {
 			return nil, wantErr
 		})
 		if !errors.Is(err, wantErr) {
@@ -133,7 +133,7 @@ func TestLiveF07_F08_AtomicAuditAndMergeConcurrency(t *testing.T) {
 
 		// Now commit with a transactional spool receipt.
 		evID := uuid.New()
-		err = rtRepo.StoreRefreshTokenWithAuditHook(ctx, rt, AuthAuditEvent{ID: evID, EventType: "auth.login", Outcome: "success"}, func(txCtx context.Context, tx pgx.Tx, ev AuthAuditEvent) (func(), error) {
+		_, err = rtRepo.StoreRefreshTokenWithAuditHook(ctx, rt, AuthAuditEvent{ID: evID, EventType: "auth.login", Outcome: "success"}, func(txCtx context.Context, tx pgx.Tx, ev AuthAuditEvent) (func(), error) {
 			return func() {}, InsertSpoolReceiptTx(txCtx, tx, ev.ID, ev.EventType)
 		})
 		if err != nil {

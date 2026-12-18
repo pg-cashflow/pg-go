@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -50,10 +52,111 @@ type DBTX interface {
 }
 
 type txContextKey struct{}
+type postCommitContextKey struct{}
+
+// PostCommitQueue collects post-commit callbacks for an outermost transaction and
+// executes each at most once after the PostgreSQL commit succeeds.
+type PostCommitQueue struct {
+	mu  sync.Mutex
+	fns []func()
+	ran bool
+}
+
+// Add appends fn to the queue if non-nil and not yet executed.
+func (q *PostCommitQueue) Add(fn func()) {
+	if q == nil || fn == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.ran {
+		return
+	}
+	q.fns = append(q.fns, fn)
+}
+
+// Run executes all queued callbacks once in FIFO order, recovering any panic so
+// subsequent callbacks still run.
+func (q *PostCommitQueue) Run() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	if q.ran {
+		q.mu.Unlock()
+		return
+	}
+	q.ran = true
+	fns := q.fns
+	q.fns = nil
+	q.mu.Unlock()
+
+	for _, fn := range fns {
+		RunPostCommitSafe(fn)
+	}
+}
+
+// RunPostCommitSafe executes a single post-commit callback with panic recovery.
+func RunPostCommitSafe(fn func()) {
+	if fn == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("CRITICAL: postgres.post_commit_callback_panic", "panic", r)
+		}
+	}()
+	fn()
+}
+
+type postCommitTx struct {
+	pgx.Tx
+	queue *PostCommitQueue
+}
+
+func (t *postCommitTx) PostCommitQueue() *PostCommitQueue {
+	return t.queue
+}
+
+// PostCommitQueueFromContext returns the transaction-scoped PostCommitQueue if present.
+func PostCommitQueueFromContext(ctx context.Context) *PostCommitQueue {
+	q, _ := ctx.Value(postCommitContextKey{}).(*PostCommitQueue)
+	return q
+}
+
+// AddPostCommit registers fn with the active outermost transaction's PostCommitQueue
+// (via ctx or tx). Returns true if deferred to an outer transaction owner, or false
+// if no PostCommitQueue is attached (caller must return fn to its caller).
+func AddPostCommit(ctx context.Context, tx pgx.Tx, fn func()) bool {
+	if fn == nil {
+		return true
+	}
+	if q := PostCommitQueueFromContext(ctx); q != nil {
+		q.Add(fn)
+		return true
+	}
+	if p, ok := tx.(interface{ PostCommitQueue() *PostCommitQueue }); ok {
+		if q := p.PostCommitQueue(); q != nil {
+			q.Add(fn)
+			return true
+		}
+	}
+	return false
+}
 
 // ContextWithTx stores a pgx.Tx in the context for propagation into downstream transactions.
+// If tx carries a PostCommitQueue from an enclosing WithinTx and ctx does not yet have one,
+// the queue is also attached to ctx so nested operations defer callbacks to the outer commit.
 func ContextWithTx(ctx context.Context, tx pgx.Tx) context.Context {
-	return context.WithValue(ctx, txContextKey{}, tx)
+	ctx = context.WithValue(ctx, txContextKey{}, tx)
+	if PostCommitQueueFromContext(ctx) == nil {
+		if p, ok := tx.(interface{ PostCommitQueue() *PostCommitQueue }); ok {
+			if q := p.PostCommitQueue(); q != nil {
+				ctx = context.WithValue(ctx, postCommitContextKey{}, q)
+			}
+		}
+	}
+	return ctx
 }
 
 // TxFromContext retrieves an active pgx.Tx from the context if present.
@@ -65,6 +168,7 @@ func TxFromContext(ctx context.Context) (pgx.Tx, bool) {
 // WithinTx runs fn inside a transaction. Commits on nil error; rolls back otherwise.
 // If the context already carries an active pgx.Tx via ContextWithTx, fn is executed directly
 // within that existing transaction to guarantee cross-service atomicity without duplicate connections.
+// Post-commit callbacks registered via AddPostCommit run only after the outermost commit succeeds.
 func WithinTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error) error {
 	if existingTx, ok := TxFromContext(ctx); ok {
 		return fn(existingTx)
@@ -82,12 +186,15 @@ func WithinTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error)
 		}
 	}
 
-	if err := fn(tx); err != nil {
+	q := &PostCommitQueue{}
+	wrappedTx := &postCommitTx{Tx: tx, queue: q}
+	if err := fn(wrappedTx); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit tx: %w", err)
 	}
+	q.Run()
 	return nil
 }
 

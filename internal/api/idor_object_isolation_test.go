@@ -118,6 +118,23 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 	}
 	capStore := &capStoreStub{grants: grants}
 
+	kycAID := uuid.MustParse("f0000001-0000-0000-0000-000000000001")
+	kycBID := uuid.MustParse("f0000002-0000-0000-0000-000000000002")
+	kycStore := newSeededIDORKYCSvc(map[uuid.UUID]*seededKYCRecord{
+		kycAID: {
+			verification: &domain.KYCVerification{ID: kycAID, TenantID: tenantA1ID, Status: domain.KYCStatusPendingManualReview},
+			propertyID:   propA,
+			docBytes:     []byte("%PDF-1.4\nkyc-doc-a"),
+			contentType:  "application/pdf",
+		},
+		kycBID: {
+			verification: &domain.KYCVerification{ID: kycBID, TenantID: tenantBID, Status: domain.KYCStatusPendingManualReview},
+			propertyID:   propB,
+			docBytes:     []byte("%PDF-1.4\nkyc-doc-b"),
+			contentType:  "application/pdf",
+		},
+	})
+
 	router := NewRouter(Deps{
 		JWTSecret:      jwtSecret,
 		PropertyStore:  propStore,
@@ -142,7 +159,7 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 		FinanceEnabled:  true,
 		CapabilityStore: capStore,
 		Collector:       collector.New(nil, nil),
-		KYCSvc:          &idorKYCSvc{KYCService: verifiedKYCSvc(), propB: propB},
+		KYCSvc:          kycStore,
 	})
 
 	doReq := func(method, path, token, propHdr, body string) *httptest.ResponseRecorder {
@@ -220,8 +237,8 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 		{http.MethodPost, "/api/owner/tenants/" + tenantBID.String() + "/kyc/guardian-consent/request-otp", `{}`},
 		{http.MethodPost, "/api/owner/tenants/" + tenantBID.String() + "/kyc/guardian-consent/approve", `{}`},
 		{http.MethodPost, "/api/owner/tenants/" + tenantBID.String() + "/kyc/guardian-consent/reject", `{}`},
-		{http.MethodGet, "/api/owner/kyc/" + foreignID + "/document", ""},
-		{http.MethodPost, "/api/owner/kyc/" + foreignID + "/approve", `{}`},
+		{http.MethodGet, "/api/owner/kyc/" + kycBID.String() + "/document", ""},
+		{http.MethodPost, "/api/owner/kyc/" + kycBID.String() + "/approve", `{}`},
 		{http.MethodPost, "/api/owner/kyc/" + foreignID + "/reject", `{}`},
 		{http.MethodPost, "/api/owner/tenants/" + tenantBID.String() + "/departures", `{}`},
 		{http.MethodPost, "/api/owner/departures/" + foreignID + "/inspect", `{}`},
@@ -254,8 +271,8 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 		{http.MethodPost, "/api/owner/dues/" + dueB.ID.String() + "/match", `{"amount":1000}`},
 		{http.MethodPost, "/api/owner/dues/" + dueB.ID.String() + "/mark-cash-paid", `{"amount":1000}`},
 		{http.MethodPost, "/api/owner/dues/" + dueB.ID.String() + "/pay", `{}`},
-		{http.MethodGet, "/api/owner/kyc/" + foreignID + "/document", ""},
-		{http.MethodPost, "/api/owner/kyc/" + foreignID + "/approve", `{}`},
+		{http.MethodGet, "/api/owner/kyc/" + kycBID.String() + "/document", ""},
+		{http.MethodPost, "/api/owner/kyc/" + kycBID.String() + "/approve", `{}`},
 	}
 	for _, tc := range seededOwnerForeignCases {
 		t.Run("seeded_owner_foreign "+tc.method+" "+tc.path, func(t *testing.T) {
@@ -273,7 +290,26 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 	if got, _ := dueStore.GetByID(context.Background(), dueB.ID); got.Status != domain.DueStatusPending {
 		t.Fatalf("Due B was mutated by cross-property owner tests: %+v", got)
 	}
-	_ = tokOwnerB
+	if got := kycStore.records[kycBID].verification.Status; got != domain.KYCStatusPendingManualReview {
+		t.Fatalf("KYC B was mutated by cross-property owner tests: got status=%s", got)
+	}
+
+	// Positive controls for seeded owner KYC routes (propA -> kycA, propB -> kycB).
+	if w := doReq(http.MethodGet, "/api/owner/kyc/"+kycAID.String()+"/document", tokOwnerA, propA.String(), ""); w.Code != http.StatusOK {
+		t.Fatalf("Owner A reading own KYC-A document: want 200, got %d body=%s", w.Code, w.Body.String())
+	}
+	if w := doReq(http.MethodGet, "/api/owner/kyc/"+kycBID.String()+"/document", tokOwnerB, propB.String(), ""); w.Code != http.StatusOK {
+		t.Fatalf("Owner B reading own KYC-B document: want 200, got %d body=%s", w.Code, w.Body.String())
+	}
+	if w := doReq(http.MethodPost, "/api/owner/kyc/"+kycAID.String()+"/approve", tokOwnerA, propA.String(), `{}`); w.Code != http.StatusOK {
+		t.Fatalf("Owner A approving own KYC-A: want 200, got %d body=%s", w.Code, w.Body.String())
+	}
+	if got := kycStore.records[kycAID].verification.Status; got != domain.KYCStatusVerified {
+		t.Fatalf("expected KYC-A status=verified after Owner A approval, got %s", got)
+	}
+	if got := kycStore.records[kycBID].verification.Status; got != domain.KYCStatusPendingManualReview {
+		t.Fatalf("expected KYC-B status to remain manual_review, got %s", got)
+	}
 
 	// Role-gate checks on remaining concrete-repo owner routes (pending live PostgreSQL IDOR).
 	for _, rt := range ownerRoutes {
@@ -306,11 +342,8 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 
 	for _, rt := range managerRoutes {
 		t.Run("manager "+rt.method+" "+rt.path, func(t *testing.T) {
-			// Managers are pinned to their JWT property_id (ResolveOwnerPropertyScope ignores
-			// X-Property-ID for managers), so a foreign X-Property-ID must never grant access
-			// to propB resources (never 2xx).
-			if w := doReq(rt.method, rt.path, tokMgrA, propB.String(), rt.body); w.Code >= 200 && w.Code < 300 {
-				t.Fatalf("manager with foreign X-Property-ID succeeded on foreign resource: got %d body=%s", w.Code, w.Body.String())
+			if w := doReq(rt.method, rt.path, tokOwnerA, propB.String(), rt.body); w.Code != http.StatusForbidden {
+				t.Fatalf("owner with foreign X-Property-ID on manager route: want 403, got %d body=%s", w.Code, w.Body.String())
 			}
 			if w := doReq(rt.method, rt.path, tokTenantA1, "", rt.body); w.Code != http.StatusForbidden {
 				t.Fatalf("tenant on manager route: want 403, got %d body=%s", w.Code, w.Body.String())
@@ -351,21 +384,39 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 	}
 }
 
-type idorKYCSvc struct {
-	KYCService
-	propB uuid.UUID
+type seededKYCRecord struct {
+	verification *domain.KYCVerification
+	propertyID   uuid.UUID
+	docBytes     []byte
+	contentType  string
 }
 
-func (k *idorKYCSvc) GetKYCDocument(ctx context.Context, id, propertyID uuid.UUID) ([]byte, string, error) {
-	if propertyID != k.propB {
+type seededIDORKYCSvc struct {
+	KYCService
+	records map[uuid.UUID]*seededKYCRecord
+}
+
+func newSeededIDORKYCSvc(records map[uuid.UUID]*seededKYCRecord) *seededIDORKYCSvc {
+	return &seededIDORKYCSvc{
+		KYCService: verifiedKYCSvc(),
+		records:    records,
+	}
+}
+
+func (k *seededIDORKYCSvc) GetKYCDocument(_ context.Context, id, propertyID uuid.UUID) ([]byte, string, error) {
+	rec, ok := k.records[id]
+	if !ok || rec.propertyID != propertyID {
 		return nil, "", domain.ErrVerificationNotFound
 	}
-	return k.KYCService.GetKYCDocument(ctx, id, propertyID)
+	return rec.docBytes, rec.contentType, nil
 }
 
-func (k *idorKYCSvc) ApproveManualReview(ctx context.Context, verificationID, propertyID, reviewerID uuid.UUID, actor string) (*domain.KYCVerification, error) {
-	if propertyID != k.propB {
+func (k *seededIDORKYCSvc) ApproveManualReview(_ context.Context, verificationID, propertyID, _ uuid.UUID, _ string) (*domain.KYCVerification, error) {
+	rec, ok := k.records[verificationID]
+	if !ok || rec.propertyID != propertyID {
 		return nil, domain.ErrVerificationNotFound
 	}
-	return k.KYCService.ApproveManualReview(ctx, verificationID, propertyID, reviewerID, actor)
+	rec.verification.Status = domain.KYCStatusVerified
+	cp := *rec.verification
+	return &cp, nil
 }

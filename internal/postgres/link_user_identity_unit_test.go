@@ -217,8 +217,18 @@ func TestLinkUserIdentity_NewUser_CommitsTransaction(t *testing.T) {
 	pool := &fakePool{tx: tx}
 
 	repo := &UserRepo{db: pool}
-	if err := repo.LinkUserIdentity(context.Background(), userID, "proj1", "uid-abc", "firebase", "signup"); err != nil {
+	onCommitCalled := false
+	onCommit, err := repo.LinkUserIdentityAtomic(context.Background(), userID, "proj1", "uid-abc", "firebase", "signup", func(context.Context, pgx.Tx) (func(), error) {
+		return func() { onCommitCalled = true }, nil
+	})
+	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+	if onCommit != nil {
+		t.Fatalf("expected nil returned onCommit when repo owns tx")
+	}
+	if !onCommitCalled {
+		t.Errorf("expected onCommit to run after repo-owned commit")
 	}
 	if tx.commitCount != 1 {
 		t.Errorf("expected 1 commit, got %d", tx.commitCount)
@@ -227,9 +237,6 @@ func TestLinkUserIdentity_NewUser_CommitsTransaction(t *testing.T) {
 	key := "proj1:uid-abc"
 	if row, ok := tx.rows[key]; !ok || row.userID != userID {
 		t.Errorf("expected identity row for user %s, got %+v", userID, tx.rows[key])
-	}
-	if tx.userTable[userID] != "uid-abc" {
-		t.Errorf("expected legacy users.firebase_uid to be %q, got %q", "uid-abc", tx.userTable[userID])
 	}
 }
 
@@ -240,7 +247,9 @@ func TestLinkUserIdentity_ExistingLegacyUID_PreservedOnCommit(t *testing.T) {
 	pool := &fakePool{tx: tx}
 
 	repo := &UserRepo{db: pool}
-	if err := repo.LinkUserIdentity(context.Background(), userID, "proj1", "uid-new", "firebase", "signup"); err != nil {
+	if _, err := repo.LinkUserIdentityAtomic(context.Background(), userID, "proj1", "uid-new", "firebase", "signup", func(context.Context, pgx.Tx) (func(), error) {
+		return func() {}, nil
+	}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if tx.userTable[userID] != "legacy-uid-1" {
@@ -259,15 +268,14 @@ func TestLinkUserIdentity_AlreadyLinkedToAnotherUser_ReturnsError(t *testing.T) 
 	pool := &fakePool{tx: tx}
 
 	repo := &UserRepo{db: pool}
-	err := repo.LinkUserIdentity(context.Background(), requestorID, "proj1", "uid-abc", "firebase", "firebase_link")
+	_, err := repo.LinkUserIdentityAtomic(context.Background(), requestorID, "proj1", "uid-abc", "firebase", "firebase_link", func(context.Context, pgx.Tx) (func(), error) {
+		return func() {}, nil
+	})
 	if err == nil {
 		t.Fatal("expected error for identity owned by another user, got nil")
 	}
-	if !errors.Is(err, errors.New(err.Error())) {
-		// errors.Is won't match plain fmt.Errorf; check the string instead.
-		if err.Error() != "identity already linked to another user" {
-			t.Errorf("unexpected error message: %v", err)
-		}
+	if !errors.Is(err, ErrIdentityAlreadyLinked) {
+		t.Errorf("expected ErrIdentityAlreadyLinked, got: %v", err)
 	}
 	if tx.commitCount != 0 {
 		t.Errorf("expected no commit on conflict, got %d", tx.commitCount)
@@ -281,7 +289,9 @@ func TestLinkUserIdentity_RevokedRow_ReturnsError(t *testing.T) {
 	pool := &fakePool{tx: tx}
 
 	repo := &UserRepo{db: pool}
-	err := repo.LinkUserIdentity(context.Background(), userID, "proj1", "uid-revoked", "firebase", "firebase_link")
+	_, err := repo.LinkUserIdentityAtomic(context.Background(), userID, "proj1", "uid-revoked", "firebase", "firebase_link", func(context.Context, pgx.Tx) (func(), error) {
+		return func() {}, nil
+	})
 	if err == nil {
 		t.Fatal("expected error for revoked identity, got nil")
 	}
@@ -302,7 +312,9 @@ func TestLinkUserIdentity_ConcurrentConflictOnInsert_ReturnsError(t *testing.T) 
 	pool := &fakePool{tx: &conflictOnInsertTx{fakeTx: tx}}
 
 	repo := &UserRepo{db: pool}
-	err := repo.LinkUserIdentity(context.Background(), userID, "proj2", "uid-conflict", "firebase", "firebase_link")
+	_, err := repo.LinkUserIdentityAtomic(context.Background(), userID, "proj2", "uid-conflict", "firebase", "firebase_link", func(context.Context, pgx.Tx) (func(), error) {
+		return func() {}, nil
+	})
 	if err == nil {
 		t.Fatal("expected error on concurrent INSERT conflict, got nil")
 	}
@@ -342,7 +354,9 @@ func TestLinkUserIdentity_AuditInsertFails_RollsBack(t *testing.T) {
 	pool := &fakePool{tx: &auditFailTx{fakeTx: tx}}
 
 	repo := &UserRepo{db: pool}
-	err := repo.LinkUserIdentity(context.Background(), userID, "proj3", "uid-audit-fail", "firebase", "firebase_link")
+	_, err := repo.LinkUserIdentityAtomic(context.Background(), userID, "proj3", "uid-audit-fail", "firebase", "firebase_link", func(context.Context, pgx.Tx) (func(), error) {
+		return func() {}, nil
+	})
 	if err == nil {
 		t.Fatal("expected error when audit insert fails, got nil")
 	}

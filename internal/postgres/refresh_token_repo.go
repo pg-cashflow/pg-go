@@ -42,36 +42,41 @@ func (r *RefreshTokenRepo) StoreRefreshToken(ctx context.Context, rt *domain.Ref
 }
 
 func (r *RefreshTokenRepo) StoreRefreshTokenWithAudit(ctx context.Context, rt *domain.RefreshToken, ev AuthAuditEvent) error {
-	return r.StoreRefreshTokenWithAuditHook(ctx, rt, ev, nil)
+	_, err := r.StoreRefreshTokenWithAuditHook(ctx, rt, ev, nil)
+	return err
 }
 
 // StoreRefreshTokenWithAuditHook atomically stores rt and persists ev via auditTxFn (or
 // directly via AuthAuditRepo when auditTxFn is nil) inside the same PostgreSQL transaction.
+// When executing inside an external pgx.Tx without a PostCommitQueue, the post-commit
+// callback is returned to the caller instead of being executed prematurely.
 func (r *RefreshTokenRepo) StoreRefreshTokenWithAuditHook(
 	ctx context.Context,
 	rt *domain.RefreshToken,
 	ev AuthAuditEvent,
 	auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) (func(), error),
-) error {
-	var onCommit func()
+) (func(), error) {
+	var pendingOnCommit func()
 	if err := ExecuteInTx(ctx, r.db, func(tx pgx.Tx) error {
 		if err := r.storeRefreshToken(ctx, tx, rt); err != nil {
 			return err
 		}
 		ev.SessionFamilyID = &rt.FamilyID
 		if auditTxFn != nil {
-			var aerr error
-			onCommit, aerr = auditTxFn(ctx, tx, ev)
-			return aerr
+			onCommit, aerr := auditTxFn(ctx, tx, ev)
+			if aerr != nil {
+				return aerr
+			}
+			if !AddPostCommit(ctx, tx, onCommit) {
+				pendingOnCommit = onCommit
+			}
+			return nil
 		}
 		return NewAuthAuditRepo(tx).Record(ctx, ev)
 	}); err != nil {
-		return err
+		return nil, err
 	}
-	if onCommit != nil {
-		onCommit()
-	}
-	return nil
+	return pendingOnCommit, nil
 }
 
 func (r *RefreshTokenRepo) storeRefreshToken(ctx context.Context, db DBTX, rt *domain.RefreshToken) error {
@@ -271,7 +276,8 @@ func (r *RefreshTokenRepo) ListActiveSessions(ctx context.Context, userID uuid.U
 
 // RotateTokenTx atomically validates, revokes, and rotates a refresh token inside a single transaction.
 func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken) (*domain.RefreshToken, error) {
-	return r.rotateTokenTx(ctx, oldHash, newRT, nil, nil, nil)
+	rt, _, err := r.rotateTokenTx(ctx, oldHash, newRT, nil, nil, nil)
+	return rt, err
 }
 
 // RotateTokenWithAuditTx atomically rotates the refresh token and persists the
@@ -279,35 +285,42 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 // family revocation always commits; the replay audit event is attempted inside a
 // SAVEPOINT so an audit write failure never prevents revoking a compromised family.
 func (r *RefreshTokenRepo) RotateTokenWithAuditTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *AuthAuditEvent) (*domain.RefreshToken, error) {
-	return r.rotateTokenTx(ctx, oldHash, newRT, successEv, replayEv, nil)
+	rt, _, err := r.rotateTokenTx(ctx, oldHash, newRT, successEv, replayEv, nil)
+	return rt, err
 }
 
 // RotateTokenWithAuditHookTx is like RotateTokenWithAuditTx but delegates the mandatory
 // success audit persistence to auditTxFn (allowing savepoint + prepared-spool fallback).
+// When executing inside an external pgx.Tx without a PostCommitQueue, the post-commit
+// callback is returned to the caller instead of being executed prematurely.
 func (r *RefreshTokenRepo) RotateTokenWithAuditHookTx(
 	ctx context.Context,
 	oldHash string,
 	newRT *domain.RefreshToken,
 	successEv, replayEv *AuthAuditEvent,
 	auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) (func(), error),
-) (*domain.RefreshToken, error) {
+) (*domain.RefreshToken, func(), error) {
 	return r.rotateTokenTx(ctx, oldHash, newRT, successEv, replayEv, auditTxFn)
 }
 
-func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *AuthAuditEvent, auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) (func(), error)) (*domain.RefreshToken, error) {
+func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *AuthAuditEvent, auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) (func(), error)) (*domain.RefreshToken, func(), error) {
 	var tx pgx.Tx
 	var err error
+	commitTx := false
 
-	if r.pool != nil {
+	if existingTx, ok := TxFromContext(ctx); ok {
+		tx = existingTx
+	} else if r.pool != nil {
 		tx, err = r.pool.Begin(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("begin rotate token tx: %w", err)
+			return nil, nil, fmt.Errorf("begin rotate token tx: %w", err)
 		}
 		defer tx.Rollback(ctx)
+		commitTx = true
 	} else if txDb, ok := r.db.(pgx.Tx); ok {
 		tx = txDb
 	} else {
-		return nil, errors.New("refresh token repo requires pool or transaction")
+		return nil, nil, errors.New("refresh token repo requires pool or transaction")
 	}
 
 	var current domain.RefreshToken
@@ -324,10 +337,10 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 		&current.RevokedAt, &current.FamilyStartedAt, &current.CreatedAt, &replacedBy,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrRefreshTokenNotFound
+		return nil, nil, ErrRefreshTokenNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("select token for update: %w", err)
+		return nil, nil, fmt.Errorf("select token for update: %w", err)
 	}
 
 	familyStarted := current.FamilyStartedAt
@@ -340,7 +353,7 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 		// Check if the family has any active (unrevoked) tokens left
 		var activeCount int
 		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM refresh_tokens WHERE family_id = $1 AND revoked = FALSE AND expires_at > NOW()`, current.FamilyID).Scan(&activeCount); err != nil {
-			return nil, fmt.Errorf("check active family tokens: %w", err)
+			return nil, nil, fmt.Errorf("check active family tokens: %w", err)
 		}
 
 		// Grace-window idempotency: only applies when the family still has active tokens,
@@ -378,7 +391,7 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 						exhausted = false
 						break
 					}
-					return nil, fmt.Errorf("walk grace chain: %w", err)
+					return nil, nil, fmt.Errorf("walk grace chain: %w", err)
 				}
 				if !node.Revoked {
 					if !time.Now().UTC().After(node.ExpiresAt) {
@@ -413,27 +426,27 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 				if err == nil {
 					leaf = &node
 				} else if !errors.Is(err, pgx.ErrNoRows) {
-					return nil, fmt.Errorf("resolve grace leaf fallback: %w", err)
+					return nil, nil, fmt.Errorf("resolve grace leaf fallback: %w", err)
 				}
 			}
 
 			if leaf != nil {
 				// Scrub any expired grace recovery ciphertext in this family, then return the active leaf.
 				if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET grace_ciphertext = NULL, grace_expires_at = NULL WHERE family_id = $1 AND grace_expires_at IS NOT NULL AND grace_expires_at <= NOW()`, current.FamilyID); err != nil {
-					return nil, fmt.Errorf("scrub expired grace ciphertext: %w", err)
+					return nil, nil, fmt.Errorf("scrub expired grace ciphertext: %w", err)
 				}
-				if r.pool != nil {
+				if commitTx {
 					if err := tx.Commit(ctx); err != nil {
-						return nil, fmt.Errorf("commit grace-window read tx: %w", err)
+						return nil, nil, fmt.Errorf("commit grace-window read tx: %w", err)
 					}
 				}
-				return leaf, domain.ErrGraceWindow
+				return leaf, nil, domain.ErrGraceWindow
 			}
 		}
 
 		// Replay attack confirmed or family already nuked: ensure entire family is revoked!
 		if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL WHERE family_id = $1`, current.FamilyID); err != nil {
-			return nil, fmt.Errorf("revoke compromised token family: %w", err)
+			return nil, nil, fmt.Errorf("revoke compromised token family: %w", err)
 		}
 		if replayEv != nil {
 			ev := *replayEv
@@ -449,19 +462,19 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 				)
 			}
 		}
-		if r.pool != nil {
+		if commitTx {
 			if err := tx.Commit(ctx); err != nil {
-				return nil, fmt.Errorf("commit revoke family tx: %w", err)
+				return nil, nil, fmt.Errorf("commit revoke family tx: %w", err)
 			}
 		}
-		return nil, ErrReplayDetected
+		return nil, nil, ErrReplayDetected
 	}
 
 	// 2. Absolute Maximum Session Lifetime check (90 days)
 	// Uses immutable family_started_at so purging older revoked tokens never resets the ceiling
 	const maxSessionFamilyLifetime = 90 * 24 * time.Hour
 	if time.Since(familyStarted) > maxSessionFamilyLifetime {
-		return nil, ErrRefreshTokenExpired
+		return nil, nil, ErrRefreshTokenExpired
 	}
 	maxExpiry := familyStarted.Add(maxSessionFamilyLifetime)
 	if newRT.ExpiresAt.After(maxExpiry) {
@@ -470,7 +483,7 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 
 	// 3. Expiry check
 	if time.Now().UTC().After(current.ExpiresAt) {
-		return nil, ErrRefreshTokenExpired
+		return nil, nil, ErrRefreshTokenExpired
 	}
 
 	// 4. Insert new rotated token with inherited immutable family_started_at first so FK is satisfied
@@ -495,12 +508,12 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
 		newRT.ID, newRT.UserID, newRT.FamilyID, newRT.TokenHash, newRT.ExpiresAt, false, nil, newRT.FamilyStartedAt, newRT.UserAgent, newRT.IPAddress, newRT.LastUsedAt, newRT.CreatedAt, newRT.GraceCiphertext, newRT.GraceExpiresAt,
 	); err != nil {
-		return nil, fmt.Errorf("insert rotated token: %w", err)
+		return nil, nil, fmt.Errorf("insert rotated token: %w", err)
 	}
 
 	// 5. Mark current token revoked with timestamp, pointer to successor token, and scrub any grace recovery material.
 	if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = $1, replaced_by = $2, grace_ciphertext = NULL, grace_expires_at = NULL WHERE id = $3`, now, newRT.ID, current.ID); err != nil {
-		return nil, fmt.Errorf("revoke current token: %w", err)
+		return nil, nil, fmt.Errorf("revoke current token: %w", err)
 	}
 
 	var onCommit func()
@@ -513,23 +526,24 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 			var aerr error
 			onCommit, aerr = auditTxFn(ctx, tx, ev)
 			if aerr != nil {
-				return nil, fmt.Errorf("record refresh audit event: %w", aerr)
+				return nil, nil, fmt.Errorf("record refresh audit event: %w", aerr)
 			}
 		} else if err := NewAuthAuditRepo(tx).Record(ctx, ev); err != nil {
-			return nil, fmt.Errorf("record refresh audit event: %w", err)
+			return nil, nil, fmt.Errorf("record refresh audit event: %w", err)
 		}
 	}
 
-	if r.pool != nil {
+	if commitTx {
 		if err := tx.Commit(ctx); err != nil {
-			return nil, fmt.Errorf("commit rotate token tx: %w", err)
+			return nil, nil, fmt.Errorf("commit rotate token tx: %w", err)
 		}
+		RunPostCommitSafe(onCommit)
+		return newRT, nil, nil
 	}
-	if onCommit != nil {
-		onCommit()
+	if AddPostCommit(ctx, tx, onCommit) {
+		return newRT, nil, nil
 	}
-
-	return newRT, nil
+	return newRT, onCommit, nil
 }
 
 // PurgeExpiredTokens purges expired or revoked tokens older than the retention duration.

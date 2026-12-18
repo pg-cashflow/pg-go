@@ -39,7 +39,6 @@ type UserRepository interface {
 	GetByEmail(ctx context.Context, email string) (*domain.User, error)
 	GetByFirebaseUID(ctx context.Context, firebaseUID string) (*domain.User, error)
 	GetByID(ctx context.Context, id uuid.UUID) (*domain.User, error)
-	LinkFirebaseUID(ctx context.Context, userID uuid.UUID, firebaseUID string) error
 	TouchLogin(ctx context.Context, id uuid.UUID) error
 	IncrementTokenVersion(ctx context.Context, id uuid.UUID) error
 	SetPropertyID(ctx context.Context, userID, propertyID uuid.UUID) error
@@ -49,11 +48,9 @@ type UserRepository interface {
 type UserIdentity = domain.UserIdentity
 
 // UserIdentityRepository is an optional extension of UserRepository for multi-identity
-// mapping (hybrid Phone + Google linking and verified account merge).
+// listing. All mutations must use AtomicUserIdentityRepository so central auditing cannot be bypassed.
 type UserIdentityRepository interface {
 	ListUserIdentities(ctx context.Context, userID uuid.UUID) ([]domain.UserIdentity, error)
-	LinkUserIdentity(ctx context.Context, userID uuid.UUID, projectID, firebaseUID, provider, linkMethod string) error
-	MergeUserIdentity(ctx context.Context, targetUserID, sourceUserID uuid.UUID, projectID, firebaseUID, provider string) error
 }
 
 // OTPRepository is the subset of postgres.OTPRepo used by auth.

@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
 type memoryRefreshTokenRepo struct {
@@ -33,6 +34,48 @@ func (m *memoryRefreshTokenRepo) StoreRefreshToken(ctx context.Context, rt *doma
 	m.tokens[rt.TokenHash] = rt
 	m.byID[rt.ID] = rt
 	return nil
+}
+
+func (m *memoryRefreshTokenRepo) StoreRefreshTokenWithAuditHook(ctx context.Context, rt *domain.RefreshToken, ev postgres.AuthAuditEvent, auditTxFn func(context.Context, pgx.Tx, postgres.AuthAuditEvent) (func(), error)) (func(), error) {
+	if auditTxFn == nil {
+		return nil, ErrAtomicAuditUnavailable
+	}
+	onCommit, err := auditTxFn(ctx, nil, ev)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.StoreRefreshToken(ctx, rt); err != nil {
+		return nil, err
+	}
+	if onCommit != nil {
+		onCommit()
+	}
+	return nil, nil
+}
+
+func (m *memoryRefreshTokenRepo) RotateTokenWithAuditHookTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, _ *postgres.AuthAuditEvent, auditTxFn func(context.Context, pgx.Tx, postgres.AuthAuditEvent) (func(), error)) (*domain.RefreshToken, func(), error) {
+	if auditTxFn == nil {
+		return nil, nil, ErrAtomicAuditUnavailable
+	}
+	rt, err := m.RotateTokenTx(ctx, oldHash, newRT)
+	if err != nil {
+		if errors.Is(err, domain.ErrGraceWindow) {
+			return rt, nil, err
+		}
+		return nil, nil, err
+	}
+	var ev postgres.AuthAuditEvent
+	if successEv != nil {
+		ev = *successEv
+	}
+	onCommit, err := auditTxFn(ctx, nil, ev)
+	if err != nil {
+		return nil, nil, err
+	}
+	if onCommit != nil {
+		onCommit()
+	}
+	return rt, nil, nil
 }
 
 func (m *memoryRefreshTokenRepo) GetRefreshTokenByHash(ctx context.Context, hash string) (*domain.RefreshToken, error) {
@@ -370,6 +413,7 @@ func TestRefreshTokenFamilyRotation(t *testing.T) {
 
 	svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret", "jwt-secret-very-secure-1234567890")
 	svc.SetRefreshTokenRepo(refreshRepo)
+	svc.SetAtomicAudit(&stubAtomicAudit{})
 
 	// Step 1: Initial Session Issuance
 	accToken1, refToken1, err := svc.IssueSession(ctx, user)
@@ -429,6 +473,7 @@ func TestRefreshTokenGraceWindowRetry(t *testing.T) {
 
 	svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret", "jwt-secret-very-secure-1234567890")
 	svc.SetRefreshTokenRepo(refreshRepo)
+	svc.SetAtomicAudit(&stubAtomicAudit{})
 
 	// Step 1: Issue Session
 	_, refToken1, err := svc.IssueSession(ctx, user)
@@ -500,6 +545,7 @@ func TestRefreshTokenGraceWindow_ExpiredMaterialAndTamper(t *testing.T) {
 
 	svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret", "jwt-secret-very-secure-1234567890")
 	svc.SetRefreshTokenRepo(refreshRepo)
+	svc.SetAtomicAudit(&stubAtomicAudit{})
 
 	_, refToken1, err := svc.IssueSession(ctx, user)
 	if err != nil {
@@ -560,6 +606,7 @@ func TestRefreshTokenReplayAttackDetection(t *testing.T) {
 
 	svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret", "jwt-secret-very-secure-1234567890")
 	svc.SetRefreshTokenRepo(refreshRepo)
+	svc.SetAtomicAudit(&stubAtomicAudit{})
 
 	// Step 1: Issue Session
 	_, refToken1, err := svc.IssueSession(ctx, user)
@@ -610,6 +657,7 @@ func TestRefreshTokenSessionCeilingWithPurge(t *testing.T) {
 
 	svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret", "jwt-secret-very-secure-1234567890")
 	svc.SetRefreshTokenRepo(refreshRepo)
+	svc.SetAtomicAudit(&stubAtomicAudit{})
 
 	// Step 1: Issue Session
 	_, refToken1, err := svc.IssueSession(ctx, user)
@@ -683,6 +731,7 @@ func TestRotateRefreshToken_TenantStatus(t *testing.T) {
 			}}
 			svc := NewService(nil, userRepo, tenants, nil, nil, "otp-secret", jwtSecret)
 			svc.SetRefreshTokenRepo(refreshRepo)
+			svc.SetAtomicAudit(&stubAtomicAudit{})
 
 			_, refToken, err := svc.IssueSession(ctx, user)
 			if err != nil {
@@ -732,6 +781,7 @@ func TestRotateRefreshToken_Vacated_GraceWindowAndPreCheck(t *testing.T) {
 		}}
 		svc := NewService(nil, userRepo, tenants, nil, nil, "otp-secret", jwtSecret)
 		svc.SetRefreshTokenRepo(refreshRepo)
+		svc.SetAtomicAudit(&stubAtomicAudit{})
 
 		_, refToken, err := svc.IssueSession(ctx, user)
 		if err != nil {
@@ -772,6 +822,7 @@ func TestRotateRefreshToken_Vacated_GraceWindowAndPreCheck(t *testing.T) {
 		}}
 		svc := NewService(nil, userRepo, tenants, nil, nil, "otp-secret", jwtSecret)
 		svc.SetRefreshTokenRepo(refreshRepo)
+		svc.SetAtomicAudit(&stubAtomicAudit{})
 
 		_, refToken, err := svc.IssueSession(ctx, user)
 		if err != nil {
@@ -828,6 +879,7 @@ func TestRotateRefreshToken_PreflightNotFoundVsTransient(t *testing.T) {
 		refreshRepo := newMemoryRefreshTokenRepo()
 		svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret", jwtSecret)
 		svc.SetRefreshTokenRepo(refreshRepo)
+		svc.SetAtomicAudit(&stubAtomicAudit{})
 
 		_, _, _, err := svc.RotateRefreshToken(ctx, "unknown-plaintext-token")
 		if !errors.Is(err, ErrInvalidToken) {
@@ -843,6 +895,7 @@ func TestRotateRefreshToken_PreflightNotFoundVsTransient(t *testing.T) {
 		}
 		svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret", jwtSecret)
 		svc.SetRefreshTokenRepo(refreshRepo)
+		svc.SetAtomicAudit(&stubAtomicAudit{})
 
 		_, _, _, err := svc.RotateRefreshToken(ctx, "some-token")
 		if errors.Is(err, ErrInvalidToken) {
@@ -881,6 +934,7 @@ func TestRevokeUserSessions_FailClosedAndFamilyInvalidation(t *testing.T) {
 		_ = userRepo.Create(ctx, user)
 		svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret", jwtSecret)
 		svc.SetRefreshTokenRepo(refreshRepo)
+		svc.SetAtomicAudit(&stubAtomicAudit{})
 
 		acc1, _, err := svc.IssueSession(ctx, user)
 		if err != nil {

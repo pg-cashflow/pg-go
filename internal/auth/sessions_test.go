@@ -20,6 +20,7 @@ func TestService_ListSessionsAndRevoke(t *testing.T) {
 	svc := &Service{
 		jwtSecret:   "test-secret-key-that-is-at-least-32-bytes-long",
 		refreshRepo: repo,
+		atomicAudit: &stubAtomicAudit{},
 	}
 
 	ctx := context.Background()
@@ -108,6 +109,7 @@ func TestService_RevokeOtherSessions(t *testing.T) {
 	svc := &Service{
 		jwtSecret:   "test-secret-key-that-is-at-least-32-bytes-long",
 		refreshRepo: repo,
+		atomicAudit: &stubAtomicAudit{},
 	}
 
 	ctx := context.Background()
@@ -183,6 +185,7 @@ func TestRevokeDeviceSession_AccessJWTInvalidatedImmediately(t *testing.T) {
 	svc := &Service{
 		jwtSecret:   secret,
 		refreshRepo: repo,
+		atomicAudit: &stubAtomicAudit{},
 	}
 
 	ctx := context.Background()
@@ -280,7 +283,7 @@ func TestRevokeDeviceSession_CrossUserAndErrorDoNotPoisonCache(t *testing.T) {
 		defer ResetRevokedFamilyCache()
 
 		repo := newMemoryRefreshTokenRepo()
-		svc := &Service{jwtSecret: secret, refreshRepo: repo}
+		svc := &Service{jwtSecret: secret, refreshRepo: repo, atomicAudit: &stubAtomicAudit{}}
 		ctx := context.Background()
 
 		userA := &domain.User{ID: uuid.New(), Role: domain.RoleTenant, TokenVersion: 1}
@@ -333,7 +336,7 @@ func TestRevokeDeviceSession_CrossUserAndErrorDoNotPoisonCache(t *testing.T) {
 		defer ResetRevokedFamilyCache()
 
 		repo := newMemoryRefreshTokenRepo()
-		svc := &Service{jwtSecret: secret, refreshRepo: repo}
+		svc := &Service{jwtSecret: secret, refreshRepo: repo, atomicAudit: &stubAtomicAudit{}}
 		unknownID := uuid.New()
 
 		err := svc.RevokeDeviceSession(context.Background(), uuid.New(), unknownID)
@@ -354,7 +357,7 @@ func TestRevokeDeviceSession_CrossUserAndErrorDoNotPoisonCache(t *testing.T) {
 			memoryRefreshTokenRepo: newMemoryRefreshTokenRepo(),
 			revokeErr:              dbErr,
 		}
-		svc := &Service{jwtSecret: secret, refreshRepo: repo}
+		svc := &Service{jwtSecret: secret, refreshRepo: repo, atomicAudit: &stubAtomicAudit{}}
 		familyID := uuid.New()
 
 		err := svc.RevokeDeviceSession(context.Background(), uuid.New(), familyID)
@@ -414,7 +417,7 @@ func TestRevokeOtherSessions_DeterministicInvalidationAndErrorPropagation(t *tes
 		userID := uuid.New()
 		ownerUser := &domain.User{ID: userID, Role: domain.RoleOwner, TokenVersion: 1}
 		users := &stubRevokeOtherUserRepo{user: ownerUser}
-		svc := &Service{jwtSecret: secret, refreshRepo: repo}
+		svc := &Service{jwtSecret: secret, refreshRepo: repo, atomicAudit: &stubAtomicAudit{}}
 
 		keepFamily := uuid.New()
 		fam2 := uuid.New()
@@ -472,7 +475,7 @@ func TestRevokeOtherSessions_DeterministicInvalidationAndErrorPropagation(t *tes
 			memoryRefreshTokenRepo: newMemoryRefreshTokenRepo(),
 			revokeErr:              dbErr,
 		}
-		svc := &Service{jwtSecret: secret, refreshRepo: repo}
+		svc := &Service{jwtSecret: secret, refreshRepo: repo, atomicAudit: &stubAtomicAudit{}}
 		keepFamily := uuid.New()
 		err := svc.RevokeOtherSessions(ctx, uuid.New(), &keepFamily, "")
 		if !errors.Is(err, dbErr) {

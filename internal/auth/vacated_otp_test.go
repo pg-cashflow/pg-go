@@ -137,38 +137,38 @@ func (s *stubUsers) LinkFirebaseUID(_ context.Context, userID uuid.UUID, firebas
 
 func (s *stubUsers) TouchLogin(context.Context, uuid.UUID) error { return nil }
 
-func (s *stubUsers) LinkUserIdentityAtomic(ctx context.Context, userID uuid.UUID, _ string, firebaseUID, _, _ string, auditTxFn func(context.Context, pgx.Tx) (func(), error)) error {
+func (s *stubUsers) LinkUserIdentityAtomic(ctx context.Context, userID uuid.UUID, _ string, firebaseUID, _, _ string, auditTxFn func(context.Context, pgx.Tx) (func(), error)) (func(), error) {
 	if auditTxFn == nil {
-		return errors.New("auditTxFn required")
+		return nil, errors.New("auditTxFn required")
 	}
 	onCommit, err := auditTxFn(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.LinkFirebaseUID(ctx, userID, firebaseUID); err != nil {
-		return err
+		return nil, err
 	}
 	if onCommit != nil {
 		onCommit()
 	}
-	return nil
+	return nil, nil
 }
 
-func (s *stubUsers) MergeUserIdentityAtomic(ctx context.Context, targetUserID, _ uuid.UUID, _ string, firebaseUID, _ string, auditTxFn func(context.Context, pgx.Tx) (func(), error)) error {
+func (s *stubUsers) MergeUserIdentityAtomic(ctx context.Context, targetUserID, _ uuid.UUID, _ string, firebaseUID, _ string, auditTxFn func(context.Context, pgx.Tx) (func(), error)) (func(), error) {
 	if auditTxFn == nil {
-		return errors.New("auditTxFn required")
+		return nil, errors.New("auditTxFn required")
 	}
 	onCommit, err := auditTxFn(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.LinkFirebaseUID(ctx, targetUserID, firebaseUID); err != nil {
-		return err
+		return nil, err
 	}
 	if onCommit != nil {
 		onCommit()
 	}
-	return nil
+	return nil, nil
 }
 
 func (s *stubUsers) IncrementTokenVersion(_ context.Context, id uuid.UUID) error {
