@@ -42,11 +42,25 @@ func (r *RefreshTokenRepo) StoreRefreshToken(ctx context.Context, rt *domain.Ref
 }
 
 func (r *RefreshTokenRepo) StoreRefreshTokenWithAudit(ctx context.Context, rt *domain.RefreshToken, ev AuthAuditEvent) error {
+	return r.StoreRefreshTokenWithAuditHook(ctx, rt, ev, nil)
+}
+
+// StoreRefreshTokenWithAuditHook atomically stores rt and persists ev via auditTxFn (or
+// directly via AuthAuditRepo when auditTxFn is nil) inside the same PostgreSQL transaction.
+func (r *RefreshTokenRepo) StoreRefreshTokenWithAuditHook(
+	ctx context.Context,
+	rt *domain.RefreshToken,
+	ev AuthAuditEvent,
+	auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) error,
+) error {
 	return ExecuteInTx(ctx, r.db, func(tx pgx.Tx) error {
 		if err := r.storeRefreshToken(ctx, tx, rt); err != nil {
 			return err
 		}
 		ev.SessionFamilyID = &rt.FamilyID
+		if auditTxFn != nil {
+			return auditTxFn(ctx, tx, ev)
+		}
 		return NewAuthAuditRepo(tx).Record(ctx, ev)
 	})
 }
@@ -248,7 +262,7 @@ func (r *RefreshTokenRepo) ListActiveSessions(ctx context.Context, userID uuid.U
 
 // RotateTokenTx atomically validates, revokes, and rotates a refresh token inside a single transaction.
 func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken) (*domain.RefreshToken, error) {
-	return r.rotateTokenTx(ctx, oldHash, newRT, nil, nil)
+	return r.rotateTokenTx(ctx, oldHash, newRT, nil, nil, nil)
 }
 
 // RotateTokenWithAuditTx atomically rotates the refresh token and persists the
@@ -256,10 +270,22 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 // family revocation always commits; the replay audit event is attempted inside a
 // SAVEPOINT so an audit write failure never prevents revoking a compromised family.
 func (r *RefreshTokenRepo) RotateTokenWithAuditTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *AuthAuditEvent) (*domain.RefreshToken, error) {
-	return r.rotateTokenTx(ctx, oldHash, newRT, successEv, replayEv)
+	return r.rotateTokenTx(ctx, oldHash, newRT, successEv, replayEv, nil)
 }
 
-func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *AuthAuditEvent) (*domain.RefreshToken, error) {
+// RotateTokenWithAuditHookTx is like RotateTokenWithAuditTx but delegates the mandatory
+// success audit persistence to auditTxFn (allowing savepoint + prepared-spool fallback).
+func (r *RefreshTokenRepo) RotateTokenWithAuditHookTx(
+	ctx context.Context,
+	oldHash string,
+	newRT *domain.RefreshToken,
+	successEv, replayEv *AuthAuditEvent,
+	auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) error,
+) (*domain.RefreshToken, error) {
+	return r.rotateTokenTx(ctx, oldHash, newRT, successEv, replayEv, auditTxFn)
+}
+
+func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *AuthAuditEvent, auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) error) (*domain.RefreshToken, error) {
 	var tx pgx.Tx
 	var err error
 
@@ -473,7 +499,11 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 		ev.ActorID = &newRT.UserID
 		ev.SubjectUserID = &newRT.UserID
 		ev.SessionFamilyID = &newRT.FamilyID
-		if err := NewAuthAuditRepo(tx).Record(ctx, ev); err != nil {
+		if auditTxFn != nil {
+			if err := auditTxFn(ctx, tx, ev); err != nil {
+				return nil, fmt.Errorf("record refresh audit event: %w", err)
+			}
+		} else if err := NewAuthAuditRepo(tx).Record(ctx, ev); err != nil {
 			return nil, fmt.Errorf("record refresh audit event: %w", err)
 		}
 	}

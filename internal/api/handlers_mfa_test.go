@@ -169,6 +169,65 @@ func (m *memMFARepo) RevokeAllUserElevations(_ context.Context, userID uuid.UUID
 	return nil
 }
 
+func (m *memMFARepo) ConfirmTOTPEnrollmentAndElevate(ctx context.Context, userID, familyID uuid.UUID, step int64, codeHashes []string, method string, expiresAt time.Time, auditTxFn func(context.Context, pgx.Tx) error) error {
+	if err := auditTxFn(ctx, nil); err != nil {
+		return err
+	}
+	if err := m.EnableTOTPAndReplaceRecoveryCodes(ctx, userID, step, codeHashes); err != nil {
+		return err
+	}
+	return m.ElevateSessionFamily(ctx, userID, familyID, method, expiresAt)
+}
+
+func (m *memMFARepo) ConsumeTOTPStepAndElevate(ctx context.Context, userID, familyID uuid.UUID, step int64, method string, expiresAt time.Time, auditTxFn func(context.Context, pgx.Tx) error) (bool, error) {
+	m.mu.Lock()
+	st, ok := m.totp[userID]
+	if !ok || !st.Enabled || st.LastUsedStep >= step {
+		m.mu.Unlock()
+		return false, nil
+	}
+	m.mu.Unlock()
+	if err := auditTxFn(ctx, nil); err != nil {
+		return false, err
+	}
+	consumed, err := m.ConsumeTOTPStep(ctx, userID, step)
+	if err != nil || !consumed {
+		return consumed, err
+	}
+	if err := m.ElevateSessionFamily(ctx, userID, familyID, method, expiresAt); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (m *memMFARepo) ConsumeRecoveryCodeAndElevate(ctx context.Context, userID, familyID uuid.UUID, codeHash, method string, expiresAt time.Time, auditTxFn func(context.Context, pgx.Tx) error) (bool, error) {
+	m.mu.Lock()
+	codes := m.recovery[userID]
+	used, ok := codes[codeHash]
+	if !ok || used {
+		m.mu.Unlock()
+		return false, nil
+	}
+	m.mu.Unlock()
+	if err := auditTxFn(ctx, nil); err != nil {
+		return false, err
+	}
+	consumed, err := m.ConsumeRecoveryCode(ctx, userID, codeHash)
+	if err != nil || !consumed {
+		return consumed, err
+	}
+	if err := m.ElevateSessionFamily(ctx, userID, familyID, method, expiresAt); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+type noopAtomicAudit struct{}
+
+func (noopAtomicAudit) RecordInTx(context.Context, pgx.Tx, postgres.AuthAuditEvent) error {
+	return nil
+}
+
 func (m *memMFARepo) CreateManagerBootstrapToken(_ context.Context, _, ownerPropID, managerID uuid.UUID, tokenHash, _ string, expiresAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -235,7 +294,7 @@ func (l *mfaUserLookup) GetByFirebaseUID(_ context.Context, _ string) (*domain.U
 	return nil, pgx.ErrNoRows
 }
 
-func (l *mfaUserLookup) Create(_ context.Context, _ *domain.User) error { return nil }
+func (l *mfaUserLookup) Create(_ context.Context, _ *domain.User) error  { return nil }
 func (l *mfaUserLookup) TouchLogin(_ context.Context, _ uuid.UUID) error { return nil }
 func (l *mfaUserLookup) IncrementTokenVersion(_ context.Context, _ uuid.UUID) error {
 	return nil
@@ -278,6 +337,7 @@ func TestPrivilegedTOTP_Enforcement_ReplayProtection_Recovery_And_Lockout(t *tes
 
 	authSvc := auth.NewService(nil, users, nil, nil, nil, "otp-secret-32-chars-minimum-len!!", secret)
 	authSvc.SetMFARepo(mfaRepo, "totp-encryption-key-32-chars-min!")
+	authSvc.SetAtomicAudit(noopAtomicAudit{})
 
 	h := &Handlers{
 		Deps: Deps{

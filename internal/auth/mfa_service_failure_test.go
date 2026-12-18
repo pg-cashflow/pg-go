@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/crypto"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
@@ -49,6 +50,31 @@ func (s *stubMFARepo) CreateManagerBootstrapToken(context.Context, uuid.UUID, uu
 }
 func (s *stubMFARepo) ConsumeBootstrapAndUpsertPendingTOTP(context.Context, uuid.UUID, string, *uuid.UUID, string, []byte) (bool, error) {
 	return false, nil
+}
+func (s *stubMFARepo) ConfirmTOTPEnrollmentAndElevate(ctx context.Context, _ uuid.UUID, _ uuid.UUID, _ int64, _ []string, _ string, _ time.Time, auditTxFn func(context.Context, pgx.Tx) error) error {
+	if err := auditTxFn(ctx, nil); err != nil {
+		return err
+	}
+	s.elevated = true
+	return nil
+}
+func (s *stubMFARepo) ConsumeTOTPStepAndElevate(ctx context.Context, _ uuid.UUID, _ uuid.UUID, _ int64, _ string, _ time.Time, auditTxFn func(context.Context, pgx.Tx) error) (bool, error) {
+	if err := auditTxFn(ctx, nil); err != nil {
+		return false, err
+	}
+	s.elevated = true
+	return true, nil
+}
+func (s *stubMFARepo) ConsumeRecoveryCodeAndElevate(_ context.Context, _ uuid.UUID, _ uuid.UUID, _, _ string, _ time.Time, _ func(context.Context, pgx.Tx) error) (bool, error) {
+	return false, nil
+}
+
+type stubAtomicAudit struct {
+	err error
+}
+
+func (a *stubAtomicAudit) RecordInTx(_ context.Context, _ pgx.Tx, _ postgres.AuthAuditEvent) error {
+	return a.err
 }
 
 func TestMFAFailurePaths_PropagateCounterErrorsAndLockout(t *testing.T) {
@@ -172,9 +198,10 @@ func TestMFAFailurePaths_PropagateCounterErrorsAndLockout(t *testing.T) {
 				lockedUntil: tc.lockUntil,
 			}
 			svc := &Service{
-				jwtSecret: "test-jwt-secret-min-32-chars-long-abc",
-				mfaKey:    mfaKey,
-				mfaRepo:   repo,
+				jwtSecret:   "test-jwt-secret-min-32-chars-long-abc",
+				mfaKey:      mfaKey,
+				mfaRepo:     repo,
+				atomicAudit: &stubAtomicAudit{},
 			}
 			tok, err := tc.invoke(svc)
 			if !errors.Is(err, tc.wantErr) {

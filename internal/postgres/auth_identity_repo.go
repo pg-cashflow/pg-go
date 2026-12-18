@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
@@ -122,6 +123,24 @@ func (r *AuthIdentityRepo) LinkUserIdentity(ctx context.Context, userID uuid.UUI
 
 func (r *AuthIdentityRepo) MergeUserIdentity(ctx context.Context, targetUserID, sourceUserID uuid.UUID, projectID, firebaseUID, provider string) error {
 	return r.identRepo.MergeUserIdentity(ctx, targetUserID, sourceUserID, projectID, firebaseUID, provider)
+}
+
+func (r *AuthIdentityRepo) LinkUserIdentityAtomic(
+	ctx context.Context,
+	userID uuid.UUID,
+	projectID, firebaseUID, provider, linkMethod string,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) error,
+) error {
+	return r.identRepo.LinkUserIdentityAtomic(ctx, userID, projectID, firebaseUID, provider, linkMethod, auditTxFn)
+}
+
+func (r *AuthIdentityRepo) MergeUserIdentityAtomic(
+	ctx context.Context,
+	targetUserID, sourceUserID uuid.UUID,
+	projectID, firebaseUID, provider string,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) error,
+) error {
+	return r.identRepo.MergeUserIdentityAtomic(ctx, targetUserID, sourceUserID, projectID, firebaseUID, provider, auditTxFn)
 }
 
 func (r *AuthIdentityRepo) IsFamilyActive(ctx context.Context, familyID uuid.UUID) (bool, error) {

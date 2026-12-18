@@ -202,16 +202,167 @@ func (r *MFARepo) ConsumeRecoveryCode(ctx context.Context, userID uuid.UUID, cod
 // ElevateSessionFamily persists MFA elevation for a refresh token family in PostgreSQL.
 func (r *MFARepo) ElevateSessionFamily(ctx context.Context, userID, familyID uuid.UUID, method string, expiresAt time.Time) error {
 	return WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
-		_, err := tx.Exec(ctx, `
-			INSERT INTO session_mfa_elevations (family_id, user_id, method, verified_at, expires_at)
-			VALUES ($1, $2, $3, NOW(), $4)
-			ON CONFLICT (family_id) DO UPDATE
-			SET method = EXCLUDED.method,
-			    verified_at = NOW(),
-			    expires_at = EXCLUDED.expires_at
-		`, familyID, userID, method, expiresAt)
-		return err
+		return elevateSessionFamilyTx(ctx, tx, userID, familyID, method, expiresAt)
 	})
+}
+
+func elevateSessionFamilyTx(ctx context.Context, tx pgx.Tx, userID, familyID uuid.UUID, method string, expiresAt time.Time) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO session_mfa_elevations (family_id, user_id, method, verified_at, expires_at)
+		VALUES ($1, $2, $3, NOW(), $4)
+		ON CONFLICT (family_id) DO UPDATE
+		SET method = EXCLUDED.method,
+		    verified_at = NOW(),
+		    expires_at = EXCLUDED.expires_at
+	`, familyID, userID, method, expiresAt)
+	return err
+}
+
+// ConfirmTOTPEnrollmentAndElevate atomically enables TOTP, replaces recovery codes,
+// completes initial owner bootstrap, elevates the session family, and runs auditTxFn
+// in one PostgreSQL transaction.
+func (r *MFARepo) ConfirmTOTPEnrollmentAndElevate(
+	ctx context.Context,
+	userID, familyID uuid.UUID,
+	step int64,
+	codeHashes []string,
+	method string,
+	expiresAt time.Time,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) error,
+) error {
+	if auditTxFn == nil {
+		return fmt.Errorf("mfa: atomic audit hook is required")
+	}
+	return WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE user_mfa_totp
+			SET enabled = true,
+			    enrolled_at = COALESCE(enrolled_at, NOW()),
+			    last_used_step = GREATEST(last_used_step, $2),
+			    failed_attempts = 0,
+			    locked_until = NULL,
+			    updated_at = NOW()
+			WHERE user_id = $1
+			  AND enabled = false
+			  AND (locked_until IS NULL OR locked_until <= NOW())
+		`, userID, step)
+		if err != nil {
+			return fmt.Errorf("enable totp: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM user_mfa_recovery_codes WHERE user_id = $1`, userID); err != nil {
+			return fmt.Errorf("clear recovery codes: %w", err)
+		}
+		for _, h := range codeHashes {
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO user_mfa_recovery_codes (user_id, code_hash)
+				VALUES ($1, $2)
+			`, userID, h); err != nil {
+				return fmt.Errorf("insert recovery code: %w", err)
+			}
+		}
+		if _, err := tx.Exec(ctx, `SELECT mfa_complete_initial_owner_bootstrap($1)`, userID); err != nil {
+			return fmt.Errorf("complete initial owner bootstrap: %w", err)
+		}
+		if err := elevateSessionFamilyTx(ctx, tx, userID, familyID, method, expiresAt); err != nil {
+			return fmt.Errorf("elevate session family: %w", err)
+		}
+		return auditTxFn(ctx, tx)
+	})
+}
+
+// ConsumeTOTPStepAndElevate atomically consumes a TOTP step, elevates the session family,
+// and runs auditTxFn in one PostgreSQL transaction.
+func (r *MFARepo) ConsumeTOTPStepAndElevate(
+	ctx context.Context,
+	userID, familyID uuid.UUID,
+	step int64,
+	method string,
+	expiresAt time.Time,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) error,
+) (bool, error) {
+	if auditTxFn == nil {
+		return false, fmt.Errorf("mfa: atomic audit hook is required")
+	}
+	var consumed bool
+	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE user_mfa_totp
+			SET last_used_step = $2,
+			    failed_attempts = 0,
+			    locked_until = NULL,
+			    updated_at = NOW()
+			WHERE user_id = $1
+			  AND enabled = true
+			  AND last_used_step < $2
+			  AND (locked_until IS NULL OR locked_until <= NOW())
+		`, userID, step)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			consumed = false
+			return nil
+		}
+		if err := elevateSessionFamilyTx(ctx, tx, userID, familyID, method, expiresAt); err != nil {
+			return fmt.Errorf("elevate session family: %w", err)
+		}
+		if err := auditTxFn(ctx, tx); err != nil {
+			return err
+		}
+		consumed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return consumed, nil
+}
+
+// ConsumeRecoveryCodeAndElevate atomically consumes a single-use recovery code, elevates the
+// session family, and runs auditTxFn in one PostgreSQL transaction.
+func (r *MFARepo) ConsumeRecoveryCodeAndElevate(
+	ctx context.Context,
+	userID, familyID uuid.UUID,
+	codeHash string,
+	method string,
+	expiresAt time.Time,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) error,
+) (bool, error) {
+	if auditTxFn == nil {
+		return false, fmt.Errorf("mfa: atomic audit hook is required")
+	}
+	var consumed bool
+	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE user_mfa_recovery_codes
+			SET used_at = NOW()
+			WHERE user_id = $1
+			  AND code_hash = $2
+			  AND used_at IS NULL
+		`, userID, codeHash)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			consumed = false
+			return nil
+		}
+		if err := elevateSessionFamilyTx(ctx, tx, userID, familyID, method, expiresAt); err != nil {
+			return fmt.Errorf("elevate session family: %w", err)
+		}
+		if err := auditTxFn(ctx, tx); err != nil {
+			return err
+		}
+		consumed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return consumed, nil
 }
 
 // IsFamilyMFAElevated returns true if familyID has an active, non-expired MFA elevation for userID.

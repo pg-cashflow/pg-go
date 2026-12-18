@@ -10,10 +10,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
@@ -428,6 +430,133 @@ func TestAuthAuditPolicy_TotalLossBehavior(t *testing.T) {
 		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 		if w.Code != http.StatusServiceUnavailable {
 			t.Fatalf("want 503, got %d", w.Code)
+		}
+	})
+}
+
+type receiptAuditStore struct {
+	*failingAuthAuditStore
+	receipts map[uuid.UUID]bool
+}
+
+func (s *receiptAuditStore) HasSpoolReceipt(_ context.Context, id uuid.UUID) (bool, error) {
+	return s.receipts[id], nil
+}
+
+func (s *receiptAuditStore) DeleteSpoolReceipt(_ context.Context, id uuid.UUID) error {
+	delete(s.receipts, id)
+	return nil
+}
+
+func TestAuthAuditReadiness_And_PreparedSpoolProtocol(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("F-07D: readiness degrades on total loss, recovers on DB/spool success, and preserves cumulative loss", func(t *testing.T) {
+		readiness := auth.NewAuditReadinessTracker()
+		spoolPath := filepath.Join(t.TempDir(), "audit.jsonl")
+		outbox, err := NewAuthAuditDurableOutbox(spoolPath)
+		if err != nil {
+			t.Fatalf("NewAuthAuditDurableOutbox: %v", err)
+		}
+		outbox.SetReadiness(readiness)
+
+		r := gin.New()
+		r.GET("/healthz", healthHandler(Deps{
+			AppEnv:             "staging",
+			AuthAudit:          &failingAuthAuditStore{},
+			AuthAuditOutbox:    outbox,
+			AuthAuditReadiness: readiness,
+		}))
+
+		// Healthy initially -> 200
+		w1 := httptest.NewRecorder()
+		r.ServeHTTP(w1, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		if w1.Code != http.StatusOK {
+			t.Fatalf("initial /healthz: want 200, got %d", w1.Code)
+		}
+
+		// Break spool so total loss occurs
+		_ = os.Remove(spoolPath)
+		_ = os.Mkdir(spoolPath, 0o700)
+		h := &Handlers{Deps: Deps{
+			AppEnv:             "staging",
+			AuthAudit:          &failingAuthAuditStore{failErr: errors.New("db down")},
+			AuthAuditOutbox:    outbox,
+			AuthAuditReadiness: readiness,
+		}}
+		beforeLoss := authAuditTotalLoss.Load()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/auth/refresh", nil)
+		if err := h.recordAuthAuditWithPolicy(c, postgres.AuthAuditEvent{EventType: "auth.refresh", Outcome: "success"}, AuditRequired); !errors.Is(err, ErrAuthAuditUnavailable) {
+			t.Fatalf("want ErrAuthAuditUnavailable, got %v", err)
+		}
+
+		// Degraded -> /healthz 503
+		w2 := httptest.NewRecorder()
+		r.ServeHTTP(w2, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		if w2.Code != http.StatusServiceUnavailable {
+			t.Fatalf("degraded /healthz: want 503, got %d body=%s", w2.Code, w2.Body.String())
+		}
+
+		// Subsequent DB write succeeds -> recovers to 200 while total loss counter stays nonzero
+		h.AuthAudit = &failingAuthAuditStore{}
+		if err := h.recordAuthAuditWithPolicy(c, postgres.AuthAuditEvent{EventType: "auth.refresh", Outcome: "success"}, AuditRequired); err != nil {
+			t.Fatalf("expected recovery DB write to succeed, got %v", err)
+		}
+		w3 := httptest.NewRecorder()
+		r.ServeHTTP(w3, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		if w3.Code != http.StatusOK {
+			t.Fatalf("recovered /healthz: want 200, got %d", w3.Code)
+		}
+		if authAuditTotalLoss.Load() <= beforeLoss {
+			t.Fatal("expected cumulative total loss counter to remain nonzero after recovery")
+		}
+		if readiness.Recoveries() == 0 {
+			t.Fatal("expected recovery counter to increment")
+		}
+	})
+
+	t.Run("F-07A/C: prepared spool replays only events with committed receipts and discards expired orphans", func(t *testing.T) {
+		spoolPath := filepath.Join(t.TempDir(), "prepared.jsonl")
+		outbox, err := NewAuthAuditDurableOutbox(spoolPath)
+		if err != nil {
+			t.Fatalf("NewAuthAuditDurableOutbox: %v", err)
+		}
+		outbox.SetOrphanGrace(10 * time.Millisecond)
+
+		committedID := uuid.New()
+		orphanID := uuid.New()
+		if _, err := outbox.Prepare(postgres.AuthAuditEvent{ID: committedID, EventType: "auth.login", Outcome: "success"}); err != nil {
+			t.Fatalf("Prepare committed: %v", err)
+		}
+		if _, err := outbox.Prepare(postgres.AuthAuditEvent{ID: orphanID, EventType: "auth.mfa.verify", Outcome: "success"}); err != nil {
+			t.Fatalf("Prepare orphan: %v", err)
+		}
+
+		time.Sleep(25 * time.Millisecond)
+
+		store := &receiptAuditStore{
+			failingAuthAuditStore: &failingAuthAuditStore{},
+			receipts:              map[uuid.UUID]bool{committedID: true},
+		}
+		recovered, err := outbox.Flush(context.Background(), store)
+		if err != nil {
+			t.Fatalf("Flush error: %v", err)
+		}
+		if recovered != 1 {
+			t.Fatalf("expected 1 recovered committed event, got %d", recovered)
+		}
+		if _, ok := store.events[committedID]; !ok {
+			t.Fatal("expected committed prepared event to be replayed")
+		}
+		if _, ok := store.events[orphanID]; ok {
+			t.Fatal("expected orphaned prepared event NOT to be replayed")
+		}
+		if store.receipts[committedID] {
+			t.Fatal("expected reconciled receipt to be deleted")
+		}
+		if outbox.PendingCount() != 0 {
+			t.Fatalf("expected 0 pending events after flush/orphan cleanup, got %d", outbox.PendingCount())
 		}
 	})
 }

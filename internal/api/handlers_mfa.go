@@ -41,6 +41,8 @@ func mapMFAError(c *gin.Context, err error) {
 		apierr.Abort(c, http.StatusForbidden, "valid enrollment bootstrap token required", apierr.CodeAuthForbidden)
 	case errors.Is(err, auth.ErrMFANotConfigured):
 		apierr.Abort(c, http.StatusServiceUnavailable, "mfa service not configured", apierr.Code("service.unavailable"))
+	case errors.Is(err, auth.ErrAtomicAuditUnavailable):
+		apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
 	default:
 		apierr.Abort(c, http.StatusInternalServerError, "mfa verification failed", apierr.Code("internal.error"))
 	}
@@ -201,9 +203,11 @@ func (h *Handlers) MFAEnrollConfirm(c *gin.Context) {
 		mapMFAError(c, err)
 		return
 	}
-	if err := h.recordMFAAuditWithPolicy(c, "auth.mfa.enroll_confirm", "success", claims.UserID, AuditRequired); err != nil {
-		apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
-		return
+	if !h.authServiceOwnsAudit() {
+		if err := h.recordMFAAuditWithPolicy(c, "auth.mfa.enroll_confirm", "success", claims.UserID, AuditRequired); err != nil {
+			apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"token":          token,
@@ -248,9 +252,11 @@ func (h *Handlers) MFAVerify(c *gin.Context) {
 		mapMFAError(c, err)
 		return
 	}
-	if err := h.recordMFAAuditWithPolicy(c, "auth.mfa.verify", "success", claims.UserID, AuditRequired); err != nil {
-		apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
-		return
+	if !h.authServiceOwnsAudit() {
+		if err := h.recordMFAAuditWithPolicy(c, "auth.mfa.verify", "success", claims.UserID, AuditRequired); err != nil {
+			apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"token":        token,
@@ -298,9 +304,11 @@ func (h *Handlers) MFARecovery(c *gin.Context) {
 		mapMFAError(c, err)
 		return
 	}
-	if err := h.recordMFAAuditWithPolicy(c, "auth.mfa.recovery", "success", claims.UserID, AuditRequired); err != nil {
-		apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
-		return
+	if !h.authServiceOwnsAudit() {
+		if err := h.recordMFAAuditWithPolicy(c, "auth.mfa.recovery", "success", claims.UserID, AuditRequired); err != nil {
+			apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"token":        token,

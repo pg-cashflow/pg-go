@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
+	"github.com/pg-cashflow/pg-go/internal/auth"
 )
 
 var (
@@ -49,6 +50,21 @@ func RecordAuthAuditTotalLoss() {
 	authAuditTotalLoss.Add(1)
 }
 
+type apiAtomicAuditTelemetry struct{}
+
+// NewAtomicAuditTelemetry returns an auth.AtomicAuditTelemetry backed by the API metrics counters.
+func NewAtomicAuditTelemetry() auth.AtomicAuditTelemetry {
+	return apiAtomicAuditTelemetry{}
+}
+
+func (apiAtomicAuditTelemetry) RecordDBWriteFailure(_ string) {
+	RecordAuthAuditWriteFailure()
+}
+
+func (apiAtomicAuditTelemetry) RecordTotalLoss(_ string) {
+	RecordAuthAuditTotalLoss()
+}
+
 // RecordAuthAuditEvent increments the low-cardinality counter for committed auth audit events.
 func RecordAuthAuditEvent(eventType, outcome string) {
 	if eventType == "" {
@@ -71,16 +87,17 @@ func slogMetricsTokenOnce() {
 
 // MetricsResponse holds operational database, runtime, and performance telemetry.
 type MetricsResponse struct {
-	Status                     string           `json:"status"`
-	Runtime                    RuntimeMetrics   `json:"runtime"`
-	Database                   DatabaseMetrics  `json:"database"`
-	QueryPerf                  QueryPerfSummary `json:"query_performance"`
-	Outbox                     *OutboxMetrics   `json:"outbox,omitempty"`
-	AuthAuditWriteFailures     uint64           `json:"auth_audit_write_failures_total"`
-	AuthAuditRepoMissing       uint64           `json:"auth_audit_repository_missing_total"`
-	AuthAuditDeliveryRetries   uint64           `json:"auth_audit_delivery_retries_total"`
-	AuthAuditDeliveryRecovered uint64           `json:"auth_audit_delivery_recovered_total"`
-	AuthAuditTotalLoss         uint64           `json:"auth_audit_total_loss_total"`
+	Status                     string                           `json:"status"`
+	Runtime                    RuntimeMetrics                   `json:"runtime"`
+	Database                   DatabaseMetrics                  `json:"database"`
+	QueryPerf                  QueryPerfSummary                 `json:"query_performance"`
+	Outbox                     *OutboxMetrics                   `json:"outbox,omitempty"`
+	AuthAuditWriteFailures     uint64                           `json:"auth_audit_write_failures_total"`
+	AuthAuditRepoMissing       uint64                           `json:"auth_audit_repository_missing_total"`
+	AuthAuditDeliveryRetries   uint64                           `json:"auth_audit_delivery_retries_total"`
+	AuthAuditDeliveryRecovered uint64                           `json:"auth_audit_delivery_recovered_total"`
+	AuthAuditTotalLoss         uint64                           `json:"auth_audit_total_loss_total"`
+	AuthAuditReadiness         *auth.AuthAuditReadinessSnapshot `json:"auth_audit_readiness,omitempty"`
 }
 
 type OutboxMetrics struct {
@@ -283,8 +300,47 @@ ledger_outbox_oldest_age_seconds %.3f
 			)
 		}
 
+		if h.AuthAuditReadiness != nil {
+			snap := h.AuthAuditReadiness.Snapshot()
+			readyVal := 0
+			if snap.Healthy {
+				readyVal = 1
+			}
+			var lastSuccessSec float64
+			if snap.LastSuccess != nil {
+				lastSuccessSec = float64(snap.LastSuccess.UnixNano()) / 1e9
+			}
+			var recoveries uint64
+			if tr, ok := h.AuthAuditReadiness.(*auth.AuditReadinessTracker); ok {
+				recoveries = tr.Recoveries()
+			}
+			promOutput += fmt.Sprintf(`
+# HELP auth_audit_readiness Current auth audit persistence readiness (1=healthy, 0=degraded).
+# TYPE auth_audit_readiness gauge
+auth_audit_readiness %d
+
+# HELP auth_audit_last_success_timestamp_seconds Unix timestamp of the last confirmed durable auth audit write.
+# TYPE auth_audit_last_success_timestamp_seconds gauge
+auth_audit_last_success_timestamp_seconds %.3f
+
+# HELP auth_audit_recoveries_total Total transitions from degraded to healthy auth audit readiness.
+# TYPE auth_audit_recoveries_total counter
+auth_audit_recoveries_total %d
+`,
+				readyVal,
+				lastSuccessSec,
+				recoveries,
+			)
+		}
+
 		c.Data(http.StatusOK, "text/plain; version=0.0.4; charset=utf-8", []byte(promOutput))
 		return
+	}
+
+	var readinessSnap *auth.AuthAuditReadinessSnapshot
+	if h.AuthAuditReadiness != nil {
+		s := h.AuthAuditReadiness.Snapshot()
+		readinessSnap = &s
 	}
 
 	c.JSON(http.StatusOK, MetricsResponse{
@@ -298,5 +354,6 @@ ledger_outbox_oldest_age_seconds %.3f
 		AuthAuditDeliveryRetries:   authAuditDeliveryRetries.Load(),
 		AuthAuditDeliveryRecovered: authAuditDeliveryRecover.Load(),
 		AuthAuditTotalLoss:         authAuditTotalLoss.Load(),
+		AuthAuditReadiness:         readinessSnap,
 	})
 }

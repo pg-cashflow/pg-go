@@ -381,6 +381,9 @@ func (h *Handlers) recordAuthAuditWithPolicy(c *gin.Context, ev postgres.AuthAud
 		RecordAuthAuditRepoMissing()
 		if policy == AuditRequired && (h.AppEnv == "production" || h.AppEnv == "staging" || h.AuthAuditOutbox != nil) {
 			RecordAuthAuditTotalLoss()
+			if h.AuthAuditReadiness != nil {
+				h.AuthAuditReadiness.MarkDegraded("auth_audit_repo_missing")
+			}
 			slog.Error("CRITICAL: security.auth.audit_total_loss",
 				"event", ev.EventType,
 				"outcome", ev.Outcome,
@@ -426,6 +429,9 @@ func (h *Handlers) recordAuthAuditWithPolicy(c *gin.Context, ev postgres.AuthAud
 		if h.AuthAuditOutbox != nil {
 			outboxErr = h.AuthAuditOutbox.Enqueue(ev)
 			if outboxErr == nil {
+				if h.AuthAuditReadiness != nil {
+					h.AuthAuditReadiness.MarkHealthy("spool")
+				}
 				return nil
 			}
 			slog.Error("security.auth.audit_outbox_enqueue_failed",
@@ -437,6 +443,9 @@ func (h *Handlers) recordAuthAuditWithPolicy(c *gin.Context, ev postgres.AuthAud
 			outboxErr = errors.New("auth audit outbox is nil")
 		}
 		RecordAuthAuditTotalLoss()
+		if h.AuthAuditReadiness != nil {
+			h.AuthAuditReadiness.MarkDegraded("total_audit_loss")
+		}
 		slog.Error("CRITICAL: security.auth.audit_total_loss",
 			"event", ev.EventType,
 			"outcome", ev.Outcome,
@@ -450,6 +459,9 @@ func (h *Handlers) recordAuthAuditWithPolicy(c *gin.Context, ev postgres.AuthAud
 		return nil
 	}
 	RecordAuthAuditEvent(ev.EventType, ev.Outcome)
+	if h.AuthAuditReadiness != nil {
+		h.AuthAuditReadiness.MarkHealthy("db")
+	}
 	return nil
 }
 
@@ -655,6 +667,10 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 	h.attachUserLocale(c.Request.Context(), c.Request, user)
 	accToken, refToken, err := h.Auth.IssueSessionWithClient(c.Request.Context(), user, c.Request.UserAgent(), c.ClientIP())
 	if err != nil || refToken == "" {
+		if errors.Is(err, auth.ErrAtomicAuditUnavailable) {
+			apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+			return
+		}
 		slog.Error("security.auth.login",
 			"event", "auth.login",
 			"outcome", "failure",
@@ -772,6 +788,9 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 			code = apierr.CodeAuthAccessRevoked
 			msg = "account disabled"
 			status = http.StatusForbidden
+		case errors.Is(err, auth.ErrAtomicAuditUnavailable):
+			apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+			return
 		case !isDefinitiveFailure:
 			// Transient server-side failure: client must retry, session is intact.
 			c.JSON(http.StatusServiceUnavailable, apierr.ErrorEnvelope{
@@ -1056,21 +1075,25 @@ func (h *Handlers) LinkAuthIdentity(c *gin.Context) {
 			respondErr(c, clientErrWithCode(http.StatusUnauthorized, "invalid firebase token", apierr.CodeAuthInvalidFirebaseToken))
 		case errors.Is(err, auth.ErrFirebaseNotConfigured):
 			respondErr(c, clientErrWithCode(http.StatusServiceUnavailable, "firebase auth not configured", apierr.CodeAuthFirebaseNotConfigured))
+		case errors.Is(err, auth.ErrAtomicAuditUnavailable):
+			apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
 		default:
 			respondErr(c, err)
 		}
 		return
 	}
-	if err := h.recordAuthAuditWithPolicy(c, postgres.AuthAuditEvent{
-		EventType:     "auth.identity.link",
-		Outcome:       "success",
-		ActorID:       &claims.UserID,
-		SubjectUserID: &claims.UserID,
-		PropertyID:    claims.PropertyID,
-		AuthMethod:    "firebase",
-	}, AuditRequired); err != nil {
-		apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
-		return
+	if !h.authServiceOwnsAudit() {
+		if err := h.recordAuthAuditWithPolicy(c, postgres.AuthAuditEvent{
+			EventType:     "auth.identity.link",
+			Outcome:       "success",
+			ActorID:       &claims.UserID,
+			SubjectUserID: &claims.UserID,
+			PropertyID:    claims.PropertyID,
+			AuthMethod:    "firebase",
+		}, AuditRequired); err != nil {
+			apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
@@ -1107,21 +1130,25 @@ func (h *Handlers) MergeAuthIdentity(c *gin.Context) {
 			respondErr(c, clientErrWithCode(http.StatusUnauthorized, "invalid firebase token", apierr.CodeAuthInvalidFirebaseToken))
 		case errors.Is(err, auth.ErrFirebaseNotConfigured):
 			respondErr(c, clientErrWithCode(http.StatusServiceUnavailable, "firebase auth not configured", apierr.CodeAuthFirebaseNotConfigured))
+		case errors.Is(err, auth.ErrAtomicAuditUnavailable):
+			apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
 		default:
 			respondErr(c, err)
 		}
 		return
 	}
-	if err := h.recordAuthAuditWithPolicy(c, postgres.AuthAuditEvent{
-		EventType:     "auth.identity.merge",
-		Outcome:       "success",
-		ActorID:       &claims.UserID,
-		SubjectUserID: &claims.UserID,
-		PropertyID:    claims.PropertyID,
-		AuthMethod:    "firebase",
-	}, AuditRequired); err != nil {
-		apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
-		return
+	if !h.authServiceOwnsAudit() {
+		if err := h.recordAuthAuditWithPolicy(c, postgres.AuthAuditEvent{
+			EventType:     "auth.identity.merge",
+			Outcome:       "success",
+			ActorID:       &claims.UserID,
+			SubjectUserID: &claims.UserID,
+			PropertyID:    claims.PropertyID,
+			AuthMethod:    "firebase",
+		}, AuditRequired); err != nil {
+			apierr.Abort(c, http.StatusServiceUnavailable, "authentication audit unavailable", CodeAuthAuditUnavailable)
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }

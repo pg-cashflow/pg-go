@@ -120,6 +120,24 @@ func (r *stubF1UserRepo) MergeUserIdentity(_ context.Context, targetUserID, _ uu
 	return nil
 }
 
+func (r *stubF1UserRepo) LinkUserIdentityAtomic(ctx context.Context, userID uuid.UUID, projectID, firebaseUID, provider, linkMethod string, auditTxFn func(context.Context, pgx.Tx) error) error {
+	if auditTxFn != nil {
+		if err := auditTxFn(ctx, nil); err != nil {
+			return err
+		}
+	}
+	return r.LinkUserIdentity(ctx, userID, projectID, firebaseUID, provider, linkMethod)
+}
+
+func (r *stubF1UserRepo) MergeUserIdentityAtomic(ctx context.Context, targetUserID, sourceUserID uuid.UUID, projectID, firebaseUID, provider string, auditTxFn func(context.Context, pgx.Tx) error) error {
+	if auditTxFn != nil {
+		if err := auditTxFn(ctx, nil); err != nil {
+			return err
+		}
+	}
+	return r.MergeUserIdentity(ctx, targetUserID, sourceUserID, projectID, firebaseUID, provider)
+}
+
 type stubFixesFirebaseVerifier struct {
 	identities map[string]FirebaseIdentity
 }
@@ -196,10 +214,11 @@ func TestVerifyFirebase_GoogleEmailMatchDoesNotOverwritePhoneUID(t *testing.T) {
 		},
 	}
 	svc := &Service{
-		users:     repo,
-		firebase:  fb,
-		otpSecret: "otp-secret-32-chars-minimum-len",
-		jwtSecret: "jwt-secret-32-chars-minimum-len",
+		users:       repo,
+		firebase:    fb,
+		otpSecret:   "otp-secret-32-chars-minimum-len",
+		jwtSecret:   "jwt-secret-32-chars-minimum-len",
+		atomicAudit: &stubAtomicAudit{},
 	}
 
 	_, _, err := svc.VerifyFirebaseAndIssueToken(context.Background(), "google-tok", "")
@@ -213,6 +232,12 @@ func TestVerifyFirebase_GoogleEmailMatchDoesNotOverwritePhoneUID(t *testing.T) {
 	}
 	if repo.mergedInto["google-uid-2"] != existing.ID {
 		t.Fatalf("expected google-uid-2 merged into %s", existing.ID)
+	}
+
+	// F-07B: when atomic audit fails, MergeIdentity must fail closed and not merge.
+	svc.SetAtomicAudit(&stubAtomicAudit{err: ErrAtomicAuditUnavailable})
+	if err := svc.MergeIdentity(context.Background(), existing.ID, "phone-tok", "google-tok"); !errors.Is(err, ErrAtomicAuditUnavailable) {
+		t.Fatalf("expected ErrAtomicAuditUnavailable when atomic audit fails, got: %v", err)
 	}
 }
 

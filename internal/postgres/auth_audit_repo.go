@@ -17,21 +17,23 @@ import (
 // AuthAuditEvent represents an immutable authentication security event.
 // Never populate Metadata or Fingerprints with raw tokens, OTPs, phones, or emails.
 type AuthAuditEvent struct {
-	ID                  uuid.UUID
-	EventType           string
-	Outcome             string
-	ReasonCode          string
-	ActorID             *uuid.UUID
-	SubjectUserID       *uuid.UUID
-	PropertyID          *uuid.UUID
-	SessionFamilyID     *uuid.UUID
-	AuthMethod          string
-	RequestID           *uuid.UUID
+	ID                    uuid.UUID
+	EventType             string
+	Outcome               string
+	ReasonCode            string
+	ActorID               *uuid.UUID
+	SubjectUserID         *uuid.UUID
+	PropertyID            *uuid.UUID
+	SessionFamilyID       *uuid.UUID
+	AuthMethod            string
+	RequestID             *uuid.UUID
 	IdentityFingerprint   string
 	ClientIPFingerprint   string
 	FingerprintKeyVersion int16
 	Metadata              map[string]any
-	CreatedAt           time.Time
+	CreatedAt             time.Time
+	Prepared              bool      `json:"prepared,omitempty"`
+	PreparedAt            time.Time `json:"prepared_at,omitempty"`
 }
 
 // AuthAuditRepo persists append-only authentication audit events.
@@ -132,4 +134,38 @@ func AuthAuditFingerprint(secret, domainTag, value string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(domainTag + ":" + trimmed))
 	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// InsertSpoolReceiptTx records a transactional receipt for a prepared spool event inside tx.
+func InsertSpoolReceiptTx(ctx context.Context, tx pgx.Tx, eventID uuid.UUID, eventType string) error {
+	if tx == nil {
+		return errors.New("auth_audit_repo: nil tx for spool receipt")
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO auth_audit_spool_receipts (event_id, event_type)
+		VALUES ($1, $2)
+		ON CONFLICT (event_id) DO NOTHING
+	`, eventID, eventType)
+	return err
+}
+
+// HasSpoolReceipt checks whether a prepared spool event has a committed transactional receipt.
+func (r *AuthAuditRepo) HasSpoolReceipt(ctx context.Context, eventID uuid.UUID) (bool, error) {
+	if r == nil || r.db == nil {
+		return false, errors.New("auth_audit_repo: repository is nil or uninitialized")
+	}
+	var exists bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM auth_audit_spool_receipts WHERE event_id = $1)
+	`, eventID).Scan(&exists)
+	return exists, err
+}
+
+// DeleteSpoolReceipt removes a reconciled spool receipt after successful replay.
+func (r *AuthAuditRepo) DeleteSpoolReceipt(ctx context.Context, eventID uuid.UUID) error {
+	if r == nil || r.db == nil {
+		return errors.New("auth_audit_repo: repository is nil or uninitialized")
+	}
+	_, err := r.db.Exec(ctx, `DELETE FROM auth_audit_spool_receipts WHERE event_id = $1`, eventID)
+	return err
 }

@@ -50,6 +50,14 @@ type MFARepository interface {
 	ConsumeBootstrapAndUpsertPendingTOTP(ctx context.Context, userID uuid.UUID, targetRole string, propertyID *uuid.UUID, tokenHash string, secretCiphertext []byte) (bool, error)
 }
 
+// AtomicMFARepository executes MFA state transitions, family elevation, and required
+// audit persistence in a single PostgreSQL transaction.
+type AtomicMFARepository interface {
+	ConfirmTOTPEnrollmentAndElevate(ctx context.Context, userID, familyID uuid.UUID, step int64, codeHashes []string, method string, expiresAt time.Time, auditTxFn func(ctx context.Context, tx pgx.Tx) error) error
+	ConsumeTOTPStepAndElevate(ctx context.Context, userID, familyID uuid.UUID, step int64, method string, expiresAt time.Time, auditTxFn func(ctx context.Context, tx pgx.Tx) error) (bool, error)
+	ConsumeRecoveryCodeAndElevate(ctx context.Context, userID, familyID uuid.UUID, codeHash, method string, expiresAt time.Time, auditTxFn func(ctx context.Context, tx pgx.Tx) error) (bool, error)
+}
+
 // MFAElevationLookup is an optional extension of UserLookup for authoritative DB checks in middleware.
 type MFAElevationLookup interface {
 	IsFamilyMFAElevated(ctx context.Context, userID, familyID uuid.UUID) (bool, error)
@@ -70,6 +78,32 @@ func (s *Service) SetMFARepo(repo MFARepository, encryptionKey string) {
 		s.mfaKey = sum[:]
 	} else {
 		s.mfaKey = nil
+	}
+}
+
+// SetAtomicAudit configures the mandatory transaction-scoped audit recorder for MFA and
+// session-granting operations.
+func (s *Service) SetAtomicAudit(a AtomicAuthAudit) {
+	s.atomicAudit = a
+}
+
+func (s *Service) mfaSuccessAuditEvent(user *domain.User, familyID *uuid.UUID, eventType string) postgres.AuthAuditEvent {
+	var uid *uuid.UUID
+	var propID *uuid.UUID
+	if user != nil {
+		id := user.ID
+		uid = &id
+		propID = user.PropertyID
+	}
+	return postgres.AuthAuditEvent{
+		EventType:           eventType,
+		Outcome:             "success",
+		ActorID:             uid,
+		SubjectUserID:       uid,
+		PropertyID:          propID,
+		SessionFamilyID:     familyID,
+		AuthMethod:          "totp",
+		IdentityFingerprint: s.auditIdentityFingerprint(user),
 	}
 }
 
@@ -209,11 +243,27 @@ func (s *Service) ConfirmTOTPEnrollment(ctx context.Context, user *domain.User, 
 	if err != nil {
 		return nil, "", err
 	}
-	if err := s.mfaRepo.EnableTOTPAndReplaceRecoveryCodes(ctx, user.ID, step, hashes); err != nil {
-		return nil, "", fmt.Errorf("enable totp: %w", err)
+	if s.atomicAudit == nil {
+		return nil, "", ErrAtomicAuditUnavailable
 	}
-	if err := s.mfaRepo.ElevateSessionFamily(ctx, user.ID, *familyID, mfaElevationMethodTOTP, time.Now().UTC().Add(RefreshTokenTTL)); err != nil {
-		return nil, "", fmt.Errorf("elevate session family: %w", err)
+	atomicRepo, ok := s.mfaRepo.(AtomicMFARepository)
+	if !ok {
+		return nil, "", ErrAtomicAuditUnavailable
+	}
+	ev := s.mfaSuccessAuditEvent(user, familyID, "auth.mfa.enroll_confirm")
+	if err := atomicRepo.ConfirmTOTPEnrollmentAndElevate(
+		ctx,
+		user.ID,
+		*familyID,
+		step,
+		hashes,
+		mfaElevationMethodTOTP,
+		time.Now().UTC().Add(RefreshTokenTTL),
+		func(txCtx context.Context, tx pgx.Tx) error {
+			return s.atomicAudit.RecordInTx(txCtx, tx, ev)
+		},
+	); err != nil {
+		return nil, "", fmt.Errorf("confirm totp enrollment: %w", err)
 	}
 	tok, err := IssuePrivilegedAccessToken(s.jwtSecret, user, familyID)
 	if err != nil {
@@ -254,16 +304,31 @@ func (s *Service) VerifyTOTPAndElevate(ctx context.Context, user *domain.User, f
 		return "", s.recordMFAFailure(ctx, user.ID)
 	}
 
-	consumed, err := s.mfaRepo.ConsumeTOTPStep(ctx, user.ID, step)
+	if s.atomicAudit == nil {
+		return "", ErrAtomicAuditUnavailable
+	}
+	atomicRepo, ok := s.mfaRepo.(AtomicMFARepository)
+	if !ok {
+		return "", ErrAtomicAuditUnavailable
+	}
+	ev := s.mfaSuccessAuditEvent(user, familyID, "auth.mfa.verify")
+	consumed, err := atomicRepo.ConsumeTOTPStepAndElevate(
+		ctx,
+		user.ID,
+		*familyID,
+		step,
+		mfaElevationMethodTOTP,
+		time.Now().UTC().Add(RefreshTokenTTL),
+		func(txCtx context.Context, tx pgx.Tx) error {
+			return s.atomicAudit.RecordInTx(txCtx, tx, ev)
+		},
+	)
 	if err != nil {
-		return "", fmt.Errorf("consume totp step: %w", err)
+		return "", fmt.Errorf("verify totp and elevate: %w", err)
 	}
 	if !consumed {
 		// Either replayed step on another replica or locked concurrently.
 		return "", ErrMFACodeInvalid
-	}
-	if err := s.mfaRepo.ElevateSessionFamily(ctx, user.ID, *familyID, mfaElevationMethodTOTP, time.Now().UTC().Add(RefreshTokenTTL)); err != nil {
-		return "", fmt.Errorf("elevate session family: %w", err)
 	}
 	return IssuePrivilegedAccessToken(s.jwtSecret, user, familyID)
 }
@@ -291,15 +356,30 @@ func (s *Service) VerifyRecoveryCodeAndElevate(ctx context.Context, user *domain
 		return "", ErrMFALocked
 	}
 
-	consumed, err := s.mfaRepo.ConsumeRecoveryCode(ctx, user.ID, HashRecoveryCode(recoveryCode))
+	if s.atomicAudit == nil {
+		return "", ErrAtomicAuditUnavailable
+	}
+	atomicRepo, ok := s.mfaRepo.(AtomicMFARepository)
+	if !ok {
+		return "", ErrAtomicAuditUnavailable
+	}
+	ev := s.mfaSuccessAuditEvent(user, familyID, "auth.mfa.recovery")
+	consumed, err := atomicRepo.ConsumeRecoveryCodeAndElevate(
+		ctx,
+		user.ID,
+		*familyID,
+		HashRecoveryCode(recoveryCode),
+		mfaElevationMethodCode,
+		time.Now().UTC().Add(RefreshTokenTTL),
+		func(txCtx context.Context, tx pgx.Tx) error {
+			return s.atomicAudit.RecordInTx(txCtx, tx, ev)
+		},
+	)
 	if err != nil {
 		return "", fmt.Errorf("consume recovery code: %w", err)
 	}
 	if !consumed {
 		return "", s.recordMFAFailure(ctx, user.ID)
-	}
-	if err := s.mfaRepo.ElevateSessionFamily(ctx, user.ID, *familyID, mfaElevationMethodCode, time.Now().UTC().Add(RefreshTokenTTL)); err != nil {
-		return "", fmt.Errorf("elevate session family: %w", err)
 	}
 	return IssuePrivilegedAccessToken(s.jwtSecret, user, familyID)
 }

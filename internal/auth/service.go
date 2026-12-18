@@ -81,24 +81,25 @@ type PhoneLimiter interface {
 // Service handles OTP request/verify and JWT issuance.
 // Rate limits live here (not in HTTP middleware).
 type Service struct {
-	otp            OTPRepository
-	users          UserRepository
-	tenants        TenantRepository
-	properties     PropertyRepository
-	gateway        sms.SMSGateway
-	mailer         mailer.Mailer
-	firebase       FirebaseTokenVerifier
-	refreshRepo    RefreshTokenRepository
-	inviteResolver InviteCodeResolver
-	phoneLimiter   PhoneLimiter
-	mfaRepo        MFARepository
-	mfaKey         []byte
-	otpSecret             string
-	jwtSecret             string
-	refreshGraceKey       string
-	requireRefreshGrace   bool
-	auditHMACKey          string
-	cooldownWindow        time.Duration
+	otp                 OTPRepository
+	users               UserRepository
+	tenants             TenantRepository
+	properties          PropertyRepository
+	gateway             sms.SMSGateway
+	mailer              mailer.Mailer
+	firebase            FirebaseTokenVerifier
+	refreshRepo         RefreshTokenRepository
+	inviteResolver      InviteCodeResolver
+	phoneLimiter        PhoneLimiter
+	mfaRepo             MFARepository
+	mfaKey              []byte
+	otpSecret           string
+	jwtSecret           string
+	refreshGraceKey     string
+	requireRefreshGrace bool
+	auditHMACKey        string
+	atomicAudit         AtomicAuthAudit
+	cooldownWindow      time.Duration
 }
 
 // InviteCodeResolver resolves property vs slot invite codes (P0-B).
@@ -155,6 +156,11 @@ func (s *Service) SetRequireRefreshGraceKey(require bool) {
 // SetAuditHMACKey sets the independent HMAC key used for durable auth audit fingerprints.
 func (s *Service) SetAuditHMACKey(key string) {
 	s.auditHMACKey = strings.TrimSpace(key)
+}
+
+type auditedHookRefreshRepo interface {
+	StoreRefreshTokenWithAuditHook(ctx context.Context, rt *domain.RefreshToken, ev postgres.AuthAuditEvent, auditTxFn func(ctx context.Context, tx pgx.Tx, ev postgres.AuthAuditEvent) error) error
+	RotateTokenWithAuditHookTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *postgres.AuthAuditEvent, auditTxFn func(ctx context.Context, tx pgx.Tx, ev postgres.AuthAuditEvent) error) (*domain.RefreshToken, error)
 }
 
 type auditedRefreshRepo interface {
@@ -790,11 +796,25 @@ func (s *Service) ListIdentities(ctx context.Context, userID uuid.UUID) ([]UserI
 	}}, nil
 }
 
+// AtomicUserIdentityRepository supports single-transaction identity linking/merging
+// with mandatory central auth_audit_events persistence.
+type AtomicUserIdentityRepository interface {
+	LinkUserIdentityAtomic(ctx context.Context, userID uuid.UUID, projectID, firebaseUID, provider, linkMethod string, auditTxFn func(ctx context.Context, tx pgx.Tx) error) error
+	MergeUserIdentityAtomic(ctx context.Context, targetUserID, sourceUserID uuid.UUID, projectID, firebaseUID, provider string, auditTxFn func(ctx context.Context, tx pgx.Tx) error) error
+}
+
 // LinkIdentity attaches a Firebase identity (typically after client-side linkWithCredential)
 // to the currently authenticated user, rejecting if the UID belongs to another user.
 func (s *Service) LinkIdentity(ctx context.Context, userID uuid.UUID, idToken string) error {
 	if s.firebase == nil {
 		return ErrFirebaseNotConfigured
+	}
+	if s.atomicAudit == nil {
+		return ErrAtomicAuditUnavailable
+	}
+	atomicRepo, ok := s.users.(AtomicUserIdentityRepository)
+	if !ok {
+		return ErrAtomicAuditUnavailable
 	}
 	ident, err := s.firebase.IdentityFromIDToken(ctx, idToken)
 	if err != nil {
@@ -811,7 +831,16 @@ func (s *Service) LinkIdentity(ctx context.Context, userID uuid.UUID, idToken st
 	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("check existing identity: %w", err)
 	}
-	return s.linkIdentity(ctx, userID, ident, "firebase_link")
+	ev := postgres.AuthAuditEvent{
+		EventType:     "auth.identity.link",
+		Outcome:       "success",
+		ActorID:       &userID,
+		SubjectUserID: &userID,
+		AuthMethod:    "firebase",
+	}
+	return atomicRepo.LinkUserIdentityAtomic(ctx, userID, ident.ProjectID, ident.UID, ident.Provider, "firebase_link", func(txCtx context.Context, tx pgx.Tx) error {
+		return s.atomicAudit.RecordInTx(txCtx, tx, ev)
+	})
 }
 
 // MergeIdentity performs an explicit, dual-token-verified merge of a secondary Firebase UID
@@ -854,10 +883,23 @@ func (s *Service) MergeIdentity(ctx context.Context, currentUserID uuid.UUID, cu
 		return fmt.Errorf("lookup secondary identity: %w", err)
 	}
 
-	if repo, ok := s.users.(UserIdentityRepository); ok {
-		return repo.MergeUserIdentity(ctx, currentUserID, sourceUserID, secIdent.ProjectID, secIdent.UID, secIdent.Provider)
+	if s.atomicAudit == nil {
+		return ErrAtomicAuditUnavailable
 	}
-	return ErrFirebaseNotConfigured
+	atomicRepo, ok := s.users.(AtomicUserIdentityRepository)
+	if !ok {
+		return ErrAtomicAuditUnavailable
+	}
+	ev := postgres.AuthAuditEvent{
+		EventType:     "auth.identity.merge",
+		Outcome:       "success",
+		ActorID:       &currentUserID,
+		SubjectUserID: &currentUserID,
+		AuthMethod:    "firebase",
+	}
+	return atomicRepo.MergeUserIdentityAtomic(ctx, currentUserID, sourceUserID, secIdent.ProjectID, secIdent.UID, secIdent.Provider, func(txCtx context.Context, tx pgx.Tx) error {
+		return s.atomicAudit.RecordInTx(txCtx, tx, ev)
+	})
 }
 
 func setFirebaseUID(u *domain.User, firebaseUID string) {
@@ -920,7 +962,24 @@ func (s *Service) IssueSessionWithClient(ctx context.Context, user *domain.User,
 		LastUsedAt:      now,
 		CreatedAt:       now,
 	}
-	if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {
+	if hooked, ok := s.refreshRepo.(auditedHookRefreshRepo); ok && s.atomicAudit != nil {
+		ev := postgres.AuthAuditEvent{
+			EventType:           "auth.login",
+			Outcome:             "success",
+			ActorID:             &user.ID,
+			SubjectUserID:       &user.ID,
+			PropertyID:          user.PropertyID,
+			AuthMethod:          "firebase",
+			IdentityFingerprint: s.auditIdentityFingerprint(user),
+			ClientIPFingerprint: s.auditIPFingerprint(ipAddress),
+			Metadata:            map[string]any{"role": string(user.Role)},
+		}
+		if err := hooked.StoreRefreshTokenWithAuditHook(ctx, rt, ev, func(txCtx context.Context, tx pgx.Tx, auditEv postgres.AuthAuditEvent) error {
+			return s.atomicAudit.RecordInTx(txCtx, tx, auditEv)
+		}); err != nil {
+			return "", "", fmt.Errorf("store refresh token with audit: %w", err)
+		}
+	} else if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {
 		ev := postgres.AuthAuditEvent{
 			EventType:           "auth.login",
 			Outcome:             "success",
@@ -1065,7 +1124,37 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 	}
 
 	var rotatedRT *domain.RefreshToken
-	if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {
+	if hooked, ok := s.refreshRepo.(auditedHookRefreshRepo); ok && s.atomicAudit != nil {
+		var propID *uuid.UUID
+		var identFP string
+		var meta map[string]any
+		if preUser != nil {
+			propID = preUser.PropertyID
+			identFP = s.auditIdentityFingerprint(preUser)
+			meta = map[string]any{"role": string(preUser.Role)}
+		}
+		successEv := &postgres.AuthAuditEvent{
+			EventType:           "auth.refresh",
+			Outcome:             "success",
+			PropertyID:          propID,
+			AuthMethod:          "refresh",
+			IdentityFingerprint: identFP,
+			ClientIPFingerprint: s.auditIPFingerprint(ipAddress),
+			Metadata:            meta,
+		}
+		replayEv := &postgres.AuthAuditEvent{
+			EventType:           "auth.refresh_replay",
+			Outcome:             "blocked",
+			ReasonCode:          "replay_detected",
+			PropertyID:          propID,
+			AuthMethod:          "refresh",
+			IdentityFingerprint: identFP,
+			ClientIPFingerprint: s.auditIPFingerprint(ipAddress),
+		}
+		rotatedRT, err = hooked.RotateTokenWithAuditHookTx(ctx, oldHash, newRT, successEv, replayEv, func(txCtx context.Context, tx pgx.Tx, auditEv postgres.AuthAuditEvent) error {
+			return s.atomicAudit.RecordInTx(txCtx, tx, auditEv)
+		})
+	} else if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {
 		var propID *uuid.UUID
 		var identFP string
 		var meta map[string]any

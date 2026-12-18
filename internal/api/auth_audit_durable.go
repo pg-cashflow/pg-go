@@ -12,8 +12,10 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
@@ -22,9 +24,38 @@ import (
 // Events are persisted to an append-only JSONL spool file (if spoolPath is configured)
 // and replayed with their original Event ID so database writes remain idempotent.
 type AuthAuditDurableOutbox struct {
-	mu        sync.Mutex
-	spoolPath string
-	pending   []postgres.AuthAuditEvent
+	mu          sync.Mutex
+	spoolPath   string
+	pending     []postgres.AuthAuditEvent
+	orphanGrace time.Duration
+	readiness   auth.AuthAuditReadiness
+}
+
+// AuthAuditReceiptStore checks and cleans up transactional spool receipts during Flush.
+type AuthAuditReceiptStore interface {
+	HasSpoolReceipt(ctx context.Context, eventID uuid.UUID) (bool, error)
+	DeleteSpoolReceipt(ctx context.Context, eventID uuid.UUID) error
+}
+
+// SetReadiness attaches a shared runtime readiness tracker to the outbox.
+func (o *AuthAuditDurableOutbox) SetReadiness(r auth.AuthAuditReadiness) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.readiness = r
+	o.mu.Unlock()
+}
+
+// SetOrphanGrace configures how long an uncommitted PREPARED event is retained before
+// being discarded as orphaned. Defaults to 60s.
+func (o *AuthAuditDurableOutbox) SetOrphanGrace(d time.Duration) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.orphanGrace = d
+	o.mu.Unlock()
 }
 
 // NewAuthAuditDurableOutbox creates a durable outbox, reloading any uncommitted
@@ -32,7 +63,8 @@ type AuthAuditDurableOutbox struct {
 // an in-memory-only buffer (useful for unit tests that do not test crash recovery).
 func NewAuthAuditDurableOutbox(spoolPath string) (*AuthAuditDurableOutbox, error) {
 	o := &AuthAuditDurableOutbox{
-		spoolPath: strings.TrimSpace(spoolPath),
+		spoolPath:   strings.TrimSpace(spoolPath),
+		orphanGrace: 60 * time.Second,
 	}
 	if o.spoolPath != "" {
 		if err := ensureSecureSpoolDir(filepath.Dir(o.spoolPath)); err != nil {
@@ -163,6 +195,23 @@ func (o *AuthAuditDurableOutbox) loadFromDisk() error {
 	return nil
 }
 
+// Prepare appends and fsyncs a PREPARED audit event before a database transaction inserts
+// its matching receipt into auth_audit_spool_receipts.
+func (o *AuthAuditDurableOutbox) Prepare(ev postgres.AuthAuditEvent) (uuid.UUID, error) {
+	if o == nil {
+		return uuid.Nil, errors.New("auth audit outbox is nil")
+	}
+	if ev.ID == uuid.Nil {
+		ev.ID = uuid.New()
+	}
+	ev.Prepared = true
+	ev.PreparedAt = time.Now().UTC()
+	if err := o.Enqueue(ev); err != nil {
+		return uuid.Nil, err
+	}
+	return ev.ID, nil
+}
+
 // Enqueue appends an audit event to the durable spool and in-memory queue.
 func (o *AuthAuditDurableOutbox) Enqueue(ev postgres.AuthAuditEvent) error {
 	if o == nil {
@@ -229,22 +278,57 @@ func (o *AuthAuditDurableOutbox) Flush(ctx context.Context, store AuthAuditStore
 	}
 
 	recovered := 0
+	dirty := false
 	var firstErr error
 	var remaining []postgres.AuthAuditEvent
+	receiptStore, hasReceiptStore := store.(AuthAuditReceiptStore)
+	grace := o.orphanGrace
+	if grace <= 0 {
+		grace = 60 * time.Second
+	}
 
 	for i, ev := range o.pending {
+		if ev.Prepared {
+			if !hasReceiptStore {
+				if !ev.PreparedAt.IsZero() && time.Since(ev.PreparedAt) >= grace {
+					dirty = true
+					continue
+				}
+				remaining = append(remaining, ev)
+				continue
+			}
+			hasReceipt, rErr := receiptStore.HasSpoolReceipt(ctx, ev.ID)
+			if rErr != nil {
+				firstErr = rErr
+				remaining = append(remaining, o.pending[i:]...)
+				break
+			}
+			if !hasReceipt {
+				if !ev.PreparedAt.IsZero() && time.Since(ev.PreparedAt) >= grace {
+					dirty = true
+					continue
+				}
+				remaining = append(remaining, ev)
+				continue
+			}
+		}
+
 		RecordAuthAuditDeliveryRetry()
 		if err := store.Record(ctx, ev); err != nil {
 			firstErr = err
 			remaining = append(remaining, o.pending[i:]...)
 			break
 		}
+		if ev.Prepared && hasReceiptStore {
+			_ = receiptStore.DeleteSpoolReceipt(ctx, ev.ID)
+		}
 		recovered++
+		dirty = true
 		RecordAuthAuditDeliveryRecovered()
 		RecordAuthAuditEvent(ev.EventType, ev.Outcome)
 	}
 
-	if recovered > 0 {
+	if dirty {
 		o.pending = remaining
 		if o.spoolPath != "" {
 			if rwErr := o.rewriteSpoolLocked(); rwErr != nil {
@@ -255,6 +339,9 @@ func (o *AuthAuditDurableOutbox) Flush(ctx context.Context, store AuthAuditStore
 				return recovered, fmt.Errorf("auth audit outbox rewrite spool: %w", rwErr)
 			}
 		}
+	}
+	if firstErr == nil && recovered > 0 && o.readiness != nil {
+		o.readiness.MarkHealthy("spool_flush")
 	}
 
 	return recovered, firstErr

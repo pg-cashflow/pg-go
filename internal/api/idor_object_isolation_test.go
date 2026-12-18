@@ -119,16 +119,16 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 	capStore := &capStoreStub{grants: grants}
 
 	router := NewRouter(Deps{
-		JWTSecret:       jwtSecret,
-		PropertyStore:   propStore,
-		AuthUserRepo:    userStore,
-		AuthTenantRepo:  tenantStore,
-		UserStore:       userStore,
-		TenantStore:     tenantStore,
-		Tenants:         tenant.NewService(tenantStore, nil, nil, nil),
-		DueStore:        dueStore,
-		PaymentStore:    paymentStore,
-		Payments:        &mockVerifyPayService{},
+		JWTSecret:      jwtSecret,
+		PropertyStore:  propStore,
+		AuthUserRepo:   userStore,
+		AuthTenantRepo: tenantStore,
+		UserStore:      userStore,
+		TenantStore:    tenantStore,
+		Tenants:        tenant.NewService(tenantStore, nil, nil, nil),
+		DueStore:       dueStore,
+		PaymentStore:   paymentStore,
+		Payments:       &mockVerifyPayService{},
 		IntentStore: &mockVerifyIntentStore{
 			intent: &domain.PaymentIntent{
 				ID:              uuid.New(),
@@ -142,7 +142,7 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 		FinanceEnabled:  true,
 		CapabilityStore: capStore,
 		Collector:       collector.New(nil, nil),
-		KYCSvc:          verifiedKYCSvc(),
+		KYCSvc:          &idorKYCSvc{KYCService: verifiedKYCSvc(), propB: propB},
 	})
 
 	doReq := func(method, path, token, propHdr, body string) *httptest.ResponseRecorder {
@@ -245,6 +245,13 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 			if w := doReq(rt.method, rt.path, tokOwnerA, propB.String(), rt.body); w.Code != http.StatusForbidden {
 				t.Fatalf("cross-property X-Property-ID: want 403, got %d body=%s", w.Code, w.Body.String())
 			}
+			// Attacker's legitimate property context (propA) targeting foreign resource: must never succeed (never 2xx).
+			// Note: PATCH /api/owner/finance/budgets/:id ignores :id and upserts on propA (never touching propB).
+			if rt.path != "/api/owner/finance/budgets/"+foreignID {
+				if w := doReq(rt.method, rt.path, tokOwnerA, propA.String(), rt.body); w.Code >= 200 && w.Code < 300 {
+					t.Fatalf("owner A with own X-Property-ID=propA succeeded on foreign resource: got %d body=%s", w.Code, w.Body.String())
+				}
+			}
 			if w := doReq(rt.method, rt.path, tokMgrA, "", rt.body); w.Code != http.StatusForbidden {
 				t.Fatalf("manager on owner-only route: want 403, got %d body=%s", w.Code, w.Body.String())
 			}
@@ -321,4 +328,23 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 			}
 		})
 	}
+}
+
+type idorKYCSvc struct {
+	KYCService
+	propB uuid.UUID
+}
+
+func (k *idorKYCSvc) GetKYCDocument(ctx context.Context, id, propertyID uuid.UUID) ([]byte, string, error) {
+	if propertyID != k.propB {
+		return nil, "", domain.ErrNotFound
+	}
+	return k.KYCService.GetKYCDocument(ctx, id, propertyID)
+}
+
+func (k *idorKYCSvc) ApproveManualReview(ctx context.Context, verificationID, propertyID, reviewerID uuid.UUID, actor string) (*domain.KYCVerification, error) {
+	if propertyID != k.propB {
+		return nil, domain.ErrNotFound
+	}
+	return k.KYCService.ApproveManualReview(ctx, verificationID, propertyID, reviewerID, actor)
 }

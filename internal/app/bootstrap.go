@@ -84,6 +84,8 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	authAuditReadiness := auth.NewAuditReadinessTracker()
+	authAuditOutbox.SetReadiness(authAuditReadiness)
 
 	maintPool, err := postgres.NewPool(ctx, cfg.DatabaseMaintURL)
 	if err != nil {
@@ -172,6 +174,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	refreshRepo := postgres.NewRefreshTokenRepo(maintPool)
 	auth.SetPositiveAuthCachesDisabled(strings.EqualFold(cfg.AuthCacheMode, "disabled") || cfg.AuthAPIReplicaCount > 1)
 	authSvc := auth.NewService(otpRepo, authIdentityRepo, tenantRepo, propertyRepo, gateway, cfg.OTPHMACSecret, cfg.JWTSecret)
+	authSvc.SetAtomicAudit(auth.NewDefaultAtomicAuthAudit(authAuditOutbox, authAuditReadiness, api.NewAtomicAuditTelemetry()))
 	authSvc.SetMailer(mail)
 	authSvc.SetRefreshTokenRepo(refreshRepo)
 	authSvc.SetRefreshGraceKey(cfg.RefreshGraceKey)
@@ -683,6 +686,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		AuthUserRepo:                    authIdentityRepo,
 		AuthAudit:                       authAuditRepo,
 		AuthAuditOutbox:                 authAuditOutbox,
+		AuthAuditReadiness:              authAuditReadiness,
 		AuthAuditHMAC:                   authAuditHMACKey,
 		AppCheckVerifier:                appCheckVerifier,
 		AppCheckRequired:                cfg.AppEnv == "production" || cfg.AppEnv == "staging" || cfg.AppCheckEnabled,
