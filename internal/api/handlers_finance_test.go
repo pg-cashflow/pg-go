@@ -20,8 +20,10 @@ func TestFinanceCrossPropertyIDORGuards(t *testing.T) {
 	propA := uuid.New()
 	propB := uuid.New()
 
-	ownerTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propA})
-	ownerTokenB, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propB})
+	ownerAID := uuid.New()
+	ownerBID := uuid.New()
+	ownerTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: ownerAID, Role: domain.RoleOwner, PropertyID: &propA})
+	ownerTokenB, _ := issueTestToken(jwtSecret, &domain.User{ID: ownerBID, Role: domain.RoleOwner, PropertyID: &propB})
 
 	memStore := finance.NewMemoryStore()
 	finSvc := finance.NewService(memStore, nil)
@@ -49,6 +51,16 @@ func TestFinanceCrossPropertyIDORGuards(t *testing.T) {
 		JWTSecret:      jwtSecret,
 		Finance:        finSvc,
 		FinanceEnabled: true,
+		PropertyStore: &scopeTestPropertyStore{
+			props: map[uuid.UUID]*domain.Property{
+				propA: {ID: propA},
+				propB: {ID: propB},
+			},
+			owners: map[uuid.UUID]map[uuid.UUID]bool{
+				propA: {ownerAID: true},
+				propB: {ownerBID: true},
+			},
+		},
 	}
 	router := NewRouter(deps)
 

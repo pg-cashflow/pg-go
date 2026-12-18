@@ -354,12 +354,19 @@ func authAuditReason(err error) string {
 // for administrative account freezes / deactivations.
 func (h *Handlers) recordAuthAudit(c *gin.Context, ev postgres.AuthAuditEvent) {
 	if h.AuthAudit == nil {
-		RecordAuthAuditWriteFailure()
+		RecordAuthAuditRepoMissing()
 		slog.Error("security.auth.audit_repo_missing",
 			"event", ev.EventType,
 			"outcome", ev.Outcome,
+			"environment", h.AppEnv,
 		)
 		return
+	}
+	if ev.ID == uuid.Nil {
+		ev.ID = uuid.New()
+	}
+	if ev.CreatedAt.IsZero() {
+		ev.CreatedAt = time.Now().UTC()
 	}
 	if ev.ClientIPFingerprint == "" && h.AuthAuditHMAC != "" && c != nil {
 		ev.ClientIPFingerprint = postgres.AuthAuditFingerprint(h.AuthAuditHMAC, "client_ip", c.ClientIP())
@@ -369,14 +376,29 @@ func (h *Handlers) recordAuthAudit(c *gin.Context, ev postgres.AuthAuditEvent) {
 			ev.RequestID = &rid
 		}
 	}
-	if err := h.AuthAudit.Record(c.Request.Context(), ev); err != nil {
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	if err := h.AuthAudit.Record(ctx, ev); err != nil {
 		RecordAuthAuditWriteFailure()
 		slog.Error("security.auth.audit_write_failed",
 			"event", ev.EventType,
 			"outcome", ev.Outcome,
 			"err", err,
 		)
+		if h.AuthAuditOutbox != nil {
+			if qErr := h.AuthAuditOutbox.Enqueue(ev); qErr != nil {
+				slog.Error("security.auth.audit_outbox_enqueue_failed",
+					"event", ev.EventType,
+					"outcome", ev.Outcome,
+					"err", qErr,
+				)
+			}
+		}
+		return
 	}
+	RecordAuthAuditEvent(ev.EventType, ev.Outcome)
 }
 
 func (h *Handlers) authServiceOwnsAudit() bool {

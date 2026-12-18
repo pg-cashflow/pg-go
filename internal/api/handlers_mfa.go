@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/apierr"
 	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
@@ -300,18 +301,21 @@ func (h *Handlers) MFARecovery(c *gin.Context) {
 }
 
 func (h *Handlers) recordMFAAudit(c *gin.Context, eventType, outcome string, userID interface{}) {
-	if h.AuthAudit == nil {
+	var uid *uuid.UUID
+	if id, ok := userID.(uuid.UUID); ok && id != uuid.Nil {
+		uid = &id
+	} else if claims, ok := auth.ClaimsFromContext(c); ok && claims != nil && claims.UserID != uuid.Nil {
+		id := claims.UserID
+		uid = &id
+	}
+	if uid == nil {
 		return
 	}
-	claims, _ := auth.ClaimsFromContext(c)
-	if claims == nil {
-		return
-	}
-	uid := claims.UserID
-	_ = h.AuthAudit.Record(c.Request.Context(), postgres.AuthAuditEvent{
+	h.recordAuthAudit(c, postgres.AuthAuditEvent{
 		EventType:     eventType,
 		Outcome:       outcome,
-		ActorID:       &uid,
-		SubjectUserID: &uid,
+		ActorID:       uid,
+		SubjectUserID: uid,
+		AuthMethod:    "totp",
 	})
 }

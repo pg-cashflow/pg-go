@@ -227,6 +227,10 @@ func (s *fakeOwnerPropertyStore) Create(_ context.Context, p *domain.Property) e
 	s.props[p.ID] = p
 	return nil
 }
+func (s *fakeOwnerPropertyStore) IsOwner(_ context.Context, propertyID, _ uuid.UUID) (bool, error) {
+	_, ok := s.props[propertyID]
+	return ok, nil
+}
 
 type fakeOwnerJoinService struct {
 	api.JoinService

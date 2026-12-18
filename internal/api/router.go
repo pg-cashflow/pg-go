@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -88,8 +89,9 @@ type Deps struct {
 
 	AuthTenantRepo auth.TenantRepository // for RequireTenant live check
 	AuthUserRepo     auth.SessionStore     // for token_version session checks + revoke
-	AuthAudit        AuthAuditStore        // durable append-only auth_audit_events ledger
-	AuthAuditHMAC    string                // keyed HMAC secret for IP/identity fingerprints
+	AuthAudit        AuthAuditStore          // durable append-only auth_audit_events ledger
+	AuthAuditOutbox  *AuthAuditDurableOutbox // optional crash-safe durable buffer for failed audit writes
+	AuthAuditHMAC    string                  // keyed HMAC secret for IP/identity fingerprints
 	AppCheckVerifier auth.AppCheckVerifier // Firebase Admin SDK App Check verifier
 	AppCheckRequired bool                  // true in production/staging (fail-closed)
 
@@ -157,8 +159,16 @@ type Deps struct {
 }
 
 func NewRouter(d Deps) *gin.Engine {
-	if (d.AppEnv == "production" || d.AppEnv == "staging") && d.Pool == nil {
-		panic("api: database pool is required in production/staging")
+	if d.AppEnv == "production" || d.AppEnv == "staging" {
+		if d.Pool == nil {
+			panic("api: database pool is required in production/staging")
+		}
+		if d.AuthAudit == nil {
+			panic("api: AuthAudit is required in production/staging")
+		}
+		if strings.TrimSpace(d.AuthAuditHMAC) == "" {
+			panic("api: AuthAuditHMAC is required in production/staging")
+		}
 	}
 
 	r := gin.New()

@@ -83,7 +83,8 @@ func (r *AuthAuditRepo) Record(ctx context.Context, ev AuthAuditEvent) error {
 			$5, $6, $7, $8,
 			NULLIF($9, ''), $10, NULLIF($11, ''), NULLIF($12, ''),
 			$13, $14::jsonb, $15
-		)`,
+		)
+		ON CONFLICT (id) DO NOTHING`,
 		ev.ID,
 		ev.EventType,
 		ev.Outcome,

@@ -14,13 +14,47 @@ import (
 )
 
 var (
-	metricsTokenWarnOnce   sync.Once
-	authAuditWriteFailures atomic.Uint64
+	metricsTokenWarnOnce      sync.Once
+	authAuditWriteFailures    atomic.Uint64
+	authAuditRepoMissing      atomic.Uint64
+	authAuditDeliveryRetries  atomic.Uint64
+	authAuditDeliveryRecover  atomic.Uint64
+	authAuditEventsMu         sync.Mutex
+	authAuditEventsByTypeOutc = make(map[string]uint64)
 )
 
 // RecordAuthAuditWriteFailure increments the counter for failed auth audit writes.
 func RecordAuthAuditWriteFailure() {
 	authAuditWriteFailures.Add(1)
+}
+
+// RecordAuthAuditRepoMissing increments the counter when the AuthAudit repository is nil.
+func RecordAuthAuditRepoMissing() {
+	authAuditRepoMissing.Add(1)
+}
+
+// RecordAuthAuditDeliveryRetry increments the counter when a buffered audit event is retried.
+func RecordAuthAuditDeliveryRetry() {
+	authAuditDeliveryRetries.Add(1)
+}
+
+// RecordAuthAuditDeliveryRecovered increments the counter when a buffered audit event is recovered.
+func RecordAuthAuditDeliveryRecovered() {
+	authAuditDeliveryRecover.Add(1)
+}
+
+// RecordAuthAuditEvent increments the low-cardinality counter for committed auth audit events.
+func RecordAuthAuditEvent(eventType, outcome string) {
+	if eventType == "" {
+		eventType = "unknown"
+	}
+	if outcome == "" {
+		outcome = "unknown"
+	}
+	key := eventType + "|" + outcome
+	authAuditEventsMu.Lock()
+	authAuditEventsByTypeOutc[key]++
+	authAuditEventsMu.Unlock()
 }
 
 func slogMetricsTokenOnce() {
@@ -35,8 +69,11 @@ type MetricsResponse struct {
 	Runtime   RuntimeMetrics   `json:"runtime"`
 	Database  DatabaseMetrics  `json:"database"`
 	QueryPerf              QueryPerfSummary `json:"query_performance"`
-	Outbox                 *OutboxMetrics   `json:"outbox,omitempty"`
-	AuthAuditWriteFailures uint64           `json:"auth_audit_write_failures_total"`
+	Outbox                     *OutboxMetrics `json:"outbox,omitempty"`
+	AuthAuditWriteFailures     uint64         `json:"auth_audit_write_failures_total"`
+	AuthAuditRepoMissing       uint64         `json:"auth_audit_repository_missing_total"`
+	AuthAuditDeliveryRetries   uint64         `json:"auth_audit_delivery_retries_total"`
+	AuthAuditDeliveryRecovered uint64         `json:"auth_audit_delivery_recovered_total"`
 }
 
 type OutboxMetrics struct {
@@ -177,8 +214,21 @@ pg_query_duration_p95_ms %.3f
 pg_query_duration_p99_ms %.3f
 
 # HELP auth_audit_write_failures_total Total failed authentication audit log writes.
+# HELP auth_audit_write_failures_total Total failed authentication audit writes (reason=write_failed).
 # TYPE auth_audit_write_failures_total counter
-auth_audit_write_failures_total %d
+auth_audit_write_failures_total{reason="write_failed"} %d
+
+# HELP auth_audit_repository_missing_total Total authentication audit attempts where AuthAudit repository was nil.
+# TYPE auth_audit_repository_missing_total counter
+auth_audit_repository_missing_total %d
+
+# HELP auth_audit_delivery_retries_total Total durable audit outbox delivery retry attempts.
+# TYPE auth_audit_delivery_retries_total counter
+auth_audit_delivery_retries_total %d
+
+# HELP auth_audit_delivery_recovered_total Total durable audit outbox events successfully recovered.
+# TYPE auth_audit_delivery_recovered_total counter
+auth_audit_delivery_recovered_total %d
 `,
 			rtMetrics.NumGoroutine,
 			rtMetrics.AllocBytes,
@@ -191,6 +241,9 @@ auth_audit_write_failures_total %d
 			perfSummary.P95DurationMs,
 			perfSummary.P99DurationMs,
 			authAuditWriteFailures.Load(),
+			authAuditRepoMissing.Load(),
+			authAuditDeliveryRetries.Load(),
+			authAuditDeliveryRecover.Load(),
 		)
 
 		if outboxMetrics != nil {
@@ -223,11 +276,14 @@ ledger_outbox_oldest_age_seconds %.3f
 	}
 
 	c.JSON(http.StatusOK, MetricsResponse{
-		Status:                 "ok",
-		Runtime:                rtMetrics,
-		Database:               dbMetrics,
-		QueryPerf:              perfSummary,
-		Outbox:                 outboxMetrics,
-		AuthAuditWriteFailures: authAuditWriteFailures.Load(),
+		Status:                     "ok",
+		Runtime:                    rtMetrics,
+		Database:                   dbMetrics,
+		QueryPerf:                  perfSummary,
+		Outbox:                     outboxMetrics,
+		AuthAuditWriteFailures:     authAuditWriteFailures.Load(),
+		AuthAuditRepoMissing:       authAuditRepoMissing.Load(),
+		AuthAuditDeliveryRetries:   authAuditDeliveryRetries.Load(),
+		AuthAuditDeliveryRecovered: authAuditDeliveryRecover.Load(),
 	})
 }

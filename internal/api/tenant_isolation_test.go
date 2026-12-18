@@ -162,6 +162,11 @@ func (s *isolationPropertyStore) Create(_ context.Context, _ *domain.Property) e
 	return nil
 }
 
+func (s *isolationPropertyStore) IsOwner(_ context.Context, propertyID, _ uuid.UUID) (bool, error) {
+	_, ok := s.props[propertyID]
+	return ok, nil
+}
+
 // TestSamePropertyTenantIsolation proves that two tenants under the same property
 // cannot access or mutate each other's financial records (dues, QR codes, checkout, reports, payments).
 func TestSamePropertyTenantIsolation(t *testing.T) {

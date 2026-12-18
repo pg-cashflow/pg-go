@@ -300,7 +300,8 @@ func TestGamificationCrossPropertyIDORGuards(t *testing.T) {
 	tenantA := &domain.Tenant{ID: uuid.New(), PropertyID: propA, Status: domain.TenantStatusActive}
 	tenantB := &domain.Tenant{ID: uuid.New(), PropertyID: propB, Status: domain.TenantStatusActive}
 
-	ownerTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propA})
+	ownerAID := uuid.New()
+	ownerTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: ownerAID, Role: domain.RoleOwner, PropertyID: &propA})
 	managerTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleManager, PropertyID: &propA})
 	tenantTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleTenant, TenantID: &tenantA.ID, PropertyID: &propA})
 
@@ -342,6 +343,15 @@ func TestGamificationCrossPropertyIDORGuards(t *testing.T) {
 		JWTSecret:         jwtSecret,
 		Gamification:      gamification.NewService(store, nil, nil, nil, nil),
 		GamificationStore: store,
+		PropertyStore: &scopeTestPropertyStore{
+			props: map[uuid.UUID]*domain.Property{
+				propA: {ID: propA},
+				propB: {ID: propB},
+			},
+			owners: map[uuid.UUID]map[uuid.UUID]bool{
+				propA: {ownerAID: true},
+			},
+		},
 		KYCSvc:            verifiedKYCSvc(),
 		CapabilityStore:   &stubCapabilityStore{allActive: true},
 		TenantStore:       &multiTenantStoreStub{tenants: map[uuid.UUID]*domain.Tenant{tenantA.ID: tenantA, tenantB.ID: tenantB}},
@@ -574,8 +584,10 @@ func TestOwnerRedemptions_ListAndFulfil(t *testing.T) {
 	propB := uuid.New()
 	tenantA := &domain.Tenant{ID: uuid.New(), PropertyID: propA, Status: domain.TenantStatusActive}
 
-	ownerTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propA})
-	ownerTokenB, _ := issueTestToken(jwtSecret, &domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &propB})
+	ownerAID := uuid.New()
+	ownerBID := uuid.New()
+	ownerTokenA, _ := issueTestToken(jwtSecret, &domain.User{ID: ownerAID, Role: domain.RoleOwner, PropertyID: &propA})
+	ownerTokenB, _ := issueTestToken(jwtSecret, &domain.User{ID: ownerBID, Role: domain.RoleOwner, PropertyID: &propB})
 
 	couponCode := "FOOD-TEST1234"
 	redPending := domain.Redemption{
@@ -598,6 +610,16 @@ func TestOwnerRedemptions_ListAndFulfil(t *testing.T) {
 		JWTSecret:         jwtSecret,
 		Gamification:      gamSvc,
 		GamificationStore: store,
+		PropertyStore: &scopeTestPropertyStore{
+			props: map[uuid.UUID]*domain.Property{
+				propA: {ID: propA},
+				propB: {ID: propB},
+			},
+			owners: map[uuid.UUID]map[uuid.UUID]bool{
+				propA: {ownerAID: true},
+				propB: {ownerBID: true},
+			},
+		},
 		KYCSvc:            verifiedKYCSvc(),
 		CapabilityStore:   &stubCapabilityStore{allActive: true},
 		TenantStore:       &stubTenantStore{t: tenantA},

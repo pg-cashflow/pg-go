@@ -126,13 +126,14 @@ type PaymentService interface {
 	CorrectPayment(ctx context.Context, in payment.CorrectPaymentInput) (*domain.FinancialCorrection, error)
 }
 
-// PropertyStore reads properties.
+// PropertyStore reads properties and verifies owner membership.
 type PropertyStore interface {
 	GetByID(ctx context.Context, id uuid.UUID) (*domain.Property, error)
 	List(ctx context.Context) ([]domain.Property, error)
 	GetByOwnerPhone(ctx context.Context, phone string) (*domain.Property, error)
 	GetByInviteCode(ctx context.Context, code string) (*domain.Property, error)
 	Create(ctx context.Context, p *domain.Property) error
+	IsOwner(ctx context.Context, propertyID, userID uuid.UUID) (bool, error)
 }
 
 // TenantStore reads tenants.

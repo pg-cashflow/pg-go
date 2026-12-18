@@ -60,6 +60,10 @@ func TestOwnerKYCEvidence_LogsAuthenticatedOwnerActor(t *testing.T) {
 		JWTSecret:   jwtSecret,
 		KYCSvc:      svc,
 		TenantStore: tenantRepo,
+		PropertyStore: &scopeTestPropertyStore{
+			props:  map[uuid.UUID]*domain.Property{propID: {ID: propID}},
+			owners: map[uuid.UUID]map[uuid.UUID]bool{propID: {ownerID: true}},
+		},
 	}}
 
 	r := gin.New()

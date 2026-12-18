@@ -57,15 +57,27 @@ func newFinanceFixture(t *testing.T) *financeFixture {
 		return tok
 	}
 	pa, pb := f.propA, f.propB
-	f.ownerA = issue(&domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &pa})
+	ownerAID := uuid.New()
+	ownerBID := uuid.New()
+	f.ownerA = issue(&domain.User{ID: ownerAID, Role: domain.RoleOwner, PropertyID: &pa})
 	f.managerA = issue(&domain.User{ID: uuid.New(), Role: domain.RoleManager, PropertyID: &pa})
-	f.ownerB = issue(&domain.User{ID: uuid.New(), Role: domain.RoleOwner, PropertyID: &pb})
+	f.ownerB = issue(&domain.User{ID: ownerBID, Role: domain.RoleOwner, PropertyID: &pb})
 	f.router = NewRouter(Deps{
 		JWTSecret:       f.secret,
 		Finance:         finance.NewService(f.store, nil),
 		FinanceEnabled:  true,
 		Payments:        tieOutPayments{},
 		CapabilityStore: &stubCapabilityStore{allActive: true},
+		PropertyStore: &scopeTestPropertyStore{
+			props: map[uuid.UUID]*domain.Property{
+				pa: {ID: pa},
+				pb: {ID: pb},
+			},
+			owners: map[uuid.UUID]map[uuid.UUID]bool{
+				pa: {ownerAID: true},
+				pb: {ownerBID: true},
+			},
+		},
 	})
 	return f
 }

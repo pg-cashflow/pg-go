@@ -26,7 +26,7 @@ func (h *Handlers) ListProperties(c *gin.Context) {
 		return
 	}
 	if h.PropertyStore == nil {
-		c.JSON(http.StatusOK, gin.H{"properties": []domain.Property{}})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "property store unavailable"})
 		return
 	}
 	var all []domain.Property
@@ -211,6 +211,11 @@ func (h *Handlers) CreateProperty(c *gin.Context) {
 		apierr.RespondClientErr(c, http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden)
 		return
 	}
+	if h.PropertyStore == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "property store unavailable"})
+		return
+	}
+
 	var body createPropertyBody
 	if err := c.ShouldBindJSON(&body); err != nil {
 		apierr.RespondBindErr(c, "invalid property body", apierr.CodeRequestInvalidBody)
@@ -338,14 +343,10 @@ func (h *Handlers) ResolveOwnerPropertyScope() gin.HandlerFunc {
 
 		if targetStr == "" {
 			if claims.PropertyID != nil && *claims.PropertyID != uuid.Nil {
-				if h.PropertyStore != nil {
-					if _, ok := h.PropertyStore.(interface {
-						IsOwner(ctx context.Context, propertyID, userID uuid.UUID) (bool, error)
-					}); ok && !isPropertyOwner(c.Request.Context(), h.PropertyStore, *claims.PropertyID, claims.UserID) {
-						apierr.RespondClientErr(c, http.StatusForbidden, "forbidden: property not owned by user", apierr.CodeAuthForbidden)
-						c.Abort()
-						return
-					}
+				if !isPropertyOwner(c.Request.Context(), h.PropertyStore, *claims.PropertyID, claims.UserID) {
+					apierr.RespondClientErr(c, http.StatusForbidden, "forbidden: property not owned by user", apierr.CodeAuthForbidden)
+					c.Abort()
+					return
 				}
 				c.Request = c.Request.WithContext(requestscope.WithPropertyID(c.Request.Context(), *claims.PropertyID))
 			}
@@ -392,13 +393,7 @@ func isPropertyOwner(ctx context.Context, store PropertyStore, propertyID, userI
 	if store == nil || propertyID == uuid.Nil || userID == uuid.Nil {
 		return false
 	}
-	checker, ok := store.(interface {
-		IsOwner(ctx context.Context, propertyID, userID uuid.UUID) (bool, error)
-	})
-	if !ok {
-		return false
-	}
-	owned, err := checker.IsOwner(ctx, propertyID, userID)
+	owned, err := store.IsOwner(ctx, propertyID, userID)
 	if err != nil {
 		return false
 	}

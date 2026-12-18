@@ -16,15 +16,38 @@ import (
 
 // scopeTestPropertyStore is a fixed in-memory PropertyStore.
 type scopeTestPropertyStore struct {
-	props  map[uuid.UUID]*domain.Property
-	owners map[uuid.UUID]map[uuid.UUID]bool
+	props      map[uuid.UUID]*domain.Property
+	owners     map[uuid.UUID]map[uuid.UUID]bool
+	isOwnerErr error
 }
 
 func (s *scopeTestPropertyStore) IsOwner(_ context.Context, propertyID, userID uuid.UUID) (bool, error) {
+	if s.isOwnerErr != nil {
+		return false, s.isOwnerErr
+	}
 	if s.owners == nil {
 		return false, nil
 	}
 	return s.owners[propertyID][userID], nil
+}
+
+func (s *scopeTestPropertyStore) CreateWithOwner(_ context.Context, p *domain.Property, ownerUserID uuid.UUID) error {
+	if p.ID == uuid.Nil {
+		p.ID = uuid.New()
+	}
+	if s.props == nil {
+		s.props = make(map[uuid.UUID]*domain.Property)
+	}
+	cp := *p
+	s.props[p.ID] = &cp
+	if s.owners == nil {
+		s.owners = make(map[uuid.UUID]map[uuid.UUID]bool)
+	}
+	if s.owners[p.ID] == nil {
+		s.owners[p.ID] = make(map[uuid.UUID]bool)
+	}
+	s.owners[p.ID][ownerUserID] = true
+	return nil
 }
 
 func (s *scopeTestPropertyStore) GetByID(_ context.Context, id uuid.UUID) (*domain.Property, error) {
@@ -34,7 +57,13 @@ func (s *scopeTestPropertyStore) GetByID(_ context.Context, id uuid.UUID) (*doma
 	}
 	return nil, errors.New("property not found")
 }
-func (s *scopeTestPropertyStore) List(_ context.Context) ([]domain.Property, error) { return nil, nil }
+func (s *scopeTestPropertyStore) List(_ context.Context) ([]domain.Property, error) {
+	out := make([]domain.Property, 0, len(s.props))
+	for _, p := range s.props {
+		out = append(out, *p)
+	}
+	return out, nil
+}
 func (s *scopeTestPropertyStore) GetByOwnerPhone(_ context.Context, _ string) (*domain.Property, error) {
 	return nil, errors.New("not found")
 }
@@ -176,4 +205,189 @@ func TestManagerRoutes_OwnerOfPropertyViaHeader_StillWorks(t *testing.T) {
 	if !strings.Contains(w.Body.String(), expID.String()) {
 		t.Fatalf("expected owned property's expense %s in response, got: %s", expID, w.Body.String())
 	}
+}
+
+func TestResolveOwnerPropertyScope_AUTH03RegressionMatrix(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secret := "test-secret-key-with-sufficient-length-32"
+
+	propA := uuid.New()
+	propB := uuid.New()
+	ownerA := &domain.User{ID: uuid.New(), Role: domain.RoleOwner, Phone: "+919000000010", PropertyID: &propA}
+	ownerUnscoped := &domain.User{ID: uuid.New(), Role: domain.RoleOwner, Phone: "+919000000011"} // nil PropertyID
+
+	memStore := finance.NewMemoryStore()
+	expA := seedForeignExpense(t, memStore, propA)
+
+	t.Run("existing PropertyID with nil PropertyStore fails closed 403", func(t *testing.T) {
+		router := NewRouter(Deps{
+			JWTSecret:      secret,
+			Finance:        finance.NewService(memStore, nil),
+			FinanceEnabled: true,
+			PropertyStore:  nil,
+			UserStore:      &scopeTestUserStore{users: map[uuid.UUID]*domain.User{ownerA.ID: ownerA}},
+		})
+		token, _ := issueTestToken(secret, ownerA)
+		req := httptest.NewRequest(http.MethodGet, "/api/manager/finance/expenses", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when PropertyStore is nil and claims.PropertyID is set, got %d: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("existing PropertyID with IsOwner DB error fails closed 403", func(t *testing.T) {
+		router := NewRouter(Deps{
+			JWTSecret:      secret,
+			Finance:        finance.NewService(memStore, nil),
+			FinanceEnabled: true,
+			PropertyStore: &scopeTestPropertyStore{
+				props:      map[uuid.UUID]*domain.Property{propA: {ID: propA}},
+				owners:     map[uuid.UUID]map[uuid.UUID]bool{propA: {ownerA.ID: true}},
+				isOwnerErr: errors.New("db unavailable"),
+			},
+			UserStore: &scopeTestUserStore{users: map[uuid.UUID]*domain.User{ownerA.ID: ownerA}},
+		})
+		token, _ := issueTestToken(secret, ownerA)
+		req := httptest.NewRequest(http.MethodGet, "/api/manager/finance/expenses", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 on IsOwner DB error, got %d: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("existing PropertyID with non-owner fails closed 403 without X-Property-ID", func(t *testing.T) {
+		router := NewRouter(Deps{
+			JWTSecret:      secret,
+			Finance:        finance.NewService(memStore, nil),
+			FinanceEnabled: true,
+			PropertyStore: &scopeTestPropertyStore{
+				props:  map[uuid.UUID]*domain.Property{propA: {ID: propA}},
+				owners: map[uuid.UUID]map[uuid.UUID]bool{},
+			},
+			UserStore: &scopeTestUserStore{users: map[uuid.UUID]*domain.User{ownerA.ID: ownerA}},
+		})
+		token, _ := issueTestToken(secret, ownerA)
+		req := httptest.NewRequest(http.MethodGet, "/api/manager/finance/expenses", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-owner JWT PropertyID, got %d: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("existing PropertyID with verified owner succeeds without X-Property-ID", func(t *testing.T) {
+		router := NewRouter(Deps{
+			JWTSecret:      secret,
+			Finance:        finance.NewService(memStore, nil),
+			FinanceEnabled: true,
+			PropertyStore: &scopeTestPropertyStore{
+				props:  map[uuid.UUID]*domain.Property{propA: {ID: propA}},
+				owners: map[uuid.UUID]map[uuid.UUID]bool{propA: {ownerA.ID: true}},
+			},
+			UserStore: &scopeTestUserStore{users: map[uuid.UUID]*domain.User{ownerA.ID: ownerA}},
+		})
+		token, _ := issueTestToken(secret, ownerA)
+		req := httptest.NewRequest(http.MethodGet, "/api/manager/finance/expenses", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), expA.String()) {
+			t.Fatalf("expected 200 with expense %s, got %d: %s", expA, w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("nil PropertyID without header continues unscoped to property listing and creation", func(t *testing.T) {
+		store := &scopeTestPropertyStore{
+			props: map[uuid.UUID]*domain.Property{
+				propA: {ID: propA, Name: "Owned PG"},
+				propB: {ID: propB, Name: "Foreign PG"},
+			},
+			owners: map[uuid.UUID]map[uuid.UUID]bool{
+				propA: {ownerUnscoped.ID: true},
+			},
+		}
+		router := NewRouter(Deps{
+			JWTSecret:     secret,
+			PropertyStore: store,
+			UserStore:     &scopeTestUserStore{users: map[uuid.UUID]*domain.User{ownerUnscoped.ID: ownerUnscoped}},
+		})
+		token, _ := issueTestToken(secret, ownerUnscoped)
+
+		// List returns only owned property
+		reqList := httptest.NewRequest(http.MethodGet, "/api/owner/properties", nil)
+		reqList.Header.Set("Authorization", "Bearer "+token)
+		wList := httptest.NewRecorder()
+		router.ServeHTTP(wList, reqList)
+		if wList.Code != http.StatusOK {
+			t.Fatalf("expected 200 on ListProperties, got %d: %s", wList.Code, wList.Body.String())
+		}
+		if !strings.Contains(wList.Body.String(), "Owned PG") || strings.Contains(wList.Body.String(), "Foreign PG") {
+			t.Fatalf("ListProperties leaked foreign property or missed owned property: %s", wList.Body.String())
+		}
+
+		// Create establishes property_owners membership
+		reqCreate := httptest.NewRequest(http.MethodPost, "/api/owner/properties", strings.NewReader(`{"name":"New PG"}`))
+		reqCreate.Header.Set("Authorization", "Bearer "+token)
+		reqCreate.Header.Set("Content-Type", "application/json")
+		wCreate := httptest.NewRecorder()
+		router.ServeHTTP(wCreate, reqCreate)
+		if wCreate.Code != http.StatusCreated {
+			t.Fatalf("expected 201 on CreateProperty, got %d: %s", wCreate.Code, wCreate.Body.String())
+		}
+		if len(store.owners) != 2 {
+			t.Fatalf("expected owner membership created for new property, got owners map: %+v", store.owners)
+		}
+	})
+
+	t.Run("nil PropertyID with nil PropertyStore returns 503 on ListProperties and CreateProperty", func(t *testing.T) {
+		router := NewRouter(Deps{
+			JWTSecret:     secret,
+			PropertyStore: nil,
+			UserStore:     &scopeTestUserStore{users: map[uuid.UUID]*domain.User{ownerUnscoped.ID: ownerUnscoped}},
+		})
+		token, _ := issueTestToken(secret, ownerUnscoped)
+
+		reqList := httptest.NewRequest(http.MethodGet, "/api/owner/properties", nil)
+		reqList.Header.Set("Authorization", "Bearer "+token)
+		wList := httptest.NewRecorder()
+		router.ServeHTTP(wList, reqList)
+		if wList.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 on ListProperties with nil store, got %d: %s", wList.Code, wList.Body.String())
+		}
+
+		reqCreate := httptest.NewRequest(http.MethodPost, "/api/owner/properties", strings.NewReader(`{"name":"New PG"}`))
+		reqCreate.Header.Set("Authorization", "Bearer "+token)
+		reqCreate.Header.Set("Content-Type", "application/json")
+		wCreate := httptest.NewRecorder()
+		router.ServeHTTP(wCreate, reqCreate)
+		if wCreate.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 on CreateProperty with nil store, got %d: %s", wCreate.Code, wCreate.Body.String())
+		}
+	})
+
+	t.Run("nil PropertyID on property-scoped endpoint rejects missing scope", func(t *testing.T) {
+		router := NewRouter(Deps{
+			JWTSecret:      secret,
+			Finance:        finance.NewService(memStore, nil),
+			FinanceEnabled: true,
+			PropertyStore: &scopeTestPropertyStore{
+				props:  map[uuid.UUID]*domain.Property{propA: {ID: propA}},
+				owners: map[uuid.UUID]map[uuid.UUID]bool{propA: {ownerUnscoped.ID: true}},
+			},
+			UserStore: &scopeTestUserStore{users: map[uuid.UUID]*domain.User{ownerUnscoped.ID: ownerUnscoped}},
+		})
+		token, _ := issueTestToken(secret, ownerUnscoped)
+		req := httptest.NewRequest(http.MethodGet, "/api/manager/finance/expenses", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest && w.Code != http.StatusForbidden {
+			t.Fatalf("expected 400 or 403 for unscoped owner on property-scoped endpoint, got %d: %s", w.Code, w.Body.String())
+		}
+	})
 }

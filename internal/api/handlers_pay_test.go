@@ -797,6 +797,9 @@ func (s *payTestPropertyStore) GetByInviteCode(_ context.Context, code string) (
 func (s *payTestPropertyStore) Create(_ context.Context, _ *domain.Property) error {
 	return nil
 }
+func (s *payTestPropertyStore) IsOwner(_ context.Context, _, _ uuid.UUID) (bool, error) {
+	return false, nil
+}
 
 func TestTenantSubmitReport_DuplicateImageFlagged(t *testing.T) {
 	gin.SetMode(gin.TestMode)

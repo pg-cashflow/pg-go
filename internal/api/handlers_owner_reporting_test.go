@@ -66,6 +66,10 @@ func (s *reportingPropStore) GetByInviteCode(context.Context, string) (*domain.P
 	return nil, nil
 }
 func (s *reportingPropStore) Create(context.Context, *domain.Property) error { return nil }
+func (s *reportingPropStore) IsOwner(_ context.Context, propertyID, _ uuid.UUID) (bool, error) {
+	_, ok := s.props[propertyID]
+	return ok, nil
+}
 
 type reportingTenantStore struct{}
 

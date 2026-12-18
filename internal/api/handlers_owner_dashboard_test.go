@@ -1320,6 +1320,9 @@ func (s *noIsOwnerPropStore) GetByOwnerPhone(context.Context, string) (*domain.P
 func (s *noIsOwnerPropStore) UpdateSettings(context.Context, uuid.UUID, *domain.PropertySettings) error {
 	return nil
 }
+func (s *noIsOwnerPropStore) IsOwner(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+	return false, nil
+}
 
 func TestOwnerUpdatePropertyPaymentMode_MissingIsOwnerCapabilityFailsClosed(t *testing.T) {
 	gin.SetMode(gin.TestMode)

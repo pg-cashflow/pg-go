@@ -245,9 +245,13 @@ func TestVacatedTenant_RevokesSessionsAndBlockedOnSharedRoutes(t *testing.T) {
 	tenantSvc := &vacateTenantSvcStub{}
 
 	h := &Handlers{Deps: Deps{
-		JWTSecret:      jwtSecret,
-		Auth:           authSvc,
-		Tenants:        tenantSvc,
+		JWTSecret: jwtSecret,
+		Auth:      authSvc,
+		Tenants:   tenantSvc,
+		PropertyStore: &scopeTestPropertyStore{
+			props:  map[uuid.UUID]*domain.Property{propID: {ID: propID}},
+			owners: map[uuid.UUID]map[uuid.UUID]bool{propID: {ownerID: true}},
+		},
 		TenantStore:    tenantRepo,
 		AuthUserRepo:   userRepo,
 		AuthTenantRepo: tenantRepo,

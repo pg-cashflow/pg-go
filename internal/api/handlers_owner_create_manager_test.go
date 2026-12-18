@@ -48,9 +48,10 @@ func TestOwnerCreateManager_PhoneNormalization(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	jwtSecret := "test-secret-key-with-sufficient-length-32"
 	propID := uuid.New()
+	ownerID := uuid.New()
 
 	ownerToken, err := issueTestToken(jwtSecret, &domain.User{
-		ID:         uuid.New(),
+		ID:         ownerID,
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
 	})
@@ -129,6 +130,10 @@ func TestOwnerCreateManager_PhoneNormalization(t *testing.T) {
 			h := &Handlers{Deps: Deps{
 				JWTSecret: jwtSecret,
 				UserStore: store,
+				PropertyStore: &scopeTestPropertyStore{
+					props:  map[uuid.UUID]*domain.Property{propID: {ID: propID}},
+					owners: map[uuid.UUID]map[uuid.UUID]bool{propID: {ownerID: true}},
+				},
 			}}
 
 			// Mount route with owner auth
@@ -197,9 +202,10 @@ func TestOwnerCreateManager_CapabilityGrantFailure(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	jwtSecret := "test-secret-key-with-sufficient-length-32"
 	propID := uuid.New()
+	ownerID := uuid.New()
 
 	ownerToken, err := issueTestToken(jwtSecret, &domain.User{
-		ID:         uuid.New(),
+		ID:         ownerID,
 		Role:       domain.RoleOwner,
 		PropertyID: &propID,
 	})
