@@ -1022,6 +1022,10 @@ func (r *KYCRepo) expireStaleVerifications(
 				return nil
 			}
 
+			if _, err := tx.Exec(ctx, `DELETE FROM kyc_identity_hash_candidates WHERE verification_id = $1`, item.id); err != nil {
+				return fmt.Errorf("delete candidate hashes on expire %s: %w", item.id, err)
+			}
+
 			detail := fmt.Sprintf("verification_id=%s", item.id)
 			if err := r.appendAuditLogTx(ctx, tx, item.tenantID, "system_reaper", auditAction, detail, now); err != nil {
 				return fmt.Errorf("append %s audit log: %w", auditAction, err)
