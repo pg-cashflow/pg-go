@@ -420,12 +420,33 @@ func (r *UserRepo) mergeUserIdentity(
 	type beginner interface {
 		Begin(context.Context) (pgx.Tx, error)
 	}
+	type txBeginner interface {
+		BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+	}
 	var tx pgx.Tx
 	commitTx := false
 	if existingTx, ok := TxFromContext(ctx); ok {
 		tx = existingTx
 	} else if t, ok := r.db.(pgx.Tx); ok {
 		tx = t
+	} else if sourceUserID != uuid.Nil && sourceUserID != targetUserID {
+		if tb, ok := r.db.(txBeginner); ok {
+			tx, err = tb.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable})
+			if err != nil {
+				return nil, fmt.Errorf("begin serializable merge identity tx: %w", err)
+			}
+			defer tx.Rollback(ctx)
+			commitTx = true
+		} else if b, ok := r.db.(beginner); ok {
+			tx, err = b.Begin(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("begin merge identity tx: %w", err)
+			}
+			defer tx.Rollback(ctx)
+			commitTx = true
+		} else {
+			return nil, fmt.Errorf("merge user identity requires pool or tx")
+		}
 	} else if b, ok := r.db.(beginner); ok {
 		tx, err = b.Begin(ctx)
 		if err != nil {
@@ -592,20 +613,50 @@ func lockAndVerifyShellSourceUserTx(ctx context.Context, tx pgx.Tx, targetUserID
 				WHERE user_id = $1 AND status = 'active'
 				  AND NOT (firebase_project_id = $2 AND firebase_uid = $3)
 			)
+			OR EXISTS (SELECT 1 FROM property_owners WHERE user_id = $1)
 			OR ($4 <> '' AND EXISTS (SELECT 1 FROM properties WHERE owner_phone = $4))
 			OR ($5 <> '' AND EXISTS (SELECT 1 FROM properties WHERE LOWER(owner_email) = LOWER($5)))
 			OR ($4 <> '' AND EXISTS (SELECT 1 FROM tenants WHERE phone = $4))
 			OR EXISTS (SELECT 1 FROM manager_capabilities WHERE user_id = $1)
 			OR EXISTS (SELECT 1 FROM join_requests WHERE user_id = $1)
+			OR EXISTS (SELECT 1 FROM join_idempotency WHERE user_id = $1)
+			OR EXISTS (SELECT 1 FROM room_waitlist_entries WHERE user_id = $1)
 			OR EXISTS (SELECT 1 FROM slot_invites WHERE consumed_by_user_id = $1 OR created_by_user_id = $1)
+			OR EXISTS (SELECT 1 FROM capital_transactions WHERE owner_user_id = $1)
+			OR EXISTS (SELECT 1 FROM payout_records WHERE owner_user_id = $1 OR marked_by = $1)
+			OR EXISTS (SELECT 1 FROM manager_reimbursements WHERE manager_user_id = $1 OR recorded_by = $1)
+			OR EXISTS (SELECT 1 FROM manager_advances WHERE manager_user_id = $1)
 			OR EXISTS (SELECT 1 FROM payments WHERE recorded_by = $1)
-			OR EXISTS (SELECT 1 FROM payment_proof_reports WHERE reported_by = $1 OR reviewed_by = $1)
-			OR EXISTS (SELECT 1 FROM expenses WHERE created_by = $1)
+			OR EXISTS (SELECT 1 FROM payment_reports WHERE reported_by = $1 OR reviewed_by = $1)
+			OR EXISTS (SELECT 1 FROM expenses WHERE created_by = $1 OR voided_by = $1)
 			OR EXISTS (SELECT 1 FROM expense_payments WHERE payer_user_id = $1)
-			OR EXISTS (SELECT 1 FROM owner_payout_accounts WHERE owner_user_id = $1)
 			OR EXISTS (SELECT 1 FROM payout_batches WHERE created_by = $1 OR approved_by = $1)
-			OR EXISTS (SELECT 1 FROM complaints WHERE created_by = $1)
-			OR EXISTS (SELECT 1 FROM user_mfa_totp WHERE user_id = $1 AND enabled = true)
+			OR EXISTS (SELECT 1 FROM payout_payees WHERE verified_by = $1)
+			OR EXISTS (SELECT 1 FROM payout_approval_snapshots WHERE approved_by = $1)
+			OR EXISTS (SELECT 1 FROM approval_requests WHERE requested_by = $1 OR decided_by = $1)
+			OR EXISTS (SELECT 1 FROM refund_approval_requests WHERE requested_by = $1 OR rejected_by = $1)
+			OR EXISTS (SELECT 1 FROM gateway_refunds WHERE initiated_by = $1)
+			OR EXISTS (SELECT 1 FROM gateway_settlements WHERE resolved_by = $1)
+			OR EXISTS (SELECT 1 FROM bank_transactions WHERE matched_by = $1)
+			OR EXISTS (SELECT 1 FROM unmatched_gateway_receipts WHERE resolved_by = $1)
+			OR EXISTS (SELECT 1 FROM financial_corrections WHERE corrected_by = $1)
+			OR EXISTS (SELECT 1 FROM kyc_verification WHERE reviewed_by = $1)
+			OR EXISTS (SELECT 1 FROM tenant_departures WHERE cash_disbursed_by = $1)
+			OR EXISTS (SELECT 1 FROM inspections WHERE inspector_user_id = $1)
+			OR EXISTS (SELECT 1 FROM inspection_items WHERE resolved_by = $1)
+			OR EXISTS (SELECT 1 FROM vendor_inspections WHERE inspector_user_id = $1)
+			OR EXISTS (SELECT 1 FROM violations WHERE created_by = $1)
+			OR EXISTS (SELECT 1 FROM hazards WHERE resolved_by = $1)
+			OR EXISTS (SELECT 1 FROM meter_readings WHERE recorded_by = $1)
+			OR EXISTS (SELECT 1 FROM attendance_records WHERE recorded_by = $1)
+			OR EXISTS (SELECT 1 FROM wage_calculations WHERE finalized_by = $1)
+			OR EXISTS (SELECT 1 FROM platform_payout_reconciliation_cases WHERE maker_id = $1 OR checker_id = $1)
+			OR EXISTS (SELECT 1 FROM payment_commands WHERE last_requeued_by = $1 OR last_reconciled_by = $1)
+			OR EXISTS (SELECT 1 FROM user_mfa_totp WHERE user_id = $1)
+			OR EXISTS (SELECT 1 FROM user_mfa_recovery_codes WHERE user_id = $1)
+			OR EXISTS (SELECT 1 FROM session_mfa_elevations WHERE user_id = $1)
+			OR EXISTS (SELECT 1 FROM user_mfa_bootstrap_tokens WHERE user_id = $1 OR issuer_user_id = $1 OR approver_user_id = $1)
+			OR EXISTS (SELECT 1 FROM mfa_bootstrap_state WHERE target_user_id = $1)
 		)`, sourceUserID, projectID, firebaseUID, strings.TrimSpace(srcPhone.String), strings.TrimSpace(srcEmail.String)).Scan(&hasAssociations)
 	if err != nil {
 		return fmt.Errorf("check source shell eligibility: %w", err)

@@ -159,13 +159,21 @@ func TestAtomicAuditRepoHooks_And_MergeOwnership(t *testing.T) {
 		}
 	})
 
-	t.Run("LinkUserIdentityAtomic and MergeUserIdentityAtomic reject nil auditTxFn", func(t *testing.T) {
+	t.Run("LinkUserIdentityAtomic, MergeUserIdentityAtomic, StoreRefreshTokenWithAuditHook, and RotateTokenWithAuditHookTx reject nil auditTxFn", func(t *testing.T) {
 		repo := NewUserRepo(&atomicTestTx{})
 		if _, err := repo.LinkUserIdentityAtomic(ctx, userA, "proj", "uid", "firebase", "link", nil); err == nil {
 			t.Fatal("expected error when LinkUserIdentityAtomic called with nil auditTxFn")
 		}
 		if _, err := repo.MergeUserIdentityAtomic(ctx, userA, userB, "proj", "uid", "firebase", nil); err == nil {
 			t.Fatal("expected error when MergeUserIdentityAtomic called with nil auditTxFn")
+		}
+		rtRepo := NewRefreshTokenRepo(&atomicTestTx{})
+		rt := &domain.RefreshToken{UserID: userA, FamilyID: uuid.New(), TokenHash: "h", ExpiresAt: time.Now().Add(time.Hour)}
+		if _, err := rtRepo.StoreRefreshTokenWithAuditHook(ctx, rt, AuthAuditEvent{EventType: "auth.login"}, nil); err == nil {
+			t.Fatal("expected error when StoreRefreshTokenWithAuditHook called with nil auditTxFn")
+		}
+		if _, _, err := rtRepo.RotateTokenWithAuditHookTx(ctx, "old", rt, &AuthAuditEvent{EventType: "auth.refresh"}, nil, nil); err == nil {
+			t.Fatal("expected error when RotateTokenWithAuditHookTx called with nil auditTxFn")
 		}
 	})
 

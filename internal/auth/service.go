@@ -179,8 +179,6 @@ func (s *Service) ValidateAtomicAuditDependencies() error {
 }
 
 type auditedRefreshRepo interface {
-	StoreRefreshTokenWithAudit(ctx context.Context, rt *domain.RefreshToken, ev postgres.AuthAuditEvent) error
-	RotateTokenWithAuditTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *postgres.AuthAuditEvent) (*domain.RefreshToken, error)
 	RevokeFamilyWithAudit(ctx context.Context, familyID uuid.UUID, ev postgres.AuthAuditEvent) error
 	RevokeFamilyByUserWithAudit(ctx context.Context, userID, familyID uuid.UUID, ev postgres.AuthAuditEvent) error
 	RevokeAllExceptFamilyWithAudit(ctx context.Context, userID, exceptFamilyID uuid.UUID, ev postgres.AuthAuditEvent) ([]uuid.UUID, error)
@@ -812,8 +810,8 @@ func (s *Service) linkIdentity(ctx context.Context, userID uuid.UUID, ident Fire
 		}
 		return err
 	}
-	if _, nested := postgres.TxFromContext(ctx); !nested {
-		postgres.RunPostCommitSafe(onCommit)
+	if onCommit != nil {
+		return fmt.Errorf("%w: external transaction lacks PostCommitQueue", ErrAtomicAuditUnavailable)
 	}
 	return nil
 }
@@ -890,8 +888,8 @@ func (s *Service) LinkIdentity(ctx context.Context, userID uuid.UUID, idToken st
 		}
 		return err
 	}
-	if _, nested := postgres.TxFromContext(ctx); !nested {
-		postgres.RunPostCommitSafe(onCommit)
+	if onCommit != nil {
+		return fmt.Errorf("%w: external transaction lacks PostCommitQueue", ErrAtomicAuditUnavailable)
 	}
 	return nil
 }
@@ -958,8 +956,8 @@ func (s *Service) MergeIdentity(ctx context.Context, currentUserID uuid.UUID, cu
 		}
 		return err
 	}
-	if _, nested := postgres.TxFromContext(ctx); !nested {
-		postgres.RunPostCommitSafe(onCommit)
+	if onCommit != nil {
+		return fmt.Errorf("%w: external transaction lacks PostCommitQueue", ErrAtomicAuditUnavailable)
 	}
 	return nil
 }
@@ -981,6 +979,13 @@ func (s *Service) IssueSessionWithClient(ctx context.Context, user *domain.User,
 	if user.IsDisabled() {
 		return "", "", ErrAccessRevoked
 	}
+	if s.refreshRepo == nil || s.atomicAudit == nil {
+		return "", "", ErrAtomicAuditUnavailable
+	}
+	hooked, ok := s.refreshRepo.(auditedHookRefreshRepo)
+	if !ok {
+		return "", "", ErrAtomicAuditUnavailable
+	}
 	familyID := uuid.New()
 	if IsPrivilegedRole(user.Role) {
 		accessToken, err = IssueRestrictedPreMFAAccessToken(s.jwtSecret, user, &familyID)
@@ -991,9 +996,6 @@ func (s *Service) IssueSessionWithClient(ctx context.Context, user *domain.User,
 		return "", "", fmt.Errorf("issue access token: %w", err)
 	}
 	setCachedUserIdentity(user)
-	if s.refreshRepo == nil {
-		return accessToken, "", nil
-	}
 
 	plaintext, hash, err := GenerateRefreshToken()
 	if err != nil {
@@ -1024,13 +1026,6 @@ func (s *Service) IssueSessionWithClient(ctx context.Context, user *domain.User,
 		LastUsedAt:      now,
 		CreatedAt:       now,
 	}
-	if s.atomicAudit == nil {
-		return "", "", ErrAtomicAuditUnavailable
-	}
-	hooked, ok := s.refreshRepo.(auditedHookRefreshRepo)
-	if !ok {
-		return "", "", ErrAtomicAuditUnavailable
-	}
 	ev := postgres.AuthAuditEvent{
 		EventType:           "auth.login",
 		Outcome:             "success",
@@ -1048,8 +1043,8 @@ func (s *Service) IssueSessionWithClient(ctx context.Context, user *domain.User,
 	if err != nil {
 		return "", "", fmt.Errorf("store refresh token with audit: %w", err)
 	}
-	if _, nested := postgres.TxFromContext(ctx); !nested {
-		postgres.RunPostCommitSafe(onCommit)
+	if onCommit != nil {
+		return "", "", fmt.Errorf("%w: external transaction lacks PostCommitQueue", ErrAtomicAuditUnavailable)
 	}
 	return accessToken, plaintext, nil
 }
@@ -1221,10 +1216,8 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 	rotatedRT, onCommit, err = hooked.RotateTokenWithAuditHookTx(ctx, oldHash, newRT, successEv, replayEv, func(txCtx context.Context, tx pgx.Tx, auditEv postgres.AuthAuditEvent) (func(), error) {
 		return s.atomicAudit.RecordInTx(txCtx, tx, auditEv)
 	})
-	if err == nil {
-		if _, nested := postgres.TxFromContext(ctx); !nested {
-			postgres.RunPostCommitSafe(onCommit)
-		}
+	if err == nil && onCommit != nil {
+		return "", "", nil, fmt.Errorf("%w: external transaction lacks PostCommitQueue", ErrAtomicAuditUnavailable)
 	}
 	if err != nil {
 		if errors.Is(err, domain.ErrRefreshTokenNotFound) {

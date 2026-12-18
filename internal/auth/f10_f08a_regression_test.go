@@ -20,6 +20,19 @@ func TestF10_MandatoryAtomicAudit_FailClosed(t *testing.T) {
 	ctx := context.Background()
 	user := &domain.User{ID: uuid.New(), Role: domain.RoleOwner, TokenVersion: 1}
 
+	t.Run("IssueSessionWithClient fails closed when refreshRepo is nil without minting access token", func(t *testing.T) {
+		svc := NewService(nil, newStubF1UserRepo(), nil, nil, nil, "otp-secret-32-chars-minimum-len", "jwt-secret-32-chars-minimum-len")
+		svc.SetAtomicAudit(&stubAtomicAudit{})
+
+		acc, ref, err := svc.IssueSessionWithClient(ctx, user, "ua", "127.0.0.1")
+		if !errors.Is(err, ErrAtomicAuditUnavailable) {
+			t.Fatalf("want ErrAtomicAuditUnavailable, got %v", err)
+		}
+		if acc != "" || ref != "" {
+			t.Fatalf("expected empty tokens when refreshRepo is nil, got acc=%q ref=%q", acc, ref)
+		}
+	})
+
 	t.Run("IssueSessionWithClient fails closed when atomicAudit is nil", func(t *testing.T) {
 		svc := NewService(nil, newStubF1UserRepo(), nil, nil, nil, "otp-secret-32-chars-minimum-len", "jwt-secret-32-chars-minimum-len")
 		svc.SetRefreshTokenRepo(newMemoryRefreshTokenRepo())
@@ -143,6 +156,114 @@ func TestF08A_MergeIdentity_ShellTransferAndRejection(t *testing.T) {
 		svc, _ := newSetup(false, postgres.ErrIdentityAlreadyLinked)
 		if err := svc.MergeIdentity(ctx, targetID, "primary-tok", "secondary-tok"); !errors.Is(err, ErrIdentityAlreadyLinked) {
 			t.Fatalf("expected ErrIdentityAlreadyLinked when repo rejects ineligible source, got %v", err)
+		}
+	})
+}
+
+type f09ExternalTxRefreshRepo struct {
+	*memoryRefreshTokenRepo
+	onCommit func()
+}
+
+func (r *f09ExternalTxRefreshRepo) StoreRefreshTokenWithAuditHook(_ context.Context, _ *domain.RefreshToken, _ postgres.AuthAuditEvent, _ func(context.Context, pgx.Tx, postgres.AuthAuditEvent) (func(), error)) (func(), error) {
+	return r.onCommit, nil
+}
+
+func (r *f09ExternalTxRefreshRepo) RotateTokenWithAuditHookTx(_ context.Context, _ string, newRT *domain.RefreshToken, _, _ *postgres.AuthAuditEvent, _ func(context.Context, pgx.Tx, postgres.AuthAuditEvent) (func(), error)) (*domain.RefreshToken, func(), error) {
+	return newRT, r.onCommit, nil
+}
+
+type f09ExternalTxUserRepo struct {
+	*stubF1UserRepo
+	onCommit func()
+}
+
+func (r *f09ExternalTxUserRepo) LinkUserIdentityAtomic(_ context.Context, _ uuid.UUID, _, _, _, _ string, _ func(context.Context, pgx.Tx) (func(), error)) (func(), error) {
+	return r.onCommit, nil
+}
+
+func (r *f09ExternalTxUserRepo) MergeUserIdentityAtomic(_ context.Context, _, _ uuid.UUID, _, _, _ string, _ func(context.Context, pgx.Tx) (func(), error)) (func(), error) {
+	return r.onCommit, nil
+}
+
+func TestF09_ServiceFailsClosedOnUnownedExternalTxCallback(t *testing.T) {
+	ctx := context.Background()
+	uid := uuid.New()
+	now := time.Now()
+
+	t.Run("IssueSessionWithClient and RotateRefreshTokenWithClient fail closed when repo returns pending onCommit", func(t *testing.T) {
+		called := false
+		memRT := newMemoryRefreshTokenRepo()
+		rtRepo := &f09ExternalTxRefreshRepo{
+			memoryRefreshTokenRepo: memRT,
+			onCommit:               func() { called = true },
+		}
+		userRepo := newStubF1UserRepo()
+		user := &domain.User{ID: uid, Role: domain.RoleOwner, TokenVersion: 1}
+		userRepo.byID[uid] = user
+
+		// Seed a refresh token for RotateRefreshTokenWithClient preflight lookup.
+		plainTok := "f09-test-refresh-token"
+		_ = memRT.StoreRefreshToken(ctx, &domain.RefreshToken{
+			ID:        uuid.New(),
+			UserID:    uid,
+			FamilyID:  uuid.New(),
+			TokenHash: HashRefreshToken(plainTok),
+			ExpiresAt: now.Add(time.Hour),
+		})
+
+		svc := NewService(nil, userRepo, nil, nil, nil, "otp-secret-32-chars-minimum-len", "jwt-secret-32-chars-minimum-len")
+		svc.SetAtomicAudit(&stubAtomicAudit{})
+		svc.SetRefreshTokenRepo(rtRepo)
+
+		if _, _, err := svc.IssueSessionWithClient(ctx, user, "ua", "127.0.0.1"); !errors.Is(err, ErrAtomicAuditUnavailable) {
+			t.Fatalf("IssueSessionWithClient: want ErrAtomicAuditUnavailable, got %v", err)
+		}
+		if called {
+			t.Fatal("F-09 violation: IssueSessionWithClient executed unowned onCommit")
+		}
+
+		if _, _, _, err := svc.RotateRefreshTokenWithClient(ctx, plainTok, "ua", "127.0.0.1"); !errors.Is(err, ErrAtomicAuditUnavailable) {
+			t.Fatalf("RotateRefreshTokenWithClient: want ErrAtomicAuditUnavailable, got %v", err)
+		}
+		if called {
+			t.Fatal("F-09 violation: RotateRefreshTokenWithClient executed unowned onCommit")
+		}
+	})
+
+	t.Run("LinkIdentity and MergeIdentity fail closed when repo returns pending onCommit", func(t *testing.T) {
+		called := false
+		base := newStubF1UserRepo()
+		u := &domain.User{ID: uid, Role: domain.RoleOwner, TokenVersion: 1}
+		base.byID[uid] = u
+		base.byFirebaseUID["primary-uid"] = u
+
+		repo := &f09ExternalTxUserRepo{
+			stubF1UserRepo: base,
+			onCommit:       func() { called = true },
+		}
+		fb := &stubFixesFirebaseVerifier{
+			identities: map[string]FirebaseIdentity{
+				"primary-tok":   {UID: "primary-uid", AuthTime: now, ProjectID: "proj"},
+				"secondary-tok": {UID: "secondary-uid", AuthTime: now, ProjectID: "proj"},
+			},
+		}
+		svc := NewService(nil, repo, nil, nil, nil, "otp-secret-32-chars-minimum-len", "jwt-secret-32-chars-minimum-len")
+		svc.SetFirebaseVerifier(fb)
+		svc.SetAtomicAudit(&stubAtomicAudit{})
+
+		if err := svc.LinkIdentity(ctx, uid, "secondary-tok"); !errors.Is(err, ErrAtomicAuditUnavailable) {
+			t.Fatalf("LinkIdentity: want ErrAtomicAuditUnavailable, got %v", err)
+		}
+		if called {
+			t.Fatal("F-09 violation: LinkIdentity executed unowned onCommit")
+		}
+
+		if err := svc.MergeIdentity(ctx, uid, "primary-tok", "secondary-tok"); !errors.Is(err, ErrAtomicAuditUnavailable) {
+			t.Fatalf("MergeIdentity: want ErrAtomicAuditUnavailable, got %v", err)
+		}
+		if called {
+			t.Fatal("F-09 violation: MergeIdentity executed unowned onCommit")
 		}
 	})
 }

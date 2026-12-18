@@ -260,23 +260,30 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 	// Seeded object-level isolation checks under Owner A's legitimate propA context
 	// targeting seeded propB resources (must return exact 403 or 404, never 500 or 2xx).
 	seededOwnerForeignCases := []struct {
-		method string
-		path   string
-		body   string
+		method     string
+		path       string
+		body       string
+		wantStatus int
 	}{
-		{http.MethodPost, "/api/owner/tenants/" + tenantBID.String() + "/vacate", "{}"},
-		{http.MethodPost, "/api/owner/tenants/" + tenantBID.String() + "/attach-phone", `{"phone":"+919111111111"}`},
-		{http.MethodPost, "/api/owner/tenants/" + tenantBID.String() + "/prorate", `{"rent_amount":500000}`},
-		{http.MethodGet, "/api/owner/tenants/" + tenantBID.String() + "/id-photo", ""},
-		{http.MethodPost, "/api/owner/dues/" + dueB.ID.String() + "/match", `{"amount":1000}`},
-		{http.MethodPost, "/api/owner/dues/" + dueB.ID.String() + "/mark-cash-paid", `{"amount":1000}`},
-		{http.MethodPost, "/api/owner/dues/" + dueB.ID.String() + "/pay", `{}`},
-		{http.MethodGet, "/api/owner/kyc/" + kycBID.String() + "/document", ""},
-		{http.MethodPost, "/api/owner/kyc/" + kycBID.String() + "/approve", `{}`},
+		{http.MethodPost, "/api/owner/tenants/" + tenantBID.String() + "/vacate", "{}", 0},
+		{http.MethodPost, "/api/owner/tenants/" + tenantBID.String() + "/attach-phone", `{"phone":"+919111111111"}`, 0},
+		{http.MethodPost, "/api/owner/tenants/" + tenantBID.String() + "/prorate", `{"rent_amount":500000}`, 0},
+		{http.MethodGet, "/api/owner/tenants/" + tenantBID.String() + "/id-photo", "", 0},
+		{http.MethodPost, "/api/owner/dues/" + dueB.ID.String() + "/match", `{"amount":1000}`, 0},
+		{http.MethodPost, "/api/owner/dues/" + dueB.ID.String() + "/mark-cash-paid", `{"amount":1000}`, 0},
+		{http.MethodPost, "/api/owner/dues/" + dueB.ID.String() + "/pay", `{}`, 0},
+		{http.MethodGet, "/api/owner/kyc/" + kycBID.String() + "/document", "", http.StatusNotFound},
+		{http.MethodPost, "/api/owner/kyc/" + kycBID.String() + "/approve", `{}`, http.StatusNotFound},
 	}
 	for _, tc := range seededOwnerForeignCases {
 		t.Run("seeded_owner_foreign "+tc.method+" "+tc.path, func(t *testing.T) {
 			w := doReq(tc.method, tc.path, tokOwnerA, propA.String(), tc.body)
+			if tc.wantStatus != 0 {
+				if w.Code != tc.wantStatus {
+					t.Fatalf("expected exact %d for foreign resource under propA, got %d body=%s", tc.wantStatus, w.Code, w.Body.String())
+				}
+				return
+			}
 			if w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
 				t.Fatalf("expected 403/404 for foreign resource under propA, got %d body=%s", w.Code, w.Body.String())
 			}

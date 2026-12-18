@@ -41,13 +41,8 @@ func (r *RefreshTokenRepo) StoreRefreshToken(ctx context.Context, rt *domain.Ref
 	return r.storeRefreshToken(ctx, r.db, rt)
 }
 
-func (r *RefreshTokenRepo) StoreRefreshTokenWithAudit(ctx context.Context, rt *domain.RefreshToken, ev AuthAuditEvent) error {
-	_, err := r.StoreRefreshTokenWithAuditHook(ctx, rt, ev, nil)
-	return err
-}
-
-// StoreRefreshTokenWithAuditHook atomically stores rt and persists ev via auditTxFn (or
-// directly via AuthAuditRepo when auditTxFn is nil) inside the same PostgreSQL transaction.
+// StoreRefreshTokenWithAuditHook atomically stores rt and persists ev via mandatory auditTxFn
+// inside the same PostgreSQL transaction.
 // When executing inside an external pgx.Tx without a PostCommitQueue, the post-commit
 // callback is returned to the caller instead of being executed prematurely.
 func (r *RefreshTokenRepo) StoreRefreshTokenWithAuditHook(
@@ -56,23 +51,23 @@ func (r *RefreshTokenRepo) StoreRefreshTokenWithAuditHook(
 	ev AuthAuditEvent,
 	auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) (func(), error),
 ) (func(), error) {
+	if auditTxFn == nil {
+		return nil, fmt.Errorf("store refresh token: atomic audit hook is required")
+	}
 	var pendingOnCommit func()
 	if err := ExecuteInTx(ctx, r.db, func(tx pgx.Tx) error {
 		if err := r.storeRefreshToken(ctx, tx, rt); err != nil {
 			return err
 		}
 		ev.SessionFamilyID = &rt.FamilyID
-		if auditTxFn != nil {
-			onCommit, aerr := auditTxFn(ctx, tx, ev)
-			if aerr != nil {
-				return aerr
-			}
-			if !AddPostCommit(ctx, tx, onCommit) {
-				pendingOnCommit = onCommit
-			}
-			return nil
+		onCommit, aerr := auditTxFn(ctx, tx, ev)
+		if aerr != nil {
+			return aerr
 		}
-		return NewAuthAuditRepo(tx).Record(ctx, ev)
+		if !AddPostCommit(ctx, tx, onCommit) {
+			pendingOnCommit = onCommit
+		}
+		return nil
 	}); err != nil {
 		return nil, err
 	}
@@ -280,16 +275,7 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 	return rt, err
 }
 
-// RotateTokenWithAuditTx atomically rotates the refresh token and persists the
-// corresponding audit event in the same transaction. On replay detection, the
-// family revocation always commits; the replay audit event is attempted inside a
-// SAVEPOINT so an audit write failure never prevents revoking a compromised family.
-func (r *RefreshTokenRepo) RotateTokenWithAuditTx(ctx context.Context, oldHash string, newRT *domain.RefreshToken, successEv, replayEv *AuthAuditEvent) (*domain.RefreshToken, error) {
-	rt, _, err := r.rotateTokenTx(ctx, oldHash, newRT, successEv, replayEv, nil)
-	return rt, err
-}
-
-// RotateTokenWithAuditHookTx is like RotateTokenWithAuditTx but delegates the mandatory
+// RotateTokenWithAuditHookTx atomically rotates the refresh token and delegates mandatory
 // success audit persistence to auditTxFn (allowing savepoint + prepared-spool fallback).
 // When executing inside an external pgx.Tx without a PostCommitQueue, the post-commit
 // callback is returned to the caller instead of being executed prematurely.
@@ -300,6 +286,9 @@ func (r *RefreshTokenRepo) RotateTokenWithAuditHookTx(
 	successEv, replayEv *AuthAuditEvent,
 	auditTxFn func(ctx context.Context, tx pgx.Tx, ev AuthAuditEvent) (func(), error),
 ) (*domain.RefreshToken, func(), error) {
+	if auditTxFn == nil {
+		return nil, nil, fmt.Errorf("rotate refresh token: atomic audit hook is required")
+	}
 	return r.rotateTokenTx(ctx, oldHash, newRT, successEv, replayEv, auditTxFn)
 }
 
@@ -522,14 +511,13 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 		ev.ActorID = &newRT.UserID
 		ev.SubjectUserID = &newRT.UserID
 		ev.SessionFamilyID = &newRT.FamilyID
-		if auditTxFn != nil {
-			var aerr error
-			onCommit, aerr = auditTxFn(ctx, tx, ev)
-			if aerr != nil {
-				return nil, nil, fmt.Errorf("record refresh audit event: %w", aerr)
-			}
-		} else if err := NewAuthAuditRepo(tx).Record(ctx, ev); err != nil {
-			return nil, nil, fmt.Errorf("record refresh audit event: %w", err)
+		if auditTxFn == nil {
+			return nil, nil, fmt.Errorf("rotate refresh token: atomic audit hook is required")
+		}
+		var aerr error
+		onCommit, aerr = auditTxFn(ctx, tx, ev)
+		if aerr != nil {
+			return nil, nil, fmt.Errorf("record refresh audit event: %w", aerr)
 		}
 	}
 
