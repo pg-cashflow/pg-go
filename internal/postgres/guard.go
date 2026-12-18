@@ -11,24 +11,26 @@ import (
 // RoleInfo captures PostgreSQL security attributes for a connected role.
 type RoleInfo struct {
 	RoleName         string
+	SessionUser      string
 	IsSuperuser      bool
 	BypassRLS        bool
 	IsTableOwner     bool
 	HasAppRoleMember bool
 }
 
-// QueryRoleInfo inspects the connection role, superuser status, bypassrls status,
+// QueryRoleInfo inspects the connection role, session user, superuser status, bypassrls status,
 // whether the role owns any tables in the public schema, and whether session_user has membership in pgapp_app.
 func QueryRoleInfo(ctx context.Context, pool *pgxpool.Pool) (RoleInfo, error) {
 	var info RoleInfo
 	query := `
-		SELECT r.rolname, r.rolsuper, r.rolbypassrls,
+		SELECT r.rolname, session_user, r.rolsuper, r.rolbypassrls,
 		       EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tableowner = current_user),
 		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'MEMBER') FROM pg_roles WHERE rolname = 'pgapp_app'), false)
 		FROM pg_roles r
 		WHERE r.rolname = current_user`
 	err := pool.QueryRow(ctx, query).Scan(
 		&info.RoleName,
+		&info.SessionUser,
 		&info.IsSuperuser,
 		&info.BypassRLS,
 		&info.IsTableOwner,
@@ -67,6 +69,9 @@ func ValidateStartupRoles(ctx context.Context, maintPool, appPool *pgxpool.Pool,
 // ValidateMaintBootstrapRoleInfo checks that a RoleInfo and privileged-membership flag
 // satisfy the strict pgapp_maint boundary required by cmd/mfa-bootstrap.
 func ValidateMaintBootstrapRoleInfo(info RoleInfo, hasUnauthorizedRoleMember bool) error {
+	if info.SessionUser != "pgapp_maint" {
+		return fmt.Errorf("mfa-bootstrap requires session_user 'pgapp_maint', got %q", info.SessionUser)
+	}
 	if info.RoleName != "pgapp_maint" {
 		return fmt.Errorf("mfa-bootstrap requires current_user 'pgapp_maint', got %q", info.RoleName)
 	}

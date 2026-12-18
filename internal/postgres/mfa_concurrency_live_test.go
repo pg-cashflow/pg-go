@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"net/url"
 	"os"
 	"sync"
 	"testing"
@@ -62,7 +61,7 @@ func TestLiveMFA_RLSElevation_And_ConcurrentReplayProtection(t *testing.T) {
 	// 1. Concurrent atomic bootstrap consumption + pending TOTP persistence across two replicas: exactly 1 succeeds.
 	bootHash := "live-boot-hash-" + uuid.NewString()
 	// Ensure pgapp_maint is used for admin bootstrap issuance (C2-AUTH-01-E-DB).
-	maintPool := openLiveMaintPool(t, ctx, poolA, testDBURL)
+	maintPool := openLiveMaintPool(t, ctx)
 	if err := NewMFARepo(maintPool).CreateAdminBootstrapToken(ctx, BootstrapTokenInput{
 		UserID:      userID,
 		TargetRole:  "owner",
@@ -171,46 +170,46 @@ func TestLiveMFA_RLSElevation_And_ConcurrentReplayProtection(t *testing.T) {
 	}
 }
 
-func openLiveMaintPool(t *testing.T, ctx context.Context, adminPool *pgxpool.Pool, testDBURL string) *pgxpool.Pool {
+func openLiveMaintPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	if explicit := os.Getenv("TEST_MAINT_DATABASE_URL"); explicit != "" {
-		p, err := NewPool(ctx, explicit)
-		if err != nil {
-			t.Fatalf("connect TEST_MAINT_DATABASE_URL: %v", err)
+	explicit := os.Getenv("TEST_MAINT_DATABASE_URL")
+	if explicit == "" {
+		if os.Getenv("REQUIRE_DB") == "1" {
+			t.Fatalf("REQUIRE_DB=1 but TEST_MAINT_DATABASE_URL is missing or empty")
 		}
-		t.Cleanup(func() { p.Close() })
-		return p
+		t.Skip("TEST_MAINT_DATABASE_URL not set, skipping live pgapp_maint test")
 	}
-	// On disposable local test DB, ensure pgapp_maint can log in for this test.
-	maintPass := "pgapp_maint_live_test_pw"
-	if _, err := adminPool.Exec(ctx, `ALTER ROLE pgapp_maint WITH LOGIN PASSWORD 'pgapp_maint_live_test_pw'`); err != nil {
-		t.Fatalf("configure pgapp_maint login on test db: %v", err)
-	}
-	u, err := url.Parse(testDBURL)
+	p, err := NewPool(ctx, explicit)
 	if err != nil {
-		t.Fatalf("parse TEST_DATABASE_URL: %v", err)
-	}
-	u.User = url.UserPassword("pgapp_maint", maintPass)
-	p, err := NewPool(ctx, u.String())
-	if err != nil {
-		t.Fatalf("connect as pgapp_maint: %v", err)
+		t.Fatalf("connect TEST_MAINT_DATABASE_URL: %v", err)
 	}
 	t.Cleanup(func() { p.Close() })
+	if err := ValidateMaintBootstrapRole(ctx, p); err != nil {
+		t.Fatalf("TEST_MAINT_DATABASE_URL failed ValidateMaintBootstrapRole: %v", err)
+	}
 	return p
 }
 
-// TestLiveMFA_MaintCLI_PermissionsAndRLS verifies C2-AUTH-01-E-DB, C2-AUTH-01-E-SECRET revocation/audit,
-// and single-active-token concurrency under the real pgapp_maint role on PostgreSQL 17.
+// TestLiveMFA_MaintCLI_PermissionsAndRLS verifies C2-AUTH-01-E-DB, C2-AUTH-01-E-DB-01/03,
+// C2-AUTH-01-E-SECRET revocation/audit, C2-AUTH-01-AUDIT-01 typed identities, and single-active-token
+// concurrency under the real pgapp_maint role on PostgreSQL 17.
 func TestLiveMFA_MaintCLI_PermissionsAndRLS(t *testing.T) {
 	adminPool, _ := setupLiveTestPool(t, 30*time.Second)
-	testDBURL := testutil.RequireDB(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	maintPool := openLiveMaintPool(t, ctx, adminPool, testDBURL)
-	if err := ValidateMaintBootstrapRole(ctx, maintPool); err != nil {
-		t.Fatalf("ValidateMaintBootstrapRole failed for pgapp_maint: %v", err)
+	maintPool := openLiveMaintPool(t, ctx)
+
+	// Verify C2-AUTH-01-E-DB-01: pgapp_auth_writer has narrow SELECT (disabled_at) on public.users.
+	var hasDisabledAtPriv bool
+	if err := adminPool.QueryRow(ctx, `
+		SELECT has_column_privilege('pgapp_auth_writer', 'public.users', 'disabled_at', 'SELECT')
+	`).Scan(&hasDisabledAtPriv); err != nil {
+		t.Fatalf("check has_column_privilege: %v", err)
+	}
+	if !hasDisabledAtPriv {
+		t.Fatalf("expected pgapp_auth_writer to have SELECT (disabled_at) on public.users")
 	}
 
 	propID := uuid.New()
@@ -290,6 +289,23 @@ func TestLiveMFA_MaintCLI_PermissionsAndRLS(t *testing.T) {
 		t.Fatalf("RecordBootstrapDeliveryAudit failed: %v", err)
 	}
 
+	// Verify typed admin issuer/approver columns (C2-AUTH-01-AUDIT-01).
+	var gotIssuerUID, gotApproverUID *uuid.UUID
+	var gotIssuerFB, gotApproverFB *string
+	if err := adminPool.QueryRow(ctx, `
+		SELECT issuer_user_id, issuer_firebase_uid, approver_user_id, approver_firebase_uid
+		FROM user_mfa_bootstrap_tokens
+		WHERE id = $1
+	`, tokID).Scan(&gotIssuerUID, &gotIssuerFB, &gotApproverUID, &gotApproverFB); err != nil {
+		t.Fatalf("inspect admin typed issuer columns: %v", err)
+	}
+	if gotIssuerUID == nil || *gotIssuerUID != ops1ID || gotIssuerFB == nil || *gotIssuerFB != "fb-ops-1" {
+		t.Fatalf("unexpected admin issuer columns: user_id=%v fb=%v", gotIssuerUID, gotIssuerFB)
+	}
+	if gotApproverUID == nil || *gotApproverUID != ops2ID || gotApproverFB == nil || *gotApproverFB != "fb-ops-2" {
+		t.Fatalf("unexpected admin approver columns: user_id=%v fb=%v", gotApproverUID, gotApproverFB)
+	}
+
 	// 4. Concurrent manager bootstrap reissuance leaves exactly 1 active unrevoked token.
 	appRepoA := NewMFARepo(adminPool)
 	appRepoB := NewMFARepo(adminPool)
@@ -319,5 +335,19 @@ func TestLiveMFA_MaintCLI_PermissionsAndRLS(t *testing.T) {
 	}
 	if activeMgrTokens != 1 {
 		t.Fatalf("expected exactly 1 active manager bootstrap token after concurrent reissuance, got %d", activeMgrTokens)
+	}
+
+	// Verify typed manager issuer columns (C2-AUTH-01-AUDIT-01): issuer_user_id set, issuer_firebase_uid NULL.
+	var mgrIssuerUID *uuid.UUID
+	var mgrIssuerFB *string
+	if err := adminPool.QueryRow(ctx, `
+		SELECT issuer_user_id, issuer_firebase_uid
+		FROM user_mfa_bootstrap_tokens
+		WHERE user_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL
+	`, mgrID).Scan(&mgrIssuerUID, &mgrIssuerFB); err != nil {
+		t.Fatalf("inspect manager typed issuer columns: %v", err)
+	}
+	if mgrIssuerUID == nil || *mgrIssuerUID != ownerID || mgrIssuerFB != nil {
+		t.Fatalf("unexpected manager issuer columns: user_id=%v fb=%v", mgrIssuerUID, mgrIssuerFB)
 	}
 }

@@ -258,6 +258,7 @@ func TestValidateWorkerRoleConfig(t *testing.T) {
 func TestValidateMaintBootstrapRoleInfo(t *testing.T) {
 	valid := RoleInfo{
 		RoleName:     "pgapp_maint",
+		SessionUser:  "pgapp_maint",
 		IsSuperuser:  false,
 		BypassRLS:    false,
 		IsTableOwner: false,
@@ -274,28 +275,33 @@ func TestValidateMaintBootstrapRoleInfo(t *testing.T) {
 		wantSub   string
 	}{
 		{
+			name:    "rejects mismatched session_user (SET ROLE)",
+			info:    RoleInfo{RoleName: "pgapp_maint", SessionUser: "neondb_owner"},
+			wantSub: "session_user",
+		},
+		{
 			name:    "rejects neondb_owner",
-			info:    RoleInfo{RoleName: "neondb_owner", BypassRLS: true},
-			wantSub: "pgapp_maint",
+			info:    RoleInfo{RoleName: "neondb_owner", SessionUser: "neondb_owner", BypassRLS: true},
+			wantSub: "session_user",
 		},
 		{
 			name:    "rejects pgapp_app",
-			info:    RoleInfo{RoleName: "pgapp_app"},
-			wantSub: "pgapp_maint",
+			info:    RoleInfo{RoleName: "pgapp_app", SessionUser: "pgapp_app"},
+			wantSub: "session_user",
 		},
 		{
 			name:    "rejects superuser",
-			info:    RoleInfo{RoleName: "pgapp_maint", IsSuperuser: true},
+			info:    RoleInfo{RoleName: "pgapp_maint", SessionUser: "pgapp_maint", IsSuperuser: true},
 			wantSub: "superuser",
 		},
 		{
 			name:    "rejects bypassrls",
-			info:    RoleInfo{RoleName: "pgapp_maint", BypassRLS: true},
+			info:    RoleInfo{RoleName: "pgapp_maint", SessionUser: "pgapp_maint", BypassRLS: true},
 			wantSub: "BYPASSRLS",
 		},
 		{
 			name:    "rejects table owner",
-			info:    RoleInfo{RoleName: "pgapp_maint", IsTableOwner: true},
+			info:    RoleInfo{RoleName: "pgapp_maint", SessionUser: "pgapp_maint", IsTableOwner: true},
 			wantSub: "own tables",
 		},
 		{

@@ -110,6 +110,10 @@ func deliverSecretFile(path, token string) error {
 	return nil
 }
 
+// ErrDeliveryAuditFailed indicates the bootstrap token was delivered to the recipient
+// (and must NOT be revoked), but recording the delivery audit event failed.
+var ErrDeliveryAuditFailed = errors.New("delivery succeeded but audit persistence failed")
+
 // deliverWithRevocation executes secure token delivery and revokes + audits the DB record if delivery fails.
 func deliverWithRevocation(
 	ctx context.Context,
@@ -125,7 +129,13 @@ func deliverWithRevocation(
 	if err == nil {
 		auditCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		_ = store.RecordBootstrapDeliveryAudit(auditCtx, tokenID, string(method), "success", "not_applicable")
+		if auditErr := store.RecordBootstrapDeliveryAudit(auditCtx, tokenID, string(method), "success", "not_applicable"); auditErr != nil {
+			if alertOut != nil {
+				alertOut("CRITICAL: Bootstrap token delivered successfully.\nCRITICAL: Delivery audit persistence failed (%v).\nCRITICAL: Token remains active until consumption or expiry (issuance_id=%s).\nACTION: Reconcile audit records. Do not reissue automatically.\n",
+					auditErr, tokenID)
+			}
+			return fmt.Errorf("%w: %v", ErrDeliveryAuditFailed, auditErr)
+		}
 		return nil
 	}
 
@@ -142,7 +152,9 @@ func deliverWithRevocation(
 	}
 	auditCtx, auditCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer auditCancel()
-	_ = store.RecordBootstrapDeliveryAudit(auditCtx, tokenID, string(method), "failure", revOutcome)
+	if auditErr := store.RecordBootstrapDeliveryAudit(auditCtx, tokenID, string(method), "failure", revOutcome); auditErr != nil && alertOut != nil {
+		alertOut("CRITICAL: Delivery failure audit persistence failed for issuance_id=%s (%v)\n", tokenID, auditErr)
+	}
 	return fmt.Errorf("secure delivery failed (token revoked=%v): %w", revErr == nil && revoked, err)
 }
 

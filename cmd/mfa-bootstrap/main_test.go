@@ -127,6 +127,7 @@ type stubTokenStore struct {
 	revokedIDs   []uuid.UUID
 	revokeResult bool
 	revokeErr    error
+	auditErr     error
 	audits       []struct {
 		tokenID  uuid.UUID
 		method   string
@@ -152,7 +153,7 @@ func (s *stubTokenStore) RecordBootstrapDeliveryAudit(_ context.Context, tokenID
 		outcome:  deliveryOutcome,
 		revState: revocationOutcome,
 	})
-	return nil
+	return s.auditErr
 }
 
 func TestResolveDeliveryMethod(t *testing.T) {
@@ -291,4 +292,74 @@ func TestDeliverWithRevocation_Crisis(t *testing.T) {
 			t.Fatalf("unexpected audit record: %+v", store.audits)
 		}
 	})
+
+	t.Run("does not revoke delivered token when audit persistence fails", func(t *testing.T) {
+		store := &stubTokenStore{auditErr: errors.New("audit write timeout")}
+		var alerts []string
+		err := deliverWithRevocation(
+			context.Background(),
+			store,
+			tokenID,
+			deliveryFile,
+			"ok.tok",
+			plain,
+			func(deliveryMethod, string, string) error {
+				return nil
+			},
+			func(format string, args ...any) {
+				alerts = append(alerts, format)
+			},
+		)
+		if !errors.Is(err, ErrDeliveryAuditFailed) {
+			t.Fatalf("expected ErrDeliveryAuditFailed, got: %v", err)
+		}
+		if len(store.revokedIDs) != 0 {
+			t.Fatalf("must NOT revoke delivered token on audit failure, got revocations: %+v", store.revokedIDs)
+		}
+		if len(alerts) != 1 {
+			t.Fatalf("expected 1 critical alert on audit failure, got %d", len(alerts))
+		}
+	})
+
+	t.Run("alerts when both delivery and delivery-failure audit fail", func(t *testing.T) {
+		store := &stubTokenStore{revokeResult: true, auditErr: errors.New("audit write timeout")}
+		var alerts []string
+		err := deliverWithRevocation(
+			context.Background(),
+			store,
+			tokenID,
+			deliveryFile,
+			"bad.tok",
+			plain,
+			func(deliveryMethod, string, string) error {
+				return errors.New("disk full")
+			},
+			func(format string, args ...any) {
+				alerts = append(alerts, format)
+			},
+		)
+		if err == nil || errors.Is(err, ErrDeliveryAuditFailed) {
+			t.Fatalf("expected delivery error, got: %v", err)
+		}
+		if len(store.revokedIDs) != 1 {
+			t.Fatalf("expected revocation on delivery failure")
+		}
+		if len(alerts) != 1 {
+			t.Fatalf("expected 1 critical alert for failed audit persistence, got %d", len(alerts))
+		}
+	})
+}
+
+func TestRequireExplicitMaintDBURL(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://user:pass@localhost:5432/pg_app")
+	t.Setenv("DATABASE_MAINT_URL", "")
+	if _, err := requireExplicitMaintDBURL(); err == nil {
+		t.Fatalf("expected empty DATABASE_MAINT_URL to fail even when DATABASE_URL is set")
+	}
+
+	t.Setenv("DATABASE_MAINT_URL", "postgres://pgapp_maint:pass@localhost:5432/pg_maint")
+	got, err := requireExplicitMaintDBURL()
+	if err != nil || got != "postgres://pgapp_maint:pass@localhost:5432/pg_maint" {
+		t.Fatalf("unexpected result: got=%q err=%v", got, err)
+	}
 }

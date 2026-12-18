@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -152,6 +153,14 @@ func readStdinLines(r io.Reader, count int) ([]string, error) {
 	return lines, nil
 }
 
+func requireExplicitMaintDBURL() (string, error) {
+	raw, ok := os.LookupEnv("DATABASE_MAINT_URL")
+	if !ok || strings.TrimSpace(raw) == "" {
+		return "", errors.New("DATABASE_MAINT_URL is required (fallback to DATABASE_URL is prohibited)")
+	}
+	return strings.TrimSpace(raw), nil
+}
+
 func main() {
 	userIDStr := flag.String("target-user", "", "Target privileged user UUID")
 	targetRoleFlag := flag.String("target-role", "", "Expected target role (owner or platform_ops)")
@@ -205,10 +214,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	dbURL := strings.TrimSpace(cfg.DatabaseMaintURL)
-	if dbURL == "" {
-		fmt.Fprintln(os.Stderr, "mfa-bootstrap: DATABASE_MAINT_URL is required (fallback to DATABASE_URL is prohibited)")
-		os.Exit(1)
+	dbURL, err := requireExplicitMaintDBURL()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mfa-bootstrap: %v\n", err)
+		os.Exit(2)
 	}
 	pool, err := postgres.NewPool(ctx, dbURL)
 	if err != nil {
@@ -284,11 +293,32 @@ func main() {
 		fmt.Fprintf(os.Stderr, "mfa-bootstrap: persist token failed: %v\n", err)
 		os.Exit(1)
 	}
-	if err := deliverWithRevocation(ctx, mfaRepo, tokenID, method, outPath, plain, defaultDeliverToken, func(format string, args ...any) {
+	deliveryErr := deliverWithRevocation(ctx, mfaRepo, tokenID, method, outPath, plain, defaultDeliverToken, func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, format, args...)
-	}); err != nil {
-		fmt.Fprintf(os.Stderr, "mfa-bootstrap: %v\n", err)
-		os.Exit(1)
+	})
+	auditRecorded := true
+	exitCode := 0
+	if deliveryErr != nil {
+		if errors.Is(deliveryErr, ErrDeliveryAuditFailed) {
+			auditRecorded = false
+			exitCode = 3
+		} else {
+			fmt.Fprintf(os.Stderr, "mfa-bootstrap: %v\n", deliveryErr)
+			os.Exit(1)
+		}
 	}
-	fmt.Printf("issuance_id=%s user_id=%s role=%s issuer_uid=%s expires_at=%s delivery=%s\n", tokenID, uid, roleStr, issuer.UID, exp.Format(time.RFC3339), method)
+	meta, _ := json.Marshal(map[string]any{
+		"issuance_id":     tokenID.String(),
+		"user_id":         uid.String(),
+		"role":            roleStr,
+		"issuer_uid":      issuer.UID,
+		"delivery_method": string(method),
+		"delivery_status": "delivered",
+		"audit_recorded":  auditRecorded,
+		"expires_at":      exp.Format(time.RFC3339),
+	})
+	fmt.Println(string(meta))
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
 }
