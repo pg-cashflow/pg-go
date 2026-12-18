@@ -1804,6 +1804,9 @@ func (r *KYCRepo) ApproveManualReviewTx(
 					return fmt.Errorf("kyc: invalid derived majority_date %q: %w", ocrPayload.MajorityDate, err)
 				}
 				md := time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, time.UTC)
+				if md.After(now.AddDate(18, 0, 0)) {
+					return fmt.Errorf("kyc: derived majority_date %q implies future birth date", ocrPayload.MajorityDate)
+				}
 				majorityDate = &md
 			}
 		}

@@ -1060,7 +1060,9 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 		var majorityDate *time.Time
 		var identityHash string
 		if isDedupable {
-			majorityDate, _ = domain.MajorityDateFromDOB(canonicalDOB)
+			if dobParsed, dobErr := time.Parse("2006-01-02", canonicalDOB); dobErr == nil && !dobParsed.After(time.Now().UTC()) {
+				majorityDate, _ = domain.MajorityDateFromDOB(canonicalDOB)
+			}
 			normName := domain.NormalizeName(doc.Name)
 			identityHash = domain.ComputeIdentityHash(s.cfg.IdentitySecret, normName, canonicalDOB, doc.Gender, doc.MaskedUID)
 		}
@@ -1068,9 +1070,7 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 		// ADR-005 INVARIANT: All verification methods (including DigiLocker) require
 		// explicit manual owner review. Route every successful DigiLocker retrieval to
 		// pending_manual_review with provider evidence attached; never auto-verify.
-		_ = isDedupable
-		_ = majorityDate
-		ocrJSON, _ := json.Marshal(map[string]any{
+		ocrMap := map[string]any{
 			"document_type":     "aadhaar",
 			"source":            "digilocker",
 			"name":              doc.Name,
@@ -1080,7 +1080,11 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 			"name_mismatch":     nameMismatch,
 			"name_match_score":  nameCmp.Score,
 			"name_match_reason": nameCmp.Reason,
-		})
+		}
+		if majorityDate != nil {
+			ocrMap["majority_date"] = majorityDate.Format("2006-01-02")
+		}
+		ocrJSON, _ := json.Marshal(ocrMap)
 		return s.repo.SubmitManualReviewTx(ctx, v.ID, doc.MaskedUID, identityHash, string(ocrJSON), "", doc.PhotoBytes, "image/jpeg", actor, "aadhaar")
 	}
 
