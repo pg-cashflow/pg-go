@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sync"
 	"testing"
@@ -47,8 +48,8 @@ func TestLiveMFA_RLSElevation_And_ConcurrentReplayProtection(t *testing.T) {
 	}()
 
 	_, err = poolA.Exec(ctx, `
-		INSERT INTO users (id, phone, email, role, property_id)
-		VALUES ($1, $2, $3, 'owner', $4)
+		INSERT INTO users (id, phone, email, role, property_id, firebase_uid)
+		VALUES ($1, $2, $3, 'owner', $4, 'uid-admin-cli')
 	`, userID, "+919900011122", "mfa-owner-"+userID.String()[:8]+"@example.com", propID)
 	if err != nil {
 		t.Fatalf("seed user: %v", err)
@@ -260,26 +261,68 @@ func TestLiveMFA_MaintCLI_PermissionsAndRLS(t *testing.T) {
 	if err != nil || role != "owner" || pID == nil || *pID != propID {
 		t.Fatalf("LookupBootstrapTarget failed: role=%q prop=%v err=%v", role, pID, err)
 	}
-	admID, admEmail, admRole, active, err := maintRepo.LookupAdminByFirebaseUID(ctx, "fb-ops-1")
+	// Active legacy identity (no user_identities row) succeeds.
+	admID, admEmail, admRole, active, err := maintRepo.LookupAdminByFirebaseUID(ctx, "proj-1", "fb-ops-1")
 	if err != nil || admID != ops1ID || admEmail != "ops1@example.com" || admRole != "platform_ops" || !active {
-		t.Fatalf("LookupAdminByFirebaseUID failed: id=%s email=%q role=%q active=%v err=%v", admID, admEmail, admRole, active, err)
+		t.Fatalf("LookupAdminByFirebaseUID legacy failed: id=%s email=%q role=%q active=%v err=%v", admID, admEmail, admRole, active, err)
+	}
+
+	// Active secondary identity in user_identities succeeds for matching project, rejects wrong project.
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO user_identities (user_id, firebase_project_id, firebase_uid, status, link_method)
+		VALUES ($1, 'proj-1', 'fb-ops-1-google', 'active', 'firebase_link')
+	`, ops1ID); err != nil {
+		t.Fatalf("seed secondary identity: %v", err)
+	}
+	secID, _, _, secActive, err := maintRepo.LookupAdminByFirebaseUID(ctx, "proj-1", "fb-ops-1-google")
+	if err != nil || secID != ops1ID || !secActive {
+		t.Fatalf("LookupAdminByFirebaseUID secondary failed: id=%s active=%v err=%v", secID, secActive, err)
+	}
+	if _, _, _, _, err := maintRepo.LookupAdminByFirebaseUID(ctx, "proj-wrong", "fb-ops-1-google"); !errors.Is(err, ErrAdminIdentityNotFound) {
+		t.Fatalf("expected ErrAdminIdentityNotFound for wrong firebase project, got: %v", err)
+	}
+
+	// Revoked identity in user_identities MUST NOT fall back to legacy users.firebase_uid.
+	if _, err := adminPool.Exec(ctx, `
+		INSERT INTO user_identities (user_id, firebase_project_id, firebase_uid, status, link_method)
+		VALUES ($1, 'proj-1', 'fb-owner-1', 'revoked', 'signup')
+	`, ownerID); err != nil {
+		t.Fatalf("seed revoked identity: %v", err)
+	}
+	if _, _, _, _, err := maintRepo.LookupAdminByFirebaseUID(ctx, "proj-1", "fb-owner-1"); !errors.Is(err, ErrAdminIdentityNotFound) {
+		t.Fatalf("expected revoked identity to return ErrAdminIdentityNotFound without legacy fallback, got: %v", err)
 	}
 
 	// 3. Create + revoke + audit (crisis simulation) as pgapp_maint.
 	appUID := "fb-ops-2"
 	appEmail := "ops2@example.com"
 	tokID, err := maintRepo.CreateAdminBootstrapTokenWithID(ctx, BootstrapTokenInput{
-		UserID:        ops1ID,
-		TargetRole:    "platform_ops",
-		TokenHash:     "ops-hash-" + uuid.NewString(),
-		IssuerUID:     "fb-ops-1",
-		IssuerEmail:   "ops1@example.com",
-		ApproverUID:   &appUID,
-		ApproverEmail: &appEmail,
-		ExpiresAt:     time.Now().UTC().Add(15 * time.Minute),
+		UserID:            ops1ID,
+		TargetRole:        "platform_ops",
+		TokenHash:         "ops-hash-" + uuid.NewString(),
+		FirebaseProjectID: "proj-1",
+		IssuerUID:         "fb-ops-1-google",
+		IssuerEmail:       "ops1@example.com",
+		ApproverUID:       &appUID,
+		ApproverEmail:     &appEmail,
+		ExpiresAt:         time.Now().UTC().Add(15 * time.Minute),
 	})
 	if err != nil {
 		t.Fatalf("CreateAdminBootstrapTokenWithID failed: %v", err)
+	}
+	// Initial owner bootstrap must reject when an active owner already exists.
+	if _, err := maintRepo.CreateAdminBootstrapTokenWithID(ctx, BootstrapTokenInput{
+		UserID:                     ownerID,
+		TargetRole:                 "owner",
+		PropertyID:                 &propID,
+		TokenHash:                  "init-owner-hash-" + uuid.NewString(),
+		FirebaseProjectID:          "proj-1",
+		IssuerUID:                  "fb-unregistered-init",
+		IssuerEmail:                "init@example.com",
+		ExpiresAt:                  time.Now().UTC().Add(15 * time.Minute),
+		AllowInitialOwnerBootstrap: true,
+	}); err == nil {
+		t.Fatalf("expected initial-owner bootstrap to fail when active owner exists")
 	}
 	revoked, err := maintRepo.RevokeAdminBootstrapToken(ctx, tokID, "delivery_failed")
 	if err != nil || !revoked {
@@ -299,7 +342,7 @@ func TestLiveMFA_MaintCLI_PermissionsAndRLS(t *testing.T) {
 	`, tokID).Scan(&gotIssuerUID, &gotIssuerFB, &gotApproverUID, &gotApproverFB); err != nil {
 		t.Fatalf("inspect admin typed issuer columns: %v", err)
 	}
-	if gotIssuerUID == nil || *gotIssuerUID != ops1ID || gotIssuerFB == nil || *gotIssuerFB != "fb-ops-1" {
+	if gotIssuerUID == nil || *gotIssuerUID != ops1ID || gotIssuerFB == nil || *gotIssuerFB != "fb-ops-1-google" {
 		t.Fatalf("unexpected admin issuer columns: user_id=%v fb=%v", gotIssuerUID, gotIssuerFB)
 	}
 	if gotApproverUID == nil || *gotApproverUID != ops2ID || gotApproverFB == nil || *gotApproverFB != "fb-ops-2" {

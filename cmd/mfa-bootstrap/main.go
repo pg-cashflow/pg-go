@@ -31,10 +31,13 @@ type adminLookup interface {
 	LookupActiveAdminByUID(ctx context.Context, uid string) (userID uuid.UUID, email string, role domain.Role, active bool, err error)
 }
 
-type pgAdminLookup struct{ repo *postgres.MFARepo }
+type pgAdminLookup struct {
+	repo      *postgres.MFARepo
+	projectID string
+}
 
 func (l pgAdminLookup) LookupActiveAdminByUID(ctx context.Context, uid string) (uuid.UUID, string, domain.Role, bool, error) {
-	id, email, roleStr, active, err := l.repo.LookupAdminByFirebaseUID(ctx, uid)
+	id, email, roleStr, active, err := l.repo.LookupAdminByFirebaseUID(ctx, l.projectID, uid)
 	if err != nil {
 		return uuid.Nil, "", "", false, err
 	}
@@ -58,8 +61,12 @@ func verifyAdminIdentity(
 	idToken string,
 	allowlist map[string]bool,
 	requirePlatformOps bool,
+	allowInitialOwnerBootstrap bool,
 	now time.Time,
 ) (auth.FirebaseIdentity, error) {
+	if admins == nil {
+		return auth.FirebaseIdentity{}, errors.New("admin lookup is required")
+	}
 	if strings.TrimSpace(idToken) == "" {
 		return auth.FirebaseIdentity{}, errors.New("empty firebase id token")
 	}
@@ -81,26 +88,25 @@ func verifyAdminIdentity(
 		return auth.FirebaseIdentity{}, fmt.Errorf("email %q is not in MFA_BOOTSTRAP_ADMIN_EMAILS", email)
 	}
 
-	if admins != nil {
-		_, dbEmail, dbRole, active, err := admins.LookupActiveAdminByUID(ctx, ident.UID)
-		if err != nil {
-			if requirePlatformOps {
-				return auth.FirebaseIdentity{}, fmt.Errorf("registered platform_ops account required for uid %s", ident.UID)
-			}
-			// Initial owner bootstrap may use allowlisted admin before platform_ops exists.
-			return ident, nil
+	_, dbEmail, dbRole, active, err := admins.LookupActiveAdminByUID(ctx, ident.UID)
+	if err != nil {
+		if !errors.Is(err, postgres.ErrAdminIdentityNotFound) {
+			return auth.FirebaseIdentity{}, fmt.Errorf("administrator database lookup failed: %w", err)
 		}
-		if !active {
-			return auth.FirebaseIdentity{}, errors.New("administrator account is disabled")
+		if requirePlatformOps || !allowInitialOwnerBootstrap {
+			return auth.FirebaseIdentity{}, fmt.Errorf("registered administrator account required for uid %s", ident.UID)
 		}
-		if dbEmail != "" && !strings.EqualFold(dbEmail, email) {
-			return auth.FirebaseIdentity{}, errors.New("token email does not match registered administrator email")
-		}
-		if requirePlatformOps && dbRole != domain.RolePlatformOps {
-			return auth.FirebaseIdentity{}, fmt.Errorf("account role %q is not platform_ops", dbRole)
-		}
-	} else if requirePlatformOps {
-		return auth.FirebaseIdentity{}, errors.New("admin lookup required for platform_ops approval")
+		// Explicitly authorized initial-owner bootstrap (atomic one-time eligibility enforced by DB).
+		return ident, nil
+	}
+	if !active {
+		return auth.FirebaseIdentity{}, errors.New("administrator account is disabled")
+	}
+	if dbEmail != "" && !strings.EqualFold(dbEmail, email) {
+		return auth.FirebaseIdentity{}, errors.New("token email does not match registered administrator email")
+	}
+	if requirePlatformOps && dbRole != domain.RolePlatformOps {
+		return auth.FirebaseIdentity{}, fmt.Errorf("account role %q is not platform_ops", dbRole)
 	}
 	return ident, nil
 }
@@ -112,18 +118,22 @@ func validateTargetAndAuthorize(
 	admins adminLookup,
 	issuerToken, approverToken string,
 	allowlist map[string]bool,
+	allowInitialOwnerBootstrap bool,
 	now time.Time,
 ) (issuer auth.FirebaseIdentity, approver *auth.FirebaseIdentity, err error) {
 	if targetRole != domain.RoleOwner && targetRole != domain.RolePlatformOps {
 		return auth.FirebaseIdentity{}, nil, fmt.Errorf("CLI bootstrap is restricted to owner and platform_ops (got %q; managers must use owner API)", targetRole)
 	}
+	if allowInitialOwnerBootstrap && targetRole != domain.RoleOwner {
+		return auth.FirebaseIdentity{}, nil, fmt.Errorf("-allow-initial-owner-bootstrap is restricted to owner target role (got %q)", targetRole)
+	}
 	reqOps := targetRole == domain.RolePlatformOps
-	issuer, err = verifyAdminIdentity(ctx, verifier, admins, issuerToken, allowlist, reqOps, now)
+	issuer, err = verifyAdminIdentity(ctx, verifier, admins, issuerToken, allowlist, reqOps, allowInitialOwnerBootstrap && targetRole == domain.RoleOwner, now)
 	if err != nil {
 		return auth.FirebaseIdentity{}, nil, fmt.Errorf("issuer authorization failed: %w", err)
 	}
 	if targetRole == domain.RolePlatformOps {
-		appIdent, err := verifyAdminIdentity(ctx, verifier, admins, approverToken, allowlist, true, now)
+		appIdent, err := verifyAdminIdentity(ctx, verifier, admins, approverToken, allowlist, true, false, now)
 		if err != nil {
 			return auth.FirebaseIdentity{}, nil, fmt.Errorf("approver authorization failed: %w", err)
 		}
@@ -168,6 +178,7 @@ func main() {
 	approverStdin := flag.Bool("approver-id-token-stdin", false, "Read second-person approver Firebase ID token from stdin (required for platform_ops)")
 	outputFile := flag.String("output-file", "", "Write plaintext bootstrap token to a new owner-only file (mutually exclusive with -interactive)")
 	interactive := flag.Bool("interactive", false, "Display plaintext bootstrap token on the interactive terminal only (mutually exclusive with -output-file)")
+	allowInitialOwner := flag.Bool("allow-initial-owner-bootstrap", false, "Explicitly authorize one-time initial owner bootstrap for an unregistered allowlisted admin")
 	flag.Parse()
 
 	method, outPath, err := resolveDeliveryMethod(*outputFile, *interactive)
@@ -261,7 +272,7 @@ func main() {
 		approverTok = tokens[1]
 	}
 
-	issuer, approver, err := validateTargetAndAuthorize(ctx, targetRole, verifier, pgAdminLookup{repo: mfaRepo}, tokens[0], approverTok, allowlist, time.Now().UTC())
+	issuer, approver, err := validateTargetAndAuthorize(ctx, targetRole, verifier, pgAdminLookup{repo: mfaRepo, projectID: cfg.FirebaseProjectID}, tokens[0], approverTok, allowlist, *allowInitialOwner, time.Now().UTC())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mfa-bootstrap: %v\n", err)
 		os.Exit(1)
@@ -274,13 +285,15 @@ func main() {
 	}
 	exp := time.Now().UTC().Add(15 * time.Minute)
 	in := postgres.BootstrapTokenInput{
-		UserID:      uid,
-		TargetRole:  roleStr,
-		PropertyID:  propID,
-		TokenHash:   hash,
-		IssuerUID:   issuer.UID,
-		IssuerEmail: strings.ToLower(strings.TrimSpace(issuer.Email)),
-		ExpiresAt:   exp,
+		UserID:                     uid,
+		TargetRole:                 roleStr,
+		PropertyID:                 propID,
+		TokenHash:                  hash,
+		FirebaseProjectID:          cfg.FirebaseProjectID,
+		IssuerUID:                  issuer.UID,
+		IssuerEmail:                strings.ToLower(strings.TrimSpace(issuer.Email)),
+		ExpiresAt:                  exp,
+		AllowInitialOwnerBootstrap: *allowInitialOwner,
 	}
 	if approver != nil {
 		u := approver.UID

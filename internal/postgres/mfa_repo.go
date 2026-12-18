@@ -252,16 +252,21 @@ func (r *MFARepo) RevokeAllUserElevations(ctx context.Context, userID uuid.UUID)
 
 // BootstrapTokenInput captures authoritative identity metadata for CLI-issued bootstrap tokens.
 type BootstrapTokenInput struct {
-	UserID        uuid.UUID
-	TargetRole    string
-	PropertyID    *uuid.UUID
-	TokenHash     string
-	IssuerUID     string
-	IssuerEmail   string
-	ApproverUID   *string
-	ApproverEmail *string
-	ExpiresAt     time.Time
+	UserID                     uuid.UUID
+	TargetRole                 string
+	PropertyID                 *uuid.UUID
+	TokenHash                  string
+	FirebaseProjectID          string
+	IssuerUID                  string
+	IssuerEmail                string
+	ApproverUID                *string
+	ApproverEmail              *string
+	ExpiresAt                  time.Time
+	AllowInitialOwnerBootstrap bool
 }
+
+// ErrAdminIdentityNotFound indicates the Firebase identity has no active canonical or legacy admin mapping.
+var ErrAdminIdentityNotFound = errors.New("admin identity not found")
 
 // CreateAdminBootstrapToken stores an admin/CLI-issued bootstrap token via the SECURITY DEFINER DB function.
 func (r *MFARepo) CreateAdminBootstrapToken(ctx context.Context, in BootstrapTokenInput) error {
@@ -281,18 +286,21 @@ func (r *MFARepo) CreateAdminBootstrapTokenWithID(ctx context.Context, in Bootst
 	}
 	var tokenID uuid.UUID
 	err := r.pool.QueryRow(ctx, `
-		SELECT mfa_create_admin_bootstrap_token($1, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, in.UserID, in.TargetRole, in.PropertyID, in.TokenHash,
-		in.IssuerUID, in.IssuerEmail, approverUID, approverEmail, in.ExpiresAt).Scan(&tokenID)
+		SELECT mfa_create_admin_bootstrap_token($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	`, in.UserID, in.TargetRole, in.PropertyID, in.TokenHash, in.FirebaseProjectID,
+		in.IssuerUID, in.IssuerEmail, approverUID, approverEmail, in.ExpiresAt, in.AllowInitialOwnerBootstrap).Scan(&tokenID)
 	return tokenID, err
 }
 
-// LookupAdminByFirebaseUID resolves an administrator account by Firebase UID via the SECURITY DEFINER DB function.
-func (r *MFARepo) LookupAdminByFirebaseUID(ctx context.Context, uid string) (userID uuid.UUID, email, role string, active bool, err error) {
+// LookupAdminByFirebaseUID resolves an administrator account by Firebase project + UID via the SECURITY DEFINER DB function.
+func (r *MFARepo) LookupAdminByFirebaseUID(ctx context.Context, projectID, uid string) (userID uuid.UUID, email, role string, active bool, err error) {
 	err = r.pool.QueryRow(ctx, `
 		SELECT user_id, email, role, is_active
-		FROM mfa_lookup_admin_by_firebase_uid($1)
-	`, uid).Scan(&userID, &email, &role, &active)
+		FROM mfa_lookup_admin_by_firebase_uid($1, $2)
+	`, projectID, uid).Scan(&userID, &email, &role, &active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, "", "", false, ErrAdminIdentityNotFound
+	}
 	return userID, email, role, active, err
 }
 
