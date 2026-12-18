@@ -939,3 +939,145 @@ func TestSessionStillValid_RejectsRolePropertyTenantMismatchAndDisabled(t *testi
 		}
 	})
 }
+
+type sessionFamilyUserLookup struct {
+	*mockUserLookup
+}
+
+func (s *sessionFamilyUserLookup) IsFamilyActive(_ context.Context, _ uuid.UUID) (bool, error) {
+	return true, nil
+}
+
+type mockMFAElevationUserLookup struct {
+	*sessionFamilyUserLookup
+	elevated bool
+	mfaErr   error
+	called   bool
+}
+
+func (m *mockMFAElevationUserLookup) IsFamilyMFAElevated(_ context.Context, _, _ uuid.UUID) (bool, error) {
+	m.called = true
+	return m.elevated, m.mfaErr
+}
+
+func TestAuthoritativePrivilegedMFAElevationRevalidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const secret = "middleware-mfa-elevation-test-secret"
+
+	userID := uuid.New()
+	familyID := uuid.New()
+	ownerUser := &domain.User{
+		ID:           userID,
+		Phone:        "+919876543210",
+		Role:         domain.RoleOwner,
+		TokenVersion: 1,
+	}
+
+	token, err := IssuePrivilegedAccessToken(secret, ownerUser, &familyID)
+	if err != nil {
+		t.Fatalf("IssuePrivilegedAccessToken error: %v", err)
+	}
+
+	t.Run("elevated MFA session succeeds on authoritative request", func(t *testing.T) {
+		ResetTokenVersionCache()
+		ResetRevokedFamilyCache()
+		users := &mockMFAElevationUserLookup{
+			sessionFamilyUserLookup: &sessionFamilyUserLookup{mockUserLookup: &mockUserLookup{user: ownerUser}},
+			elevated:                true,
+		}
+		r := gin.New()
+		r.GET("/api/owner/sensitive", RequireAuthoritativeAuth(), RequireAuthenticatedRole(secret, users), func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/owner/sensitive", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("got %d, want 200 (body=%s)", w.Code, w.Body.String())
+		}
+		if !users.called {
+			t.Fatalf("expected IsFamilyMFAElevated to be called")
+		}
+	})
+
+	t.Run("expired or revoked MFA elevation returns 403 auth.mfa_required", func(t *testing.T) {
+		ResetTokenVersionCache()
+		ResetRevokedFamilyCache()
+		users := &mockMFAElevationUserLookup{
+			sessionFamilyUserLookup: &sessionFamilyUserLookup{mockUserLookup: &mockUserLookup{user: ownerUser}},
+			elevated:                false,
+		}
+		r := gin.New()
+		r.GET("/api/owner/sensitive", RequireAuthoritativeAuth(), RequireAuthenticatedRole(secret, users), func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/owner/sensitive", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("got %d, want 403 (body=%s)", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), string(apierr.CodeAuthMFARequired)) {
+			t.Fatalf("expected error code %s, got body=%s", apierr.CodeAuthMFARequired, w.Body.String())
+		}
+	})
+
+	t.Run("missing MFAElevationLookup fails closed with 403 auth.mfa_required", func(t *testing.T) {
+		ResetTokenVersionCache()
+		ResetRevokedFamilyCache()
+		users := &sessionFamilyUserLookup{mockUserLookup: &mockUserLookup{user: ownerUser}}
+		r := gin.New()
+		r.GET("/api/owner/sensitive", RequireAuthoritativeAuth(), RequireAuthenticatedRole(secret, users), func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/owner/sensitive", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("got %d, want 403 (body=%s)", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), string(apierr.CodeAuthMFARequired)) {
+			t.Fatalf("expected error code %s, got body=%s", apierr.CodeAuthMFARequired, w.Body.String())
+		}
+	})
+
+	t.Run("database error during MFA elevation check fails closed with 503", func(t *testing.T) {
+		ResetTokenVersionCache()
+		ResetRevokedFamilyCache()
+		users := &mockMFAElevationUserLookup{
+			sessionFamilyUserLookup: &sessionFamilyUserLookup{mockUserLookup: &mockUserLookup{user: ownerUser}},
+			mfaErr:                  errors.New("db timeout"),
+		}
+		r := gin.New()
+		r.GET("/api/owner/sensitive", RequireAuthoritativeAuth(), RequireAuthenticatedRole(secret, users), func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/owner/sensitive", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("got %d, want 503 (body=%s)", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("non-authoritative request preserves existing behavior without MFAElevationLookup", func(t *testing.T) {
+		ResetTokenVersionCache()
+		ResetRevokedFamilyCache()
+		users := &sessionFamilyUserLookup{mockUserLookup: &mockUserLookup{user: ownerUser}}
+		r := gin.New()
+		r.GET("/api/owner/list", RequireAuthenticatedRole(secret, users), func(c *gin.Context) {
+			c.Status(http.StatusOK)
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/owner/list", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("got %d, want 200 (body=%s)", w.Code, w.Body.String())
+		}
+	})
+}

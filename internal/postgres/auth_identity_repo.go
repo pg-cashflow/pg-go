@@ -127,3 +127,23 @@ func (r *AuthIdentityRepo) MergeUserIdentity(ctx context.Context, targetUserID, 
 func (r *AuthIdentityRepo) IsFamilyActive(ctx context.Context, familyID uuid.UUID) (bool, error) {
 	return r.identRepo.IsFamilyActive(ctx, familyID)
 }
+
+// IsFamilyMFAElevated satisfies auth.MFAElevationLookup on AuthIdentityRepo for
+// authoritative middleware checks under pgapp_app FORCE RLS.
+func (r *AuthIdentityRepo) IsFamilyMFAElevated(ctx context.Context, userID, familyID uuid.UUID) (bool, error) {
+	if r == nil || r.scopedDB == nil {
+		return false, fmt.Errorf("auth identity repo: nil scoped db")
+	}
+	scopedCtx := requestscope.WithUserID(ctx, userID)
+	var elevated bool
+	err := r.scopedDB.QueryRow(scopedCtx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM session_mfa_elevations
+			WHERE family_id = $1
+			  AND user_id = $2
+			  AND expires_at > NOW()
+		)
+	`, familyID, userID).Scan(&elevated)
+	return elevated, err
+}

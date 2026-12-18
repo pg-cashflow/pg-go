@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
@@ -313,6 +314,9 @@ func (c *Config) ValidateForRealDeployment() error {
 		if errMsg := validateAllowedAppIDs(c.FirebaseAllowedAppIDsRaw, c.FirebaseAllowedAppIDs, c.AppEnv); errMsg != "" {
 			errs = append(errs, errMsg)
 		}
+		if errMsg := validateAuthAuditSpoolPath(c.AuthAuditSpoolPath, c.AppEnv); errMsg != "" {
+			errs = append(errs, errMsg)
+		}
 	}
 
 	if len(errs) > 0 {
@@ -388,6 +392,33 @@ func validateAllowedAppIDs(raw string, parsed []string, appEnv string) string {
 			return fmt.Sprintf("FIREBASE_ALLOWED_APP_IDS must not contain duplicate App ID %q in %s", t, appEnv)
 		}
 		seen[t] = true
+	}
+	return ""
+}
+
+func validateAuthAuditSpoolPath(raw, appEnv string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return fmt.Sprintf("AUTH_AUDIT_SPOOL_PATH is required in %s (must be an absolute path on persistent storage)", appEnv)
+	}
+	cleaned := filepath.Clean(p)
+	slashPath := filepath.ToSlash(cleaned)
+	isAbs := filepath.IsAbs(cleaned) || strings.HasPrefix(slashPath, "/")
+	if !isAbs {
+		return fmt.Sprintf("AUTH_AUDIT_SPOOL_PATH must be an absolute path in %s (got %q)", appEnv, p)
+	}
+	ephemeralRoots := []string{"/tmp", "/var/tmp", "/dev/shm"}
+	if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
+		ephemeralRoots = append(ephemeralRoots, filepath.Clean(tmpDir))
+	}
+	for _, root := range ephemeralRoots {
+		rootSlash := strings.TrimRight(filepath.ToSlash(filepath.Clean(root)), "/")
+		if rootSlash == "" {
+			continue
+		}
+		if strings.EqualFold(slashPath, rootSlash) || strings.HasPrefix(strings.ToLower(slashPath), strings.ToLower(rootSlash)+"/") {
+			return fmt.Sprintf("AUTH_AUDIT_SPOOL_PATH must use persistent storage in %s and must not be under temporary/ephemeral directory %q", appEnv, root)
+		}
 	}
 	return ""
 }

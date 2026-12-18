@@ -161,6 +161,18 @@ func (s *Service) IssueManagerBootstrapToken(ctx context.Context, ownerID, owner
 	return plain, exp, nil
 }
 
+// recordMFAFailure persists a failed MFA attempt and fails closed on persistence errors.
+func (s *Service) recordMFAFailure(ctx context.Context, userID uuid.UUID) error {
+	lockedUntil, err := s.mfaRepo.RecordFailedTOTPAttempt(ctx, userID, mfaMaxFailedAttempts, mfaLockDuration)
+	if err != nil {
+		return fmt.Errorf("record failed mfa attempt: %w", err)
+	}
+	if lockedUntil != nil && lockedUntil.After(time.Now().UTC()) {
+		return ErrMFALocked
+	}
+	return ErrMFACodeInvalid
+}
+
 // ConfirmTOTPEnrollment verifies the initial TOTP code, enables TOTP, generates recovery codes,
 // elevates the current session family, and returns a privileged access token.
 func (s *Service) ConfirmTOTPEnrollment(ctx context.Context, user *domain.User, familyID *uuid.UUID, code string) (recoveryCodes []string, accessToken string, err error) {
@@ -190,8 +202,7 @@ func (s *Service) ConfirmTOTPEnrollment(ctx context.Context, user *domain.User, 
 	}
 	step, ok := VerifyTOTPCode(string(plainSecret), code, time.Now().UTC())
 	if !ok {
-		_, _ = s.mfaRepo.RecordFailedTOTPAttempt(ctx, user.ID, mfaMaxFailedAttempts, mfaLockDuration)
-		return nil, "", ErrMFACodeInvalid
+		return nil, "", s.recordMFAFailure(ctx, user.ID)
 	}
 
 	plainCodes, hashes, err := GenerateRecoveryCodes(mfaRecoveryCodeCount)
@@ -240,11 +251,7 @@ func (s *Service) VerifyTOTPAndElevate(ctx context.Context, user *domain.User, f
 	}
 	step, ok := VerifyTOTPCode(string(plainSecret), code, time.Now().UTC())
 	if !ok {
-		lockedUntil, _ := s.mfaRepo.RecordFailedTOTPAttempt(ctx, user.ID, mfaMaxFailedAttempts, mfaLockDuration)
-		if lockedUntil != nil && lockedUntil.After(time.Now().UTC()) {
-			return "", ErrMFALocked
-		}
-		return "", ErrMFACodeInvalid
+		return "", s.recordMFAFailure(ctx, user.ID)
 	}
 
 	consumed, err := s.mfaRepo.ConsumeTOTPStep(ctx, user.ID, step)
@@ -289,11 +296,7 @@ func (s *Service) VerifyRecoveryCodeAndElevate(ctx context.Context, user *domain
 		return "", fmt.Errorf("consume recovery code: %w", err)
 	}
 	if !consumed {
-		lockedUntil, _ := s.mfaRepo.RecordFailedTOTPAttempt(ctx, user.ID, mfaMaxFailedAttempts, mfaLockDuration)
-		if lockedUntil != nil && lockedUntil.After(time.Now().UTC()) {
-			return "", ErrMFALocked
-		}
-		return "", ErrMFACodeInvalid
+		return "", s.recordMFAFailure(ctx, user.ID)
 	}
 	if err := s.mfaRepo.ElevateSessionFamily(ctx, user.ID, *familyID, mfaElevationMethodCode, time.Now().UTC().Add(RefreshTokenTTL)); err != nil {
 		return "", fmt.Errorf("elevate session family: %w", err)

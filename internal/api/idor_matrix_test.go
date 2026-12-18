@@ -172,6 +172,9 @@ func TestIDORMatrix_CrossPropertyAndCrossTenant(t *testing.T) {
 		if body != "" {
 			req.Header.Set("Content-Type", "application/json")
 		}
+		if strings.Contains(path, "/finance/expenses/") && strings.HasSuffix(path, "/payments") {
+			req.Header.Set("Idempotency-Key", "idor-test-"+uuid.NewString())
+		}
 		if propHdr != "" {
 			req.Header.Set("X-Property-ID", propHdr)
 		}
@@ -298,6 +301,68 @@ func TestIDORMatrix_CrossPropertyAndCrossTenant(t *testing.T) {
 		}
 		if w := doReq(http.MethodGet, fmt.Sprintf("/api/tenant/dues/%s/pay", dueA1.ID), tokTenantA1, "", ""); w.Code != http.StatusOK {
 			t.Fatalf("Positive control Tenant A1 reading own due pay: want 200, got %d body=%s", w.Code, w.Body.String())
+		}
+
+		// A2 reading A1's due QR -> 404; B reading A1's due QR -> 404; A1 reading own -> 200
+		if w := doReq(http.MethodGet, fmt.Sprintf("/api/tenant/dues/%s/qr", dueA1.ID), tokTenantA2, "", ""); w.Code != http.StatusNotFound {
+			t.Fatalf("Tenant A2 reading Tenant A1 due qr: want 404, got %d", w.Code)
+		}
+		if w := doReq(http.MethodGet, fmt.Sprintf("/api/tenant/dues/%s/qr", dueA1.ID), tokTenantB, "", ""); w.Code != http.StatusNotFound {
+			t.Fatalf("Tenant B reading Tenant A1 due qr: want 404, got %d", w.Code)
+		}
+		if w := doReq(http.MethodGet, fmt.Sprintf("/api/tenant/dues/%s/qr", dueA1.ID), tokTenantA1, "", ""); w.Code != http.StatusOK {
+			t.Fatalf("Positive control Tenant A1 reading own due qr: want 200, got %d body=%s", w.Code, w.Body.String())
+		}
+
+		// A2/B posting pay on A1's due -> 404
+		if w := doReq(http.MethodPost, fmt.Sprintf("/api/tenant/dues/%s/pay", dueA1.ID), tokTenantA2, "", `{}`); w.Code != http.StatusNotFound {
+			t.Fatalf("Tenant A2 posting pay on Tenant A1 due: want 404, got %d", w.Code)
+		}
+		if w := doReq(http.MethodPost, fmt.Sprintf("/api/tenant/dues/%s/pay", dueA1.ID), tokTenantB, "", `{}`); w.Code != http.StatusNotFound {
+			t.Fatalf("Tenant B posting pay on Tenant A1 due: want 404, got %d", w.Code)
+		}
+	})
+
+	// 4. Additional Owner & Manager cross-property object-level IDOR controls
+	t.Run("Owner cross-property due QR, due pay, tenant notice, and property payment-mode are denied", func(t *testing.T) {
+		if w := doReq(http.MethodGet, "/api/owner/dues/"+dueB.ID.String()+"/qr", tokOwnerA, "", ""); w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
+			t.Fatalf("Owner A reading Due B QR: want 403/404, got %d body=%s", w.Code, w.Body.String())
+		}
+		if w := doReq(http.MethodGet, "/api/owner/dues/"+dueA1.ID.String()+"/qr", tokOwnerA, "", ""); w.Code != http.StatusOK {
+			t.Fatalf("Positive control Owner A reading Due A1 QR: want 200, got %d body=%s", w.Code, w.Body.String())
+		}
+
+		if w := doReq(http.MethodGet, "/api/owner/dues/"+dueB.ID.String()+"/pay", tokOwnerA, "", ""); w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
+			t.Fatalf("Owner A reading Due B pay: want 403/404, got %d body=%s", w.Code, w.Body.String())
+		}
+		if w := doReq(http.MethodGet, "/api/owner/dues/"+dueA1.ID.String()+"/pay", tokOwnerA, "", ""); w.Code != http.StatusOK {
+			t.Fatalf("Positive control Owner A reading Due A1 pay: want 200, got %d body=%s", w.Code, w.Body.String())
+		}
+
+		if w := doReq(http.MethodPost, "/api/owner/tenants/"+tenantBID.String()+"/notice", tokOwnerA, "", `{"notice_date":"2026-12-31"}`); w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
+			t.Fatalf("Owner A setting notice on Tenant B: want 403/404, got %d body=%s", w.Code, w.Body.String())
+		}
+		if got, _ := tenantStore.GetByID(context.Background(), tenantBID); got.Status != domain.TenantStatusActive {
+			t.Fatalf("Tenant B status mutated by Owner A notice: got %s", got.Status)
+		}
+
+		if w := doReq(http.MethodPatch, "/api/owner/properties/"+propB.String()+"/payment-mode", tokOwnerA, "", `{"payment_mode":"upi_only"}`); w.Code != http.StatusForbidden && w.Code != http.StatusNotFound {
+			t.Fatalf("Owner A updating Property B payment-mode: want 403/404, got %d body=%s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("Owner and Manager cross-property expense void and payment are denied", func(t *testing.T) {
+		if w := doReq(http.MethodPost, "/api/owner/finance/expenses/"+expB.String()+"/void", tokOwnerA, "", `{"reason":"cross prop"}`); w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
+			t.Fatalf("Owner A voiding expB: want 403/404, got %d body=%s", w.Code, w.Body.String())
+		}
+		if w := doReq(http.MethodPost, "/api/owner/finance/expenses/"+expB.String()+"/payments", tokOwnerA, "", `{"amount_paise":1000,"method":"cash"}`); w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
+			t.Fatalf("Owner A paying expB: want 403/404, got %d body=%s", w.Code, w.Body.String())
+		}
+		if w := doReq(http.MethodPost, "/api/manager/finance/expenses/"+expB.String()+"/payments", tokMgrA, "", `{"amount_paise":1000,"method":"cash"}`); w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
+			t.Fatalf("Manager A paying expB: want 403/404, got %d body=%s", w.Code, w.Body.String())
+		}
+		if w := doReq(http.MethodPost, "/api/manager/finance/expenses/"+expA.String()+"/payments", tokMgrB, "", `{"amount_paise":1000,"method":"cash"}`); w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
+			t.Fatalf("Manager B paying expA: want 403/404, got %d body=%s", w.Code, w.Body.String())
 		}
 	})
 }

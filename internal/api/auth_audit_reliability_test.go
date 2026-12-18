@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -28,17 +30,18 @@ func (s *auditTestAuthService) RevokeSession(ctx context.Context, rawRefresh str
 }
 
 type failingAuthAuditStore struct {
-	mu      sync.Mutex
-	failErr error
-	events  map[uuid.UUID]postgres.AuthAuditEvent
-	calls   int
+	mu         sync.Mutex
+	failErr    error
+	failOnCall int
+	events     map[uuid.UUID]postgres.AuthAuditEvent
+	calls      int
 }
 
 func (s *failingAuthAuditStore) Record(_ context.Context, ev postgres.AuthAuditEvent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
-	if s.failErr != nil {
+	if s.failErr != nil && (s.failOnCall == 0 || s.calls == s.failOnCall) {
 		return s.failErr
 	}
 	if s.events == nil {
@@ -248,5 +251,66 @@ func TestAuthAudit_FailedAuditNeverBlocksLogoutRevocation(t *testing.T) {
 	}
 	if outbox.PendingCount() == 0 {
 		t.Fatal("expected failed logout audit event to be buffered in durable outbox")
+	}
+}
+
+func TestAuthAuditDurableOutbox_InitFailsOnUnwritablePath(t *testing.T) {
+	blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockerFile, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+	if _, err := NewAuthAuditDurableOutbox(filepath.Join(blockerFile, "spool.jsonl")); err == nil {
+		t.Fatal("expected NewAuthAuditDurableOutbox to fail when parent path is not a directory")
+	}
+}
+
+func TestAuthAuditDurableOutbox_FlushPropagatesRewriteError(t *testing.T) {
+	spoolPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	outbox, err := NewAuthAuditDurableOutbox(spoolPath)
+	if err != nil {
+		t.Fatalf("NewAuthAuditDurableOutbox error: %v", err)
+	}
+	if err := outbox.Enqueue(postgres.AuthAuditEvent{ID: uuid.New(), EventType: "auth.login", Outcome: "success"}); err != nil {
+		t.Fatalf("Enqueue 1 error: %v", err)
+	}
+	if err := outbox.Enqueue(postgres.AuthAuditEvent{ID: uuid.New(), EventType: "auth.logout", Outcome: "success"}); err != nil {
+		t.Fatalf("Enqueue 2 error: %v", err)
+	}
+
+	// Block tmpPath creation with a directory so rewriteSpoolLocked fails when rewriting remaining event.
+	if err := os.Mkdir(spoolPath+".tmp", 0o700); err != nil {
+		t.Fatalf("mkdir blocker: %v", err)
+	}
+
+	store := &failingAuthAuditStore{failOnCall: 2, failErr: errors.New("db interrupted")}
+	recovered, flushErr := outbox.Flush(context.Background(), store)
+	if recovered != 1 {
+		t.Fatalf("expected 1 recovered event before DB error, got %d", recovered)
+	}
+	if flushErr == nil || !strings.Contains(flushErr.Error(), "rewrite spool") {
+		t.Fatalf("expected flush error to surface rewrite spool failure, got: %v", flushErr)
+	}
+}
+
+func TestNewRouter_RequiresAuthAuditOutboxInStagingAndProd(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, env := range []string{"staging", "production"} {
+		t.Run(env, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				if r == nil {
+					t.Fatalf("expected NewRouter to panic in %s when AuthAuditOutbox is nil", env)
+				}
+				if !strings.Contains(r.(string), "AuthAuditOutbox") {
+					t.Fatalf("expected panic about AuthAuditOutbox, got: %v", r)
+				}
+			}()
+			NewRouter(Deps{
+				AppEnv:        env,
+				Pool:          &pgxpool.Pool{},
+				AuthAudit:     &failingAuthAuditStore{},
+				AuthAuditHMAC: strings.Repeat("a", 32),
+			})
+		})
 	}
 }

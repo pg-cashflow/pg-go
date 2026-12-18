@@ -68,8 +68,13 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
-	stopBg()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	stopBg()
+	if built.FlushAuthAudit != nil {
+		if err := built.FlushAuthAudit(shutdownCtx); err != nil {
+			logger.Error("security.auth.audit_outbox_shutdown_flush_failed", "err", err)
+		}
+	}
 }

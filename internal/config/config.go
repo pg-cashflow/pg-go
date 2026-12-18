@@ -22,6 +22,7 @@ type Config struct {
 	OTPHMACSecret                string
 	MagicLinkHMACSecret          string
 	AuthAuditHMACSecret          string
+	AuthAuditSpoolPath           string
 	MagicLinkBaseURL             string
 	SMTPHost                     string
 	SMTPPort                     string
@@ -144,6 +145,7 @@ func Load() (*Config, error) {
 		OTPHMACSecret:                     os.Getenv("OTP_HMAC_SECRET"),
 		MagicLinkHMACSecret:               os.Getenv("MAGIC_LINK_HMAC_SECRET"),
 		AuthAuditHMACSecret:               os.Getenv("AUTH_AUDIT_HMAC_SECRET"),
+		AuthAuditSpoolPath:                os.Getenv("AUTH_AUDIT_SPOOL_PATH"),
 		MagicLinkBaseURL:                  os.Getenv("MAGIC_LINK_BASE_URL"),
 		SMTPHost:                          os.Getenv("SMTP_HOST"),
 		SMTPPort:                          envOr("SMTP_PORT", "587"),

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -34,11 +35,52 @@ func NewAuthAuditDurableOutbox(spoolPath string) (*AuthAuditDurableOutbox, error
 		spoolPath: strings.TrimSpace(spoolPath),
 	}
 	if o.spoolPath != "" {
+		if err := os.MkdirAll(filepath.Dir(o.spoolPath), 0o700); err != nil {
+			return nil, fmt.Errorf("auth audit outbox mkdir: %w", err)
+		}
 		if err := o.loadFromDisk(); err != nil {
+			return nil, err
+		}
+		if err := o.verifySpoolWritable(); err != nil {
 			return nil, err
 		}
 	}
 	return o, nil
+}
+
+func (o *AuthAuditDurableOutbox) verifySpoolWritable() error {
+	f, err := os.OpenFile(o.spoolPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("auth audit outbox verify open: %w", err)
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil {
+		return fmt.Errorf("auth audit outbox verify sync: %w", syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("auth audit outbox verify close: %w", closeErr)
+	}
+	return syncParentDir(o.spoolPath)
+}
+
+func syncParentDir(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("auth audit outbox open dir: %w", err)
+	}
+	syncErr := dir.Sync()
+	closeErr := dir.Close()
+	if syncErr != nil {
+		return fmt.Errorf("auth audit outbox sync dir: %w", syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("auth audit outbox close dir: %w", closeErr)
+	}
+	return nil
 }
 
 func (o *AuthAuditDurableOutbox) loadFromDisk() error {
@@ -120,6 +162,9 @@ func (o *AuthAuditDurableOutbox) Enqueue(ev postgres.AuthAuditEvent) error {
 		if closeErr != nil {
 			return fmt.Errorf("auth audit outbox close: %w", closeErr)
 		}
+		if err := syncParentDir(o.spoolPath); err != nil {
+			return err
+		}
 	}
 
 	o.pending = append(o.pending, ev)
@@ -159,8 +204,12 @@ func (o *AuthAuditDurableOutbox) Flush(ctx context.Context, store AuthAuditStore
 	if recovered > 0 {
 		o.pending = remaining
 		if o.spoolPath != "" {
-			if err := o.rewriteSpoolLocked(); err != nil {
-				slog.Error("security.auth.audit_spool_rewrite_failed", "err", err)
+			if rwErr := o.rewriteSpoolLocked(); rwErr != nil {
+				slog.Error("security.auth.audit_spool_rewrite_failed", "err", rwErr)
+				if firstErr != nil {
+					return recovered, errors.Join(firstErr, fmt.Errorf("auth audit outbox rewrite spool: %w", rwErr))
+				}
+				return recovered, fmt.Errorf("auth audit outbox rewrite spool: %w", rwErr)
 			}
 		}
 	}
@@ -173,7 +222,7 @@ func (o *AuthAuditDurableOutbox) rewriteSpoolLocked() error {
 		if err := os.Remove(o.spoolPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return nil
+		return syncParentDir(o.spoolPath)
 	}
 	tmpPath := o.spoolPath + ".tmp"
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -198,7 +247,10 @@ func (o *AuthAuditDurableOutbox) rewriteSpoolLocked() error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, o.spoolPath)
+	if err := os.Rename(tmpPath, o.spoolPath); err != nil {
+		return err
+	}
+	return syncParentDir(o.spoolPath)
 }
 
 // PendingCount returns the number of buffered audit events awaiting delivery.

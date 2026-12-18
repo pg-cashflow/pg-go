@@ -54,10 +54,23 @@ import (
 
 // Server is the wired HTTP application returned by Build.
 type Server struct {
-	HTTPAddr      string
-	Handler       http.Handler
-	RunBackground func(context.Context)
-	Cleanup       func()
+	HTTPAddr       string
+	Handler        http.Handler
+	RunBackground  func(context.Context)
+	FlushAuthAudit func(context.Context) error
+	Cleanup        func()
+}
+
+func initAuthAuditOutbox(appEnv, spoolPath string) (*api.AuthAuditDurableOutbox, error) {
+	trimmed := strings.TrimSpace(spoolPath)
+	if (appEnv == "production" || appEnv == "staging") && trimmed == "" {
+		return nil, fmt.Errorf("auth audit outbox: AUTH_AUDIT_SPOOL_PATH is required in %s", appEnv)
+	}
+	outbox, err := api.NewAuthAuditDurableOutbox(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("auth audit outbox init: %w", err)
+	}
+	return outbox, nil
 }
 
 // Build constructs pools, services, and the Gin router for cmd/server.
@@ -66,6 +79,11 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		return nil, fmt.Errorf("startup refused: gin.TestMode is prohibited outside test binaries")
 	}
 	logger := slog.Default()
+
+	authAuditOutbox, err := initAuthAuditOutbox(cfg.AppEnv, cfg.AuthAuditSpoolPath)
+	if err != nil {
+		return nil, err
+	}
 
 	maintPool, err := postgres.NewPool(ctx, cfg.DatabaseMaintURL)
 	if err != nil {
@@ -595,6 +613,20 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	authAuditRepo := postgres.NewAuthAuditRepo(appPool)
 	authAuditHMACKey := strings.TrimSpace(cfg.AuthAuditHMACSecret)
 
+	// Startup recovery: attempt to replay any spooled auth audit events before serving traffic.
+	if authAuditOutbox.PendingCount() > 0 {
+		recovered, flushErr := authAuditOutbox.Flush(ctx, authAuditRepo)
+		if flushErr != nil {
+			logger.Warn("auth audit outbox startup flush incomplete; retaining pending events on disk",
+				"recovered", recovered,
+				"pending", authAuditOutbox.PendingCount(),
+				"err", flushErr,
+			)
+		} else if recovered > 0 {
+			logger.Info("auth audit outbox startup flush complete", "recovered", recovered)
+		}
+	}
+
 	router := api.NewRouter(api.Deps{
 		JWTSecret:                       cfg.JWTSecret,
 		Auth:                            authSvc,
@@ -650,6 +682,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		AuthTenantRepo:                  tenantRepo,
 		AuthUserRepo:                    authIdentityRepo,
 		AuthAudit:                       authAuditRepo,
+		AuthAuditOutbox:                 authAuditOutbox,
 		AuthAuditHMAC:                   authAuditHMACKey,
 		AppCheckVerifier:                appCheckVerifier,
 		AppCheckRequired:                cfg.AppEnv == "production" || cfg.AppEnv == "staging" || cfg.AppCheckEnabled,
@@ -697,6 +730,10 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		maintPayoutDispatcher = payoutDispatcher.WithRepo(maintPayoutRepo)
 	}
 
+	authAuditWorkerDone := make(chan struct{})
+	var bgStarted bool
+	close(authAuditWorkerDone) // default closed if RunBackground is never called
+
 	bg := backgroundConfig{
 		logger:               logger,
 		maintPool:            maintPool,
@@ -724,6 +761,8 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		cfKYCAdapter:         cfKYCAdapter,
 		featureKYCDigiLocker: cfg.FeatureKYCDigiLocker,
 		workerHealth:         workerHealth,
+		authAuditOutbox:      authAuditOutbox,
+		authAuditRepo:        authAuditRepo,
 	}
 
 	cleanup := func() {
@@ -739,11 +778,30 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		maintPool.Close()
 	}
 
+	flushAuthAudit := func(flushCtx context.Context) error {
+		if bgStarted {
+			select {
+			case <-authAuditWorkerDone:
+			case <-flushCtx.Done():
+				logger.Warn("auth audit outbox periodic worker did not stop before shutdown deadline; skipping final flush to avoid concurrent flush")
+				return flushCtx.Err()
+			}
+		}
+		_, err := authAuditOutbox.Flush(flushCtx, authAuditRepo)
+		return err
+	}
+
 	return &Server{
-		HTTPAddr:      cfg.HTTPAddr,
-		Handler:       router,
-		RunBackground: func(ctx context.Context) { runBackgroundWorkers(ctx, bg) },
-		Cleanup:       cleanup,
+		HTTPAddr: cfg.HTTPAddr,
+		Handler:  router,
+		RunBackground: func(runCtx context.Context) {
+			bgStarted = true
+			authAuditWorkerDone = make(chan struct{})
+			bg.authAuditWorkerDone = authAuditWorkerDone
+			runBackgroundWorkers(runCtx, bg)
+		},
+		FlushAuthAudit: flushAuthAudit,
+		Cleanup:        cleanup,
 	}, nil
 }
 
@@ -774,9 +832,44 @@ type backgroundConfig struct {
 	cfKYCAdapter         kycsvc.CashfreeKYCClient
 	featureKYCDigiLocker bool
 	workerHealth         *workerHealthRegistry
+	authAuditOutbox      *api.AuthAuditDurableOutbox
+	authAuditRepo        *postgres.AuthAuditRepo
+	authAuditWorkerDone  chan struct{}
 }
 
 func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
+	if bg.authAuditOutbox != nil && bg.authAuditRepo != nil {
+		go func() {
+			if bg.authAuditWorkerDone != nil {
+				defer close(bg.authAuditWorkerDone)
+			}
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if bg.authAuditOutbox.PendingCount() == 0 {
+						bg.workerHealth.Record("auth_audit_outbox", nil)
+						continue
+					}
+					flushCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					_, err := bg.authAuditOutbox.Flush(flushCtx, bg.authAuditRepo)
+					cancel()
+					bg.workerHealth.Record("auth_audit_outbox", err)
+					if err != nil {
+						bg.logger.Error("security.auth.audit_outbox_flush_failed",
+							"pending", bg.authAuditOutbox.PendingCount(),
+							"err", err,
+						)
+					}
+				}
+			}
+		}()
+	} else if bg.authAuditWorkerDone != nil {
+		close(bg.authAuditWorkerDone)
+	}
 	go bg.dispatcher.Run(ctx)
 	if bg.waPoller != nil {
 		go bg.waPoller.Run(ctx)

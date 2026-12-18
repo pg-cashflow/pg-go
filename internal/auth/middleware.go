@@ -799,7 +799,16 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 				SetFamilyCachedActive(*claims.FamilyID)
 			}
 			if IsPrivilegedRole(claims.Role) && claims.MFAVerified && forceAuthoritative {
-				if mfaChecker, ok := users.(MFAElevationLookup); ok && mfaChecker != nil {
+				if users != nil {
+					mfaChecker, ok := users.(MFAElevationLookup)
+					if !ok || mfaChecker == nil {
+						slog.Error("ALERT: privileged authoritative request missing MFAElevationLookup on UserLookup",
+							"user_id", claims.UserID,
+							"role", claims.Role,
+						)
+						apierr.Abort(c, http.StatusForbidden, "mfa verification required", apierr.CodeAuthMFARequired)
+						return false
+					}
 					elevated, merr := mfaChecker.IsFamilyMFAElevated(c.Request.Context(), claims.UserID, *claims.FamilyID)
 					if merr != nil {
 						c.Header("Retry-After", "3")

@@ -31,6 +31,10 @@ func (l *cacheGuardUserLookup) IsFamilyActive(_ context.Context, _ uuid.UUID) (b
 	return true, nil
 }
 
+func (l *cacheGuardUserLookup) IsFamilyMFAElevated(_ context.Context, _, _ uuid.UUID) (bool, error) {
+	return true, nil
+}
+
 type cacheGuardTenantRepo struct {
 	tenant *domain.Tenant
 	err    error

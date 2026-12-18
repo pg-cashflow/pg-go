@@ -21,6 +21,7 @@ func validStagingConfig() *Config {
 		TrustedProxies:        []string{"127.0.0.1/32"},
 		AuthAPIReplicaCount: 2,
 		AuthCacheMode:       "disabled",
+		AuthAuditSpoolPath:  "/var/lib/pg-go/auth-audit-spool.jsonl",
 	}
 }
 
@@ -110,6 +111,21 @@ func TestValidate_StagingHardening(t *testing.T) {
 			name:   "duplicate FIREBASE_ALLOWED_APP_IDS rejected",
 			mutate: func(c *Config) { c.FirebaseAllowedAppIDs = []string{"1:1:web:a", "1:1:web:a"} },
 			want:   "must not contain duplicate App ID",
+		},
+		{
+			name:   "missing AUTH_AUDIT_SPOOL_PATH rejected",
+			mutate: func(c *Config) { c.AuthAuditSpoolPath = "" },
+			want:   "AUTH_AUDIT_SPOOL_PATH is required in staging",
+		},
+		{
+			name:   "relative AUTH_AUDIT_SPOOL_PATH rejected",
+			mutate: func(c *Config) { c.AuthAuditSpoolPath = "var/lib/pg-go/spool.jsonl" },
+			want:   "AUTH_AUDIT_SPOOL_PATH must be an absolute path in staging",
+		},
+		{
+			name:   "ephemeral /tmp AUTH_AUDIT_SPOOL_PATH rejected",
+			mutate: func(c *Config) { c.AuthAuditSpoolPath = "/tmp/auth-audit-spool.jsonl" },
+			want:   "AUTH_AUDIT_SPOOL_PATH must use persistent storage in staging",
 		},
 	}
 

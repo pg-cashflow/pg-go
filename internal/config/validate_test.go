@@ -35,6 +35,7 @@ func validConfig() *Config {
 		FinanceEnabled:        true,
 		AuthAPIReplicaCount:   1,
 		AuthCacheMode:         "local",
+		AuthAuditSpoolPath:    "/var/lib/pg-go/auth-audit-spool.jsonl",
 	}
 }
 
