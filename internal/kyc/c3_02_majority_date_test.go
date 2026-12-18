@@ -54,6 +54,26 @@ func TestC302_DigiLockerCallback_MajorityDatePropagation(t *testing.T) {
 			wantHasMajority: false,
 			wantAgeState:    domain.AgeStateUnknown,
 		},
+		{
+			name:             "DOBToday_PersistsFutureMajorityDate",
+			dob:              now.Format("02-01-2006"),
+			wantHasMajority:  true,
+			wantMajorityDate: now.AddDate(18, 0, 0).Format("2006-01-02"),
+			wantAgeState:     domain.AgeStateMinor,
+		},
+		{
+			name:            "DOBTomorrow_RejectedAsAgeEvidence",
+			dob:             now.AddDate(0, 0, 1).Format("02-01-2006"),
+			wantHasMajority: false,
+			wantAgeState:    domain.AgeStateUnknown,
+		},
+		{
+			name:             "DOBExactly18YearsAgo_AdultMajorityDate",
+			dob:              now.AddDate(-18, 0, 0).Format("02-01-2006"),
+			wantHasMajority:  true,
+			wantMajorityDate: now.Format("2006-01-02"),
+			wantAgeState:     domain.AgeStateAdult,
+		},
 	}
 
 	for _, tc := range cases {
