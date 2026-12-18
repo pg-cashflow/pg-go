@@ -16,7 +16,7 @@ import (
 // TestLiveF07_F08_AtomicAuditAndMergeConcurrency verifies F-07A, F-07B, F-07C, and F-08
 // against a real PostgreSQL database (migrations through 170) when TEST_DATABASE_URL is set.
 func TestLiveF07_F08_AtomicAuditAndMergeConcurrency(t *testing.T) {
-	maintPool, appPool := setupLiveTestPool(t, 30*time.Second)
+	maintPool, _ := setupLiveTestPool(t, 30*time.Second)
 	_ = testutil.RequireDB(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -139,7 +139,7 @@ func TestLiveF07_F08_AtomicAuditAndMergeConcurrency(t *testing.T) {
 		if err != nil {
 			t.Fatalf("StoreRefreshTokenWithAuditHook with receipt error: %v", err)
 		}
-		hasReceipt, err := NewAuthAuditRepo(appPool).HasSpoolReceipt(ctx, evID)
+		hasReceipt, err := NewAuthAuditRepo(maintPool).HasSpoolReceipt(ctx, evID)
 		if err != nil || !hasReceipt {
 			t.Fatalf("expected committed spool receipt in auth_audit_spool_receipts, got has=%v err=%v", hasReceipt, err)
 		}

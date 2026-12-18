@@ -371,11 +371,11 @@ func (r *UserRepo) LinkUserIdentityAtomic(
 	type beginner interface {
 		Begin(context.Context) (pgx.Tx, error)
 	}
-	if b, ok := r.db.(beginner); ok {
-		return r.linkUserIdentityTx(ctx, b, userID, projectID, firebaseUID, provider, linkMethod, auditTxFn)
-	}
 	if t, ok := r.db.(pgx.Tx); ok {
 		return r.linkUserIdentityWithTx(ctx, t, false, userID, projectID, firebaseUID, provider, linkMethod, auditTxFn)
+	}
+	if b, ok := r.db.(beginner); ok {
+		return r.linkUserIdentityTx(ctx, b, userID, projectID, firebaseUID, provider, linkMethod, auditTxFn)
 	}
 	return fmt.Errorf("link identity: requires pool or tx")
 }
@@ -527,15 +527,15 @@ func (r *UserRepo) mergeUserIdentity(
 	}
 	var tx pgx.Tx
 	commitTx := false
-	if b, ok := r.db.(beginner); ok {
+	if t, ok := r.db.(pgx.Tx); ok {
+		tx = t
+	} else if b, ok := r.db.(beginner); ok {
 		tx, err = b.Begin(ctx)
 		if err != nil {
 			return fmt.Errorf("begin merge identity tx: %w", err)
 		}
 		defer tx.Rollback(ctx)
 		commitTx = true
-	} else if t, ok := r.db.(pgx.Tx); ok {
-		tx = t
 	} else {
 		return fmt.Errorf("merge user identity requires pool or tx")
 	}

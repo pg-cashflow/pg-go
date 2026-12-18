@@ -10,7 +10,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/collector"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/finance"
@@ -359,14 +358,14 @@ type idorKYCSvc struct {
 
 func (k *idorKYCSvc) GetKYCDocument(ctx context.Context, id, propertyID uuid.UUID) ([]byte, string, error) {
 	if propertyID != k.propB {
-		return nil, "", pgx.ErrNoRows
+		return nil, "", domain.ErrVerificationNotFound
 	}
 	return k.KYCService.GetKYCDocument(ctx, id, propertyID)
 }
 
 func (k *idorKYCSvc) ApproveManualReview(ctx context.Context, verificationID, propertyID, reviewerID uuid.UUID, actor string) (*domain.KYCVerification, error) {
 	if propertyID != k.propB {
-		return nil, pgx.ErrNoRows
+		return nil, domain.ErrVerificationNotFound
 	}
 	return k.KYCService.ApproveManualReview(ctx, verificationID, propertyID, reviewerID, actor)
 }
