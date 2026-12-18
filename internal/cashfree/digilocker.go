@@ -429,3 +429,102 @@ func (c *Client) digiLockerDo(ctx context.Context, method, path string, query ur
 	}
 	return b, resp.StatusCode, nil
 }
+
+// KYCFraudChecks holds document fraud indicators reported by Cashfree Smart OCR.
+type KYCFraudChecks struct {
+	IsForged        bool `json:"is_forged"`
+	IsScreenshot    bool `json:"is_screenshot"`
+	IsPhotoOfScreen bool `json:"is_photo_of_screen"`
+}
+
+// NormalizedKYCWebhook is the canonical, provider-normalized KYC webhook event.
+type NormalizedKYCWebhook struct {
+	Version        string
+	EventType      string
+	EventTime      string
+	VerificationID string
+	ReferenceID    string
+	Status         string
+	DocumentType   string
+	IsDigiLocker   bool
+	FraudChecks    KYCFraudChecks
+}
+
+type digiLockerWebhookV1Data struct {
+	VerificationID string     `json:"verification_id"`
+	ReferenceID    ProviderID `json:"reference_id"`
+	Status         string     `json:"status"`
+}
+
+type kycWebhookEnvelopeDTO struct {
+	Version        string          `json:"version"`
+	Event          string          `json:"event"`
+	EventType      string          `json:"event_type"`
+	Type           string          `json:"type"`
+	EventTime      string          `json:"event_time"`
+	Data           json.RawMessage `json:"data"`
+	VerificationID string          `json:"verification_id"`
+	ReferenceID    ProviderID      `json:"reference_id"`
+	Status         string          `json:"status"`
+	DocumentType   string          `json:"document_type"`
+	FraudChecks    KYCFraudChecks  `json:"fraud_checks"`
+}
+
+// ParseKYCWebhook decodes and normalizes Cashfree DigiLocker (v1 nested data envelope)
+// and legacy flat Smart OCR webhook payloads without retaining raw identity PII.
+func ParseKYCWebhook(raw []byte) (*NormalizedKYCWebhook, error) {
+	var env kycWebhookEnvelopeDTO
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, fmt.Errorf("cashfree kyc webhook: invalid json: %w", err)
+	}
+
+	version := strings.ToLower(strings.TrimSpace(env.Version))
+	if version != "" && version != "v1" {
+		return nil, fmt.Errorf("cashfree kyc webhook: unsupported version %q", env.Version)
+	}
+
+	eventType := strings.TrimSpace(env.Event)
+	if eventType == "" {
+		eventType = strings.TrimSpace(env.EventType)
+	}
+	if eventType == "" {
+		eventType = strings.TrimSpace(env.Type)
+	}
+
+	out := &NormalizedKYCWebhook{
+		Version:      version,
+		EventType:    eventType,
+		EventTime:    strings.TrimSpace(env.EventTime),
+		DocumentType: strings.TrimSpace(env.DocumentType),
+		FraudChecks:  env.FraudChecks,
+	}
+
+	trimmedData := bytes.TrimSpace(env.Data)
+	hasData := len(trimmedData) > 0 && !bytes.Equal(trimmedData, []byte("null"))
+	if hasData {
+		var v1 digiLockerWebhookV1Data
+		if err := json.Unmarshal(trimmedData, &v1); err != nil {
+			return nil, fmt.Errorf("cashfree kyc webhook: malformed v1 data envelope: %w", err)
+		}
+		out.VerificationID = strings.TrimSpace(v1.VerificationID)
+		out.ReferenceID = strings.TrimSpace(string(v1.ReferenceID))
+		out.Status = strings.TrimSpace(v1.Status)
+		out.IsDigiLocker = true
+	} else {
+		if version == "v1" {
+			return nil, errors.New("cashfree kyc webhook: v1 envelope missing data object")
+		}
+		out.VerificationID = strings.TrimSpace(env.VerificationID)
+		out.ReferenceID = strings.TrimSpace(string(env.ReferenceID))
+		out.Status = strings.TrimSpace(env.Status)
+		out.IsDigiLocker = strings.HasPrefix(out.VerificationID, "cf_dgl_") ||
+			strings.HasPrefix(out.ReferenceID, "cf_dgl_") ||
+			strings.HasPrefix(out.EventType, "DIGILOCKER_")
+	}
+
+	if out.VerificationID == "" && out.ReferenceID == "" {
+		return nil, errors.New("cashfree kyc webhook: missing verification_id and reference_id")
+	}
+
+	return out, nil
+}

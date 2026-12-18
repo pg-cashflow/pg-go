@@ -1707,3 +1707,180 @@ func TestTenantKYCUpload_HeapUnderMaxConcurrency(t *testing.T) {
 		t.Fatalf("heap delta exceeded bound: got %.2f MiB, limit %.2f MiB", float64(maxHeapAlloc)/(1024*1024), float64(maxExpectedDeltaBytes)/(1024*1024))
 	}
 }
+
+func TestC305_CashfreeKYCWebhook_Contract(t *testing.T) {
+	const secret = "test_c305_webhook_secret_key"
+	sendWebhook := func(t *testing.T, svc KYCService, body string, sigOverride string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := kycTestTenantRouter(svc, secret)
+		nowTS := fmt.Sprintf("%d", time.Now().Unix())
+		sig := signTestHMAC(secret, nowTS+body)
+		if sigOverride != "" {
+			sig = sigOverride
+		}
+		req := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree/kyc", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-webhook-timestamp", nowTS)
+		req.Header.Set("x-webhook-signature", sig)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	t.Run("C305-01_NestedDigiLockerSuccess", func(t *testing.T) {
+		var gotVID, gotRef, gotEvent, gotStatus string
+		svc := &fakeKYCSvc{
+			processDigiLockerFn: func(_ context.Context, vID, refID, ev, st, _ string) (*domain.KYCVerification, error) {
+				gotVID, gotRef, gotEvent, gotStatus = vID, refID, ev, st
+				return &domain.KYCVerification{ID: uuid.New(), Status: domain.KYCStatusPendingManualReview}, nil
+			},
+		}
+		body := `{"event_type":"DIGILOCKER_VERIFICATION_SUCCESS","event_time":"2026-01-01T10:00:00Z","version":"v1","data":{"status":"AUTHENTICATED","verification_id":"cf_dgl_nested_1","reference_id":12345}}`
+		w := sendWebhook(t, svc, body, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+		if gotVID != "cf_dgl_nested_1" || gotRef != "12345" || gotEvent != "DIGILOCKER_VERIFICATION_SUCCESS" || gotStatus != "AUTHENTICATED" {
+			t.Fatalf("nested DigiLocker fields not extracted: vid=%q ref=%q ev=%q st=%q", gotVID, gotRef, gotEvent, gotStatus)
+		}
+	})
+
+	t.Run("C305-02_NestedConsentDenied", func(t *testing.T) {
+		var gotVID, gotEvent, gotStatus string
+		svc := &fakeKYCSvc{
+			processDigiLockerFn: func(_ context.Context, vID, _, ev, st, _ string) (*domain.KYCVerification, error) {
+				gotVID, gotEvent, gotStatus = vID, ev, st
+				return &domain.KYCVerification{ID: uuid.New(), Status: domain.KYCStatusFailed}, nil
+			},
+		}
+		body := `{"event_type":"DIGILOCKER_CONSENT_DENIED","event_time":"2026-01-01T10:00:00Z","version":"v1","data":{"status":"CONSENT_DENIED","verification_id":"cf_dgl_denied_1","reference_id":12346}}`
+		w := sendWebhook(t, svc, body, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+		if gotVID != "cf_dgl_denied_1" || gotEvent != "DIGILOCKER_CONSENT_DENIED" || gotStatus != "CONSENT_DENIED" {
+			t.Fatalf("nested consent-denied fields not extracted: vid=%q ev=%q st=%q", gotVID, gotEvent, gotStatus)
+		}
+	})
+
+	t.Run("C305-03_NestedExpiredEvent", func(t *testing.T) {
+		var gotVID, gotEvent, gotStatus string
+		svc := &fakeKYCSvc{
+			processDigiLockerFn: func(_ context.Context, vID, _, ev, st, _ string) (*domain.KYCVerification, error) {
+				gotVID, gotEvent, gotStatus = vID, ev, st
+				return &domain.KYCVerification{ID: uuid.New(), Status: domain.KYCStatusFailed}, nil
+			},
+		}
+		body := `{"event_type":"DIGILOCKER_VERIFICATION_LINK_EXPIRED","event_time":"2026-01-01T10:00:00Z","version":"v1","data":{"status":"EXPIRED","verification_id":"cf_dgl_exp_1","reference_id":12347}}`
+		w := sendWebhook(t, svc, body, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+		if gotVID != "cf_dgl_exp_1" || gotEvent != "DIGILOCKER_VERIFICATION_LINK_EXPIRED" || gotStatus != "EXPIRED" {
+			t.Fatalf("nested expired fields not extracted: vid=%q ev=%q st=%q", gotVID, gotEvent, gotStatus)
+		}
+	})
+
+	t.Run("C305-04_LegacyFlatSmartOCR", func(t *testing.T) {
+		svc := &fakeKYCSvc{
+			vendorRefFn: func(_ context.Context, ref string) (*domain.KYCVerification, error) {
+				if ref != "cf_ocr_999" {
+					t.Fatalf("expected vendor ref cf_ocr_999, got %q", ref)
+				}
+				return &domain.KYCVerification{ID: uuid.New(), Method: domain.KYCMethodOCR, Status: domain.KYCStatusPendingManualReview}, nil
+			},
+		}
+		body := `{"event":"SMART_OCR_COMPLETED","reference_id":999,"status":"VALID","document_type":"AADHAAR"}`
+		w := sendWebhook(t, svc, body, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 for legacy Smart OCR, got %d: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("C305-05_MissingIdentifiers_Rejected400", func(t *testing.T) {
+		called := false
+		svc := &fakeKYCSvc{
+			processDigiLockerFn: func(_ context.Context, _, _, _, _, _ string) (*domain.KYCVerification, error) {
+				called = true
+				return nil, nil
+			},
+		}
+		body := `{"event_type":"DIGILOCKER_VERIFICATION_SUCCESS","version":"v1","data":{"status":"AUTHENTICATED"}}`
+		w := sendWebhook(t, svc, body, "")
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for missing identifiers, got %d: %s", w.Code, w.Body.String())
+		}
+		if called {
+			t.Fatal("expected callback processor NOT to be called when identifiers are missing")
+		}
+	})
+
+	t.Run("C305-06_MalformedJSON_Rejected400", func(t *testing.T) {
+		svc := &fakeKYCSvc{}
+		w := sendWebhook(t, svc, `{invalid-json`, "")
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for malformed JSON, got %d: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("C305-07_UnsupportedVersion_Rejected400", func(t *testing.T) {
+		called := false
+		svc := &fakeKYCSvc{
+			processDigiLockerFn: func(_ context.Context, _, _, _, _, _ string) (*domain.KYCVerification, error) {
+				called = true
+				return nil, nil
+			},
+		}
+		body := `{"event_type":"DIGILOCKER_VERIFICATION_SUCCESS","version":"v99","data":{"status":"AUTHENTICATED","verification_id":"cf_dgl_v99","reference_id":12349}}`
+		w := sendWebhook(t, svc, body, "")
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 Bad Request for unsupported version, got %d: %s", w.Code, w.Body.String())
+		}
+		if called {
+			t.Fatal("expected unsupported version NOT to silently fall back")
+		}
+	})
+
+	t.Run("C305-08_InvalidHMAC_Rejected401", func(t *testing.T) {
+		called := false
+		svc := &fakeKYCSvc{
+			processDigiLockerFn: func(_ context.Context, _, _, _, _, _ string) (*domain.KYCVerification, error) {
+				called = true
+				return nil, nil
+			},
+		}
+		body := `{"event_type":"DIGILOCKER_VERIFICATION_SUCCESS","version":"v1","data":{"status":"AUTHENTICATED","verification_id":"cf_dgl_1"}}`
+		w := sendWebhook(t, svc, body, "invalid-signature-base64")
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 Unauthorized for invalid HMAC, got %d: %s", w.Code, w.Body.String())
+		}
+		if called {
+			t.Fatal("expected invalid HMAC NOT to reach callback processor")
+		}
+	})
+
+	t.Run("C305-09_DuplicateEvent_Idempotent", func(t *testing.T) {
+		calls := 0
+		verif := &domain.KYCVerification{ID: uuid.New(), Status: domain.KYCStatusPendingManualReview}
+		svc := &fakeKYCSvc{
+			processDigiLockerFn: func(_ context.Context, _, _, _, _, _ string) (*domain.KYCVerification, error) {
+				calls++
+				return verif, nil
+			},
+		}
+		body := `{"event_type":"DIGILOCKER_VERIFICATION_SUCCESS","version":"v1","data":{"status":"AUTHENTICATED","verification_id":"cf_dgl_dup_1","reference_id":12350}}`
+		w1 := sendWebhook(t, svc, body, "")
+		w2 := sendWebhook(t, svc, body, "")
+		if w1.Code != http.StatusOK || w2.Code != http.StatusOK {
+			t.Fatalf("expected 200 on both deliveries, got %d and %d", w1.Code, w2.Code)
+		}
+	})
+
+	t.Run("C305-10_ServiceUnavailable_503", func(t *testing.T) {
+		body := `{"event_type":"DIGILOCKER_VERIFICATION_SUCCESS","version":"v1","data":{"status":"AUTHENTICATED","verification_id":"cf_dgl_503","reference_id":12351}}`
+		w := sendWebhook(t, nil, body, "")
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 Service Unavailable when KYCSvc is nil, got %d: %s", w.Code, w.Body.String())
+		}
+	})
+}

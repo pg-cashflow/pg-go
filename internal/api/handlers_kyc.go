@@ -1210,31 +1210,16 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 		return
 	}
 
-	// Webhook payload supporting both Smart OCR and DigiLocker callbacks.
-	var payload struct {
-		Event          string `json:"event"`
-		EventType      string `json:"event_type"`
-		Type           string `json:"type"`
-		VerificationID string `json:"verification_id"`
-		ReferenceID    any    `json:"reference_id"`
-		Status         string `json:"status"`
-		DocumentType   string `json:"document_type"`
-		OCRData        struct {
-			Name string `json:"name"`
-			UID  string `json:"uid"`
-		} `json:"ocr_data"`
-		FraudChecks struct {
-			IsForged        bool `json:"is_forged"`
-			IsScreenshot    bool `json:"is_screenshot"`
-			IsPhotoOfScreen bool `json:"is_photo_of_screen"`
-		} `json:"fraud_checks"`
+	event, err := cashfree.ParseKYCWebhook(raw)
+	for i := range raw {
+		raw[i] = 0
 	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json payload"})
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid kyc webhook payload"})
 		return
 	}
 
-	eventHashBytes := sha256.Sum256([]byte(ts + ":" + string(raw)))
+	eventHashBytes := sha256.Sum256([]byte(ts + ":" + event.EventType + ":" + event.VerificationID + ":" + event.ReferenceID + ":" + event.Status))
 	eventHash := hex.EncodeToString(eventHashBytes[:])
 
 	// Pre-drift Idempotency Suppression:
@@ -1268,34 +1253,20 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 		return
 	}
 
-	event := payload.Event
-	if event == "" {
-		event = payload.EventType
-	}
-	if event == "" {
-		event = payload.Type
-	}
-
-	refIDStr := ""
-	if payload.ReferenceID != nil {
-		refIDStr = fmt.Sprintf("%v", payload.ReferenceID)
-	}
-
-	// Immediate in-memory redaction: purge full UID
-	payload.OCRData.UID = ""
-	for i := range raw {
-		raw[i] = 0
-	}
+	eventName := event.EventType
+	refIDStr := event.ReferenceID
 
 	var inboxID int64
 	if pool != nil {
 		ctx := c.Request.Context()
 		operationalPayload := map[string]any{
-			"verification_id": payload.VerificationID,
+			"verification_id": event.VerificationID,
 			"reference_id":    refIDStr,
-			"event":           event,
-			"status":          payload.Status,
-			"fraud_checks":    payload.FraudChecks,
+			"event":           eventName,
+			"event_time":      event.EventTime,
+			"version":         event.Version,
+			"status":          event.Status,
+			"fraud_checks":    event.FraudChecks,
 		}
 		inboxPayloadBytes, _ := json.Marshal(operationalPayload)
 
@@ -1308,8 +1279,8 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 			)
 			ON CONFLICT (provider, event_hash) DO NOTHING
 			RETURNING id`,
-			eventHash, ts, nullIfEmptyStr(payload.VerificationID), nullIfEmptyStr(refIDStr),
-			nullIfEmptyStr(event), nullIfEmptyStr(payload.Status), inboxPayloadBytes,
+			eventHash, ts, nullIfEmptyStr(event.VerificationID), nullIfEmptyStr(refIDStr),
+			nullIfEmptyStr(eventName), nullIfEmptyStr(event.Status), inboxPayloadBytes,
 		).Scan(&inboxID)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			slog.ErrorContext(ctx, "kyc webhook: failed to persist to inbox", "err", err, "hash", eventHash)
@@ -1336,15 +1307,11 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 		return
 	}
 
-	isDigiLocker := strings.HasPrefix(payload.VerificationID, "cf_dgl_") ||
-		strings.HasPrefix(refIDStr, "cf_dgl_") ||
-		strings.HasPrefix(event, "DIGILOCKER_")
-
-	if isDigiLocker {
+	if event.IsDigiLocker {
 		if !h.FeatureKYCDigiLocker {
 			slog.InfoContext(c.Request.Context(), "kyc webhook: digilocker disabled; acknowledging without processing",
-				"verification_id", payload.VerificationID,
-				"event", event,
+				"verification_id", event.VerificationID,
+				"event", eventName,
 			)
 			if pool != nil && inboxID > 0 {
 				_, _ = pool.Exec(c.Request.Context(), `UPDATE kyc_webhook_inbox SET processing_status = 'processed', error_message = 'digilocker disabled', processed_at = NOW() WHERE id = $1`, inboxID)
@@ -1355,7 +1322,7 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 		// Demultiplex: DigiLocker Verification Callback.
 		// Webhook is treated as an event notification/hint: ProcessDigiLockerCallback
 		// validates state and retrieves attested credentials directly from Cashfree's secure API.
-		v, err := svc.ProcessDigiLockerCallback(c.Request.Context(), payload.VerificationID, refIDStr, event, payload.Status, "cashfree:webhook")
+		v, err := svc.ProcessDigiLockerCallback(c.Request.Context(), event.VerificationID, refIDStr, eventName, event.Status, "cashfree:webhook")
 		if err != nil {
 			if pool != nil && inboxID > 0 {
 				_, _ = pool.Exec(c.Request.Context(), `UPDATE kyc_webhook_inbox SET processing_status = 'failed', error_message = 'verification_lookup_failed' WHERE id = $1`, inboxID)
@@ -1366,11 +1333,15 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 			}
 			slog.ErrorContext(c.Request.Context(), "kyc webhook: digilocker callback processing returned error",
 				"err", err,
-				"verification_id", payload.VerificationID,
+				"verification_id", event.VerificationID,
 				"ref_id", refIDStr,
-				"event", event,
+				"event", eventName,
 			)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process digilocker callback"})
+			return
+		}
+		if v == nil {
+			c.JSON(http.StatusOK, gin.H{"status": "ignored", "reason": "verification not found"})
 			return
 		}
 
@@ -1386,7 +1357,7 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 		return
 	}
 
-	vendorRef := fmt.Sprintf("cf_ocr_%v", payload.ReferenceID)
+	vendorRef := fmt.Sprintf("cf_ocr_%v", refIDStr)
 	v, err := svc.GetVerificationByVendorRefID(c.Request.Context(), vendorRef)
 	if errors.Is(err, domain.ErrVerificationNotFound) || (err == nil && v == nil) {
 		if pool != nil && inboxID > 0 {
@@ -1424,10 +1395,10 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 	}
 
 	// Record fraud flags in audit trail if detected by webhook
-	if payload.FraudChecks.IsForged || payload.FraudChecks.IsScreenshot || payload.FraudChecks.IsPhotoOfScreen {
+	if event.FraudChecks.IsForged || event.FraudChecks.IsScreenshot || event.FraudChecks.IsPhotoOfScreen {
 		slog.WarnContext(c.Request.Context(), "kyc webhook: document fraud detected in callback",
 			"verification_id", v.ID,
-			"reference_id", payload.ReferenceID,
+			"reference_id", refIDStr,
 		)
 	}
 
@@ -1437,7 +1408,7 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"status": "received",
-		"ref_id": payload.ReferenceID,
+		"ref_id": refIDStr,
 		"state":  v.Status,
 	})
 }

@@ -289,3 +289,104 @@ func TestOrderedCandidateSecrets(t *testing.T) {
 		}
 	})
 }
+
+func TestParseKYCWebhook(t *testing.T) {
+	t.Run("NestedDigiLockerV1", func(t *testing.T) {
+		raw := []byte(`{
+			"event_type": "DIGILOCKER_VERIFICATION_SUCCESS",
+			"event_time": "2026-01-01T10:00:00Z",
+			"version": "v1",
+			"data": {
+				"status": "AUTHENTICATED",
+				"verification_id": "cf_dgl_123",
+				"reference_id": 98765
+			}
+		}`)
+		ev, err := ParseKYCWebhook(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !ev.IsDigiLocker || ev.Version != "v1" || ev.EventType != "DIGILOCKER_VERIFICATION_SUCCESS" ||
+			ev.EventTime != "2026-01-01T10:00:00Z" || ev.VerificationID != "cf_dgl_123" ||
+			ev.ReferenceID != "98765" || ev.Status != "AUTHENTICATED" {
+			t.Fatalf("unexpected normalized event: %+v", ev)
+		}
+	})
+
+	t.Run("UnknownVersionRejected", func(t *testing.T) {
+		raw := []byte(`{
+			"event_type": "DIGILOCKER_VERIFICATION_SUCCESS",
+			"version": "v2",
+			"data": {"status": "AUTHENTICATED", "verification_id": "cf_dgl_123", "reference_id": 123}
+		}`)
+		if _, err := ParseKYCWebhook(raw); err == nil {
+			t.Fatal("expected unsupported version to be rejected")
+		}
+	})
+
+	t.Run("MissingIdentifiersRejected", func(t *testing.T) {
+		raw := []byte(`{
+			"event_type": "DIGILOCKER_VERIFICATION_SUCCESS",
+			"version": "v1",
+			"data": {"status": "AUTHENTICATED"}
+		}`)
+		if _, err := ParseKYCWebhook(raw); err == nil {
+			t.Fatal("expected missing identifiers to be rejected")
+		}
+	})
+
+	t.Run("InvalidReferenceIDRejected", func(t *testing.T) {
+		raw := []byte(`{
+			"event_type": "DIGILOCKER_VERIFICATION_SUCCESS",
+			"version": "v1",
+			"data": {"status": "AUTHENTICATED", "reference_id": {"nested": true}}
+		}`)
+		if _, err := ParseKYCWebhook(raw); err == nil {
+			t.Fatal("expected invalid reference_id to be rejected")
+		}
+	})
+
+	t.Run("LegacyFlatSmartOCR", func(t *testing.T) {
+		raw := []byte(`{
+			"event": "SMART_OCR_COMPLETED",
+			"reference_id": 999,
+			"status": "VALID",
+			"document_type": "AADHAAR",
+			"fraud_checks": {"is_forged": true}
+		}`)
+		ev, err := ParseKYCWebhook(raw)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ev.IsDigiLocker || ev.EventType != "SMART_OCR_COMPLETED" || ev.ReferenceID != "999" ||
+			ev.Status != "VALID" || ev.DocumentType != "AADHAAR" || !ev.FraudChecks.IsForged {
+			t.Fatalf("unexpected legacy Smart OCR event: %+v", ev)
+		}
+	})
+
+	t.Run("MalformedNestedStructureRejected", func(t *testing.T) {
+		raw := []byte(`{
+			"event_type": "DIGILOCKER_VERIFICATION_SUCCESS",
+			"version": "v1",
+			"data": "not-an-object"
+		}`)
+		if _, err := ParseKYCWebhook(raw); err == nil {
+			t.Fatal("expected malformed nested data to be rejected")
+		}
+	})
+
+	t.Run("UnknownEventTypeExplicitlyHandled", func(t *testing.T) {
+		raw := []byte(`{
+			"event_type": "SOME_UNKNOWN_EVENT",
+			"version": "v1",
+			"data": {"verification_id": "cf_dgl_unk", "status": "PENDING"}
+		}`)
+		ev, err := ParseKYCWebhook(raw)
+		if err != nil {
+			t.Fatalf("unexpected error for unknown event type with valid v1 envelope: %v", err)
+		}
+		if ev.EventType != "SOME_UNKNOWN_EVENT" || ev.VerificationID != "cf_dgl_unk" {
+			t.Fatalf("unexpected normalized event: %+v", ev)
+		}
+	})
+}
