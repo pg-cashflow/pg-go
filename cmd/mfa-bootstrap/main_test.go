@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,6 +119,176 @@ func TestValidateTargetAndAuthorize(t *testing.T) {
 		}
 		if iss.UID != "uid-ops1" || app == nil || app.UID != "uid-ops2" {
 			t.Fatalf("unexpected issuer/approver: %+v %+v", iss, app)
+		}
+	})
+}
+
+type stubTokenStore struct {
+	revokedIDs   []uuid.UUID
+	revokeResult bool
+	revokeErr    error
+	audits       []struct {
+		tokenID  uuid.UUID
+		method   string
+		outcome  string
+		revState string
+	}
+}
+
+func (s *stubTokenStore) RevokeAdminBootstrapToken(_ context.Context, tokenID uuid.UUID, _ string) (bool, error) {
+	s.revokedIDs = append(s.revokedIDs, tokenID)
+	return s.revokeResult, s.revokeErr
+}
+
+func (s *stubTokenStore) RecordBootstrapDeliveryAudit(_ context.Context, tokenID uuid.UUID, deliveryMethod, deliveryOutcome, revocationOutcome string) error {
+	s.audits = append(s.audits, struct {
+		tokenID  uuid.UUID
+		method   string
+		outcome  string
+		revState string
+	}{
+		tokenID:  tokenID,
+		method:   deliveryMethod,
+		outcome:  deliveryOutcome,
+		revState: revocationOutcome,
+	})
+	return nil
+}
+
+func TestResolveDeliveryMethod(t *testing.T) {
+	if _, _, err := resolveDeliveryMethod("", false); err == nil {
+		t.Fatalf("expected missing delivery flag to fail")
+	}
+	if _, _, err := resolveDeliveryMethod("out.txt", true); err == nil {
+		t.Fatalf("expected mutually exclusive delivery flags to fail")
+	}
+	m, p, err := resolveDeliveryMethod("  out.txt ", false)
+	if err != nil || m != deliveryFile || p != "out.txt" {
+		t.Fatalf("unexpected file delivery resolution: method=%q path=%q err=%v", m, p, err)
+	}
+	m, _, err = resolveDeliveryMethod("", true)
+	if err != nil || m != deliveryInteractive {
+		t.Fatalf("unexpected interactive resolution: method=%q err=%v", m, err)
+	}
+}
+
+func TestDeliverSecretFile(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "bootstrap.tok")
+
+	if err := deliverSecretFile(target, "secret-token-123"); err != nil {
+		t.Fatalf("deliverSecretFile failed: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read delivered file: %v", err)
+	}
+	if string(got) != "secret-token-123" {
+		t.Fatalf("unexpected file contents: %q", string(got))
+	}
+
+	// Existing file must be rejected.
+	if err := deliverSecretFile(target, "another-token"); err == nil {
+		t.Fatalf("expected existing output file to be rejected")
+	}
+
+	// Existing symlink must be rejected (if OS allows symlink creation).
+	symPath := filepath.Join(dir, "link.tok")
+	if err := os.Symlink(filepath.Join(dir, "nonexistent.tok"), symPath); err == nil {
+		if err := deliverSecretFile(symPath, "token"); err == nil {
+			t.Fatalf("expected existing symlink to be rejected")
+		}
+	}
+}
+
+func TestDeliverWithRevocation_Crisis(t *testing.T) {
+	tokenID := uuid.New()
+	plain := "super-secret-bootstrap-token"
+
+	t.Run("revokes and audits on delivery failure without leaking token", func(t *testing.T) {
+		store := &stubTokenStore{revokeResult: true}
+		var alerts []string
+		err := deliverWithRevocation(
+			context.Background(),
+			store,
+			tokenID,
+			deliveryFile,
+			"bad.tok",
+			plain,
+			func(deliveryMethod, string, string) error {
+				return errors.New("disk full")
+			},
+			func(format string, args ...any) {
+				alerts = append(alerts, format)
+			},
+		)
+		if err == nil {
+			t.Fatalf("expected delivery error")
+		}
+		if strings.Contains(err.Error(), plain) {
+			t.Fatalf("error leaked plaintext token")
+		}
+		if len(store.revokedIDs) != 1 || store.revokedIDs[0] != tokenID {
+			t.Fatalf("expected token %s to be revoked, got %+v", tokenID, store.revokedIDs)
+		}
+		if len(store.audits) != 1 || store.audits[0].outcome != "failure" || store.audits[0].revState != "revoked" {
+			t.Fatalf("unexpected audit record: %+v", store.audits)
+		}
+		if len(alerts) != 0 {
+			t.Fatalf("did not expect critical alert when revocation succeeded")
+		}
+	})
+
+	t.Run("emits critical alert when both delivery and revocation fail", func(t *testing.T) {
+		store := &stubTokenStore{revokeResult: false, revokeErr: errors.New("db down")}
+		var alerts []string
+		err := deliverWithRevocation(
+			context.Background(),
+			store,
+			tokenID,
+			deliveryInteractive,
+			"",
+			plain,
+			func(deliveryMethod, string, string) error {
+				return errors.New("no tty")
+			},
+			func(format string, args ...any) {
+				alerts = append(alerts, format)
+			},
+		)
+		if err == nil {
+			t.Fatalf("expected delivery error")
+		}
+		if len(alerts) != 1 {
+			t.Fatalf("expected 1 critical alert, got %d", len(alerts))
+		}
+		if len(store.audits) != 1 || store.audits[0].revState != "revocation_failed" {
+			t.Fatalf("unexpected audit record: %+v", store.audits)
+		}
+	})
+
+	t.Run("records success audit on successful delivery", func(t *testing.T) {
+		store := &stubTokenStore{}
+		err := deliverWithRevocation(
+			context.Background(),
+			store,
+			tokenID,
+			deliveryFile,
+			"ok.tok",
+			plain,
+			func(deliveryMethod, string, string) error {
+				return nil
+			},
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(store.revokedIDs) != 0 {
+			t.Fatalf("did not expect revocation on success")
+		}
+		if len(store.audits) != 1 || store.audits[0].outcome != "success" {
+			t.Fatalf("unexpected audit record: %+v", store.audits)
 		}
 	})
 }

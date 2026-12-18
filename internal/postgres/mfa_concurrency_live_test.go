@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"net/url"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -58,7 +60,9 @@ func TestLiveMFA_RLSElevation_And_ConcurrentReplayProtection(t *testing.T) {
 
 	// 1. Concurrent atomic bootstrap consumption + pending TOTP persistence across two replicas: exactly 1 succeeds.
 	bootHash := "live-boot-hash-" + uuid.NewString()
-	if err := repoA.CreateAdminBootstrapToken(ctx, BootstrapTokenInput{
+	// Ensure pgapp_maint is used for admin bootstrap issuance (C2-AUTH-01-E-DB).
+	maintPool := openLiveMaintPool(t, ctx, poolA, testDBURL)
+	if err := NewMFARepo(maintPool).CreateAdminBootstrapToken(ctx, BootstrapTokenInput{
 		UserID:      userID,
 		TargetRole:  "owner",
 		PropertyID:  &propID,
@@ -163,5 +167,156 @@ func TestLiveMFA_RLSElevation_And_ConcurrentReplayProtection(t *testing.T) {
 	}
 	if elevatedAfter {
 		t.Fatalf("expected replica B to reject revoked MFA elevation")
+	}
+}
+
+func openLiveMaintPool(t *testing.T, ctx context.Context, adminPool *pgxpool.Pool, testDBURL string) *pgxpool.Pool {
+	t.Helper()
+	if explicit := os.Getenv("TEST_MAINT_DATABASE_URL"); explicit != "" {
+		p, err := NewPool(ctx, explicit)
+		if err != nil {
+			t.Fatalf("connect TEST_MAINT_DATABASE_URL: %v", err)
+		}
+		t.Cleanup(func() { p.Close() })
+		return p
+	}
+	// On disposable local test DB, ensure pgapp_maint can log in for this test.
+	maintPass := "pgapp_maint_live_test_pw"
+	if _, err := adminPool.Exec(ctx, `ALTER ROLE pgapp_maint WITH LOGIN PASSWORD 'pgapp_maint_live_test_pw'`); err != nil {
+		t.Fatalf("configure pgapp_maint login on test db: %v", err)
+	}
+	u, err := url.Parse(testDBURL)
+	if err != nil {
+		t.Fatalf("parse TEST_DATABASE_URL: %v", err)
+	}
+	u.User = url.UserPassword("pgapp_maint", maintPass)
+	p, err := NewPool(ctx, u.String())
+	if err != nil {
+		t.Fatalf("connect as pgapp_maint: %v", err)
+	}
+	t.Cleanup(func() { p.Close() })
+	return p
+}
+
+// TestLiveMFA_MaintCLI_PermissionsAndRLS verifies C2-AUTH-01-E-DB, C2-AUTH-01-E-SECRET revocation/audit,
+// and single-active-token concurrency under the real pgapp_maint role on PostgreSQL 17.
+func TestLiveMFA_MaintCLI_PermissionsAndRLS(t *testing.T) {
+	adminPool, _ := setupLiveTestPool(t, 30*time.Second)
+	testDBURL := testutil.RequireDB(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	maintPool := openLiveMaintPool(t, ctx, adminPool, testDBURL)
+	if err := ValidateMaintBootstrapRole(ctx, maintPool); err != nil {
+		t.Fatalf("ValidateMaintBootstrapRole failed for pgapp_maint: %v", err)
+	}
+
+	propID := uuid.New()
+	ownerID := uuid.New()
+	mgrID := uuid.New()
+	ops1ID := uuid.New()
+	ops2ID := uuid.New()
+
+	_, err := adminPool.Exec(ctx, `
+		INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+		VALUES ($1, 'Maint Live Prop', '20 Maint St', '+919900022211', 'maint@upi', 'Maint Owner', $2, $3)
+	`, propID, "maint-owner-"+ownerID.String()[:8]+"@example.com", "MNT"+ownerID.String()[:6])
+	if err != nil {
+		t.Fatalf("seed property: %v", err)
+	}
+	defer func() {
+		_, _ = adminPool.Exec(context.Background(), `DELETE FROM users WHERE id = ANY($1)`, []uuid.UUID{ownerID, mgrID, ops1ID, ops2ID})
+		_, _ = adminPool.Exec(context.Background(), `DELETE FROM properties WHERE id = $1`, propID)
+	}()
+
+	_, err = adminPool.Exec(ctx, `
+		INSERT INTO users (id, phone, email, role, property_id, firebase_uid) VALUES
+		($1, '+919900022211', 'maint-owner@example.com', 'owner', $5, 'fb-owner-1'),
+		($2, '+919900022212', 'maint-mgr@example.com', 'manager', $5, 'fb-mgr-1'),
+		($3, '+919900022213', 'ops1@example.com', 'platform_ops', NULL, 'fb-ops-1'),
+		($4, '+919900022214', 'ops2@example.com', 'platform_ops', NULL, 'fb-ops-2')
+	`, ownerID, mgrID, ops1ID, ops2ID, propID)
+	if err != nil {
+		t.Fatalf("seed users: %v", err)
+	}
+
+	// 1. Direct unscoped users query and direct bootstrap insert MUST be blocked/denied for pgapp_maint.
+	var directRole string
+	if err := maintPool.QueryRow(ctx, `SELECT role::text FROM users WHERE id = $1`, ownerID).Scan(&directRole); err == nil {
+		t.Fatalf("expected unscoped users query as pgapp_maint to return 0 rows under RLS, got %q", directRole)
+	}
+	if _, err := maintPool.Exec(ctx, `
+		INSERT INTO user_mfa_bootstrap_tokens (user_id, target_role, property_id, token_hash, issued_by, expires_at)
+		VALUES ($1, 'owner', $2, 'direct-hash', 'uid', NOW() + interval '15 minutes')
+	`, ownerID, propID); err == nil {
+		t.Fatalf("expected direct INSERT on user_mfa_bootstrap_tokens as pgapp_maint to be denied")
+	}
+
+	maintRepo := NewMFARepo(maintPool)
+
+	// 2. Narrowly scoped SECURITY DEFINER lookups succeed as pgapp_maint.
+	role, pID, err := maintRepo.LookupBootstrapTarget(ctx, ownerID)
+	if err != nil || role != "owner" || pID == nil || *pID != propID {
+		t.Fatalf("LookupBootstrapTarget failed: role=%q prop=%v err=%v", role, pID, err)
+	}
+	admID, admEmail, admRole, active, err := maintRepo.LookupAdminByFirebaseUID(ctx, "fb-ops-1")
+	if err != nil || admID != ops1ID || admEmail != "ops1@example.com" || admRole != "platform_ops" || !active {
+		t.Fatalf("LookupAdminByFirebaseUID failed: id=%s email=%q role=%q active=%v err=%v", admID, admEmail, admRole, active, err)
+	}
+
+	// 3. Create + revoke + audit (crisis simulation) as pgapp_maint.
+	appUID := "fb-ops-2"
+	appEmail := "ops2@example.com"
+	tokID, err := maintRepo.CreateAdminBootstrapTokenWithID(ctx, BootstrapTokenInput{
+		UserID:        ops1ID,
+		TargetRole:    "platform_ops",
+		TokenHash:     "ops-hash-" + uuid.NewString(),
+		IssuerUID:     "fb-ops-1",
+		IssuerEmail:   "ops1@example.com",
+		ApproverUID:   &appUID,
+		ApproverEmail: &appEmail,
+		ExpiresAt:     time.Now().UTC().Add(15 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminBootstrapTokenWithID failed: %v", err)
+	}
+	revoked, err := maintRepo.RevokeAdminBootstrapToken(ctx, tokID, "delivery_failed")
+	if err != nil || !revoked {
+		t.Fatalf("RevokeAdminBootstrapToken failed: revoked=%v err=%v", revoked, err)
+	}
+	if err := maintRepo.RecordBootstrapDeliveryAudit(ctx, tokID, "output-file", "failure", "revoked"); err != nil {
+		t.Fatalf("RecordBootstrapDeliveryAudit failed: %v", err)
+	}
+
+	// 4. Concurrent manager bootstrap reissuance leaves exactly 1 active unrevoked token.
+	appRepoA := NewMFARepo(adminPool)
+	appRepoB := NewMFARepo(adminPool)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		r := appRepoA
+		if i == 1 {
+			r = appRepoB
+		}
+		go func(repo *MFARepo) {
+			defer wg.Done()
+			<-start
+			_ = repo.CreateManagerBootstrapToken(ctx, ownerID, propID, mgrID, "mgr-hash-"+uuid.NewString(), ownerID.String(), time.Now().UTC().Add(15*time.Minute))
+		}(r)
+	}
+	close(start)
+	wg.Wait()
+
+	var activeMgrTokens int
+	if err := adminPool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM user_mfa_bootstrap_tokens
+		WHERE user_id = $1 AND consumed_at IS NULL AND revoked_at IS NULL
+	`, mgrID).Scan(&activeMgrTokens); err != nil {
+		t.Fatalf("count active manager tokens: %v", err)
+	}
+	if activeMgrTokens != 1 {
+		t.Fatalf("expected exactly 1 active manager bootstrap token after concurrent reissuance, got %d", activeMgrTokens)
 	}
 }

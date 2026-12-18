@@ -23,7 +23,7 @@ type ProjectConfig struct {
 	AuthorizedDomains []string `json:"authorizedDomains"`
 	SignIn            struct {
 		PhoneNumber struct {
-			Enabled         bool              `json:"enabled"`
+			Enabled          bool              `json:"enabled"`
 			TestPhoneNumbers map[string]string `json:"testPhoneNumbers"`
 		} `json:"phoneNumber"`
 	} `json:"signIn"`

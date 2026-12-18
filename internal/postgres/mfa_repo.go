@@ -263,20 +263,63 @@ type BootstrapTokenInput struct {
 	ExpiresAt     time.Time
 }
 
-// CreateAdminBootstrapToken stores an admin/CLI-issued bootstrap token with authoritative UID/email records.
+// CreateAdminBootstrapToken stores an admin/CLI-issued bootstrap token via the SECURITY DEFINER DB function.
 func (r *MFARepo) CreateAdminBootstrapToken(ctx context.Context, in BootstrapTokenInput) error {
-	var approvedBy *string
-	if in.ApproverUID != nil && *in.ApproverUID != "" {
-		v := *in.ApproverUID
-		approvedBy = &v
+	_, err := r.CreateAdminBootstrapTokenWithID(ctx, in)
+	return err
+}
+
+// CreateAdminBootstrapTokenWithID stores an admin/CLI-issued bootstrap token via the SECURITY DEFINER
+// DB function and returns the created token record ID.
+func (r *MFARepo) CreateAdminBootstrapTokenWithID(ctx context.Context, in BootstrapTokenInput) (uuid.UUID, error) {
+	var approverUID, approverEmail string
+	if in.ApproverUID != nil {
+		approverUID = *in.ApproverUID
 	}
-	_, err := r.pool.Exec(ctx, `
-		INSERT INTO user_mfa_bootstrap_tokens (
-			user_id, target_role, property_id, token_hash,
-			issued_by, approved_by, issuer_uid, issuer_email, approver_uid, approver_email, expires_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	if in.ApproverEmail != nil {
+		approverEmail = *in.ApproverEmail
+	}
+	var tokenID uuid.UUID
+	err := r.pool.QueryRow(ctx, `
+		SELECT mfa_create_admin_bootstrap_token($1, $2, $3, $4, $5, $6, $7, $8, $9)
 	`, in.UserID, in.TargetRole, in.PropertyID, in.TokenHash,
-		in.IssuerUID, approvedBy, in.IssuerUID, in.IssuerEmail, in.ApproverUID, in.ApproverEmail, in.ExpiresAt)
+		in.IssuerUID, in.IssuerEmail, approverUID, approverEmail, in.ExpiresAt).Scan(&tokenID)
+	return tokenID, err
+}
+
+// LookupAdminByFirebaseUID resolves an administrator account by Firebase UID via the SECURITY DEFINER DB function.
+func (r *MFARepo) LookupAdminByFirebaseUID(ctx context.Context, uid string) (userID uuid.UUID, email, role string, active bool, err error) {
+	err = r.pool.QueryRow(ctx, `
+		SELECT user_id, email, role, is_active
+		FROM mfa_lookup_admin_by_firebase_uid($1)
+	`, uid).Scan(&userID, &email, &role, &active)
+	return userID, email, role, active, err
+}
+
+// LookupBootstrapTarget resolves an active bootstrap target user, its role, and optional property ID.
+func (r *MFARepo) LookupBootstrapTarget(ctx context.Context, userID uuid.UUID) (role string, propertyID *uuid.UUID, err error) {
+	var resolvedID uuid.UUID
+	err = r.pool.QueryRow(ctx, `
+		SELECT user_id, role, property_id
+		FROM mfa_lookup_bootstrap_target($1)
+	`, userID).Scan(&resolvedID, &role, &propertyID)
+	return role, propertyID, err
+}
+
+// RevokeAdminBootstrapToken revokes an unconsumed admin bootstrap token record (e.g. if delivery fails).
+func (r *MFARepo) RevokeAdminBootstrapToken(ctx context.Context, tokenID uuid.UUID, reason string) (bool, error) {
+	var revoked bool
+	err := r.pool.QueryRow(ctx, `
+		SELECT mfa_revoke_admin_bootstrap_token($1, $2)
+	`, tokenID, reason).Scan(&revoked)
+	return revoked, err
+}
+
+// RecordBootstrapDeliveryAudit records the delivery and revocation outcome for an admin bootstrap token.
+func (r *MFARepo) RecordBootstrapDeliveryAudit(ctx context.Context, tokenID uuid.UUID, deliveryMethod, deliveryOutcome, revocationOutcome string) error {
+	_, err := r.pool.Exec(ctx, `
+		SELECT mfa_record_bootstrap_delivery_audit($1, $2, $3, $4)
+	`, tokenID, deliveryMethod, deliveryOutcome, revocationOutcome)
 	return err
 }
 

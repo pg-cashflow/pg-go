@@ -1,0 +1,84 @@
+//go:build windows
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/user"
+	"strings"
+)
+
+func verifyTrustedParentDir(_ string, info os.FileInfo) error {
+	if info.Mode()&os.ModeIrregular != 0 {
+		return errors.New("output parent directory has irregular file mode")
+	}
+	return nil
+}
+
+func applyAndVerifyOwnerOnlyPerms(_ *os.File, path string) error {
+	curUser, err := user.Current()
+	if err != nil || strings.TrimSpace(curUser.Username) == "" {
+		return fmt.Errorf("resolve current windows user for ACL: %w", err)
+	}
+	principal := curUser.Username
+	if idx := strings.LastIndex(principal, `\`); idx >= 0 {
+		// Use DOMAIN\User or SID; icacls accepts full DOMAIN\User.
+	}
+	cmd := exec.Command("icacls", path, "/inheritance:r", "/grant:r", principal+":(R,W)")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("apply owner-only Windows ACL failed (%v): %s", err, strings.TrimSpace(string(out)))
+	}
+	verifyCmd := exec.Command("icacls", path)
+	out, err := verifyCmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("verify Windows ACL failed: %w", err)
+	}
+	aclText := strings.ToLower(string(out))
+	for _, forbidden := range []string{"everyone", "built-in\\users", "nt authority\\authenticated users"} {
+		if strings.Contains(aclText, forbidden) {
+			return fmt.Errorf("unexpected broad ACL entry %q on output file", forbidden)
+		}
+	}
+	if !strings.Contains(aclText, strings.ToLower(principal)) {
+		return errors.New("owner principal missing from verified Windows ACL")
+	}
+	return nil
+}
+
+func preflightInteractiveTTY() error {
+	con, err := os.OpenFile("CONOUT$", os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("interactive mode requires a real Windows console (CONOUT$): %w", err)
+	}
+	defer con.Close()
+	info, err := con.Stat()
+	if err != nil {
+		return fmt.Errorf("stat CONOUT$ failed: %w", err)
+	}
+	if info.Mode()&os.ModeCharDevice == 0 {
+		return errors.New("CONOUT$ is not a console character device")
+	}
+	return nil
+}
+
+func deliverInteractiveTTY(plainToken string) error {
+	con, err := os.OpenFile("CONOUT$", os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("open CONOUT$: %w", err)
+	}
+	defer con.Close()
+	info, err := con.Stat()
+	if err != nil {
+		return fmt.Errorf("stat CONOUT$: %w", err)
+	}
+	if info.Mode()&os.ModeCharDevice == 0 {
+		return errors.New("CONOUT$ is not a console character device")
+	}
+	if _, err := fmt.Fprintf(con, "\nSingle-use MFA bootstrap token (expires in 15m):\n%s\n", plainToken); err != nil {
+		return fmt.Errorf("write to CONOUT$: %w", err)
+	}
+	return nil
+}

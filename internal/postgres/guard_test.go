@@ -254,3 +254,64 @@ func TestValidateWorkerRoleConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateMaintBootstrapRoleInfo(t *testing.T) {
+	valid := RoleInfo{
+		RoleName:     "pgapp_maint",
+		IsSuperuser:  false,
+		BypassRLS:    false,
+		IsTableOwner: false,
+	}
+
+	if err := ValidateMaintBootstrapRoleInfo(valid, false); err != nil {
+		t.Fatalf("expected valid pgapp_maint role to pass, got: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		info      RoleInfo
+		unauthMem bool
+		wantSub   string
+	}{
+		{
+			name:    "rejects neondb_owner",
+			info:    RoleInfo{RoleName: "neondb_owner", BypassRLS: true},
+			wantSub: "pgapp_maint",
+		},
+		{
+			name:    "rejects pgapp_app",
+			info:    RoleInfo{RoleName: "pgapp_app"},
+			wantSub: "pgapp_maint",
+		},
+		{
+			name:    "rejects superuser",
+			info:    RoleInfo{RoleName: "pgapp_maint", IsSuperuser: true},
+			wantSub: "superuser",
+		},
+		{
+			name:    "rejects bypassrls",
+			info:    RoleInfo{RoleName: "pgapp_maint", BypassRLS: true},
+			wantSub: "BYPASSRLS",
+		},
+		{
+			name:    "rejects table owner",
+			info:    RoleInfo{RoleName: "pgapp_maint", IsTableOwner: true},
+			wantSub: "own tables",
+		},
+		{
+			name:      "rejects unauthorized SET ROLE membership",
+			info:      valid,
+			unauthMem: true,
+			wantSub:   "SET ROLE membership",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateMaintBootstrapRoleInfo(tc.info, tc.unauthMem)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantSub, err)
+			}
+		})
+	}
+}

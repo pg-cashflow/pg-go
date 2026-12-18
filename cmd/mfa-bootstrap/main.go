@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/config"
 	"github.com/pg-cashflow/pg-go/internal/domain"
@@ -31,21 +30,14 @@ type adminLookup interface {
 	LookupActiveAdminByUID(ctx context.Context, uid string) (userID uuid.UUID, email string, role domain.Role, active bool, err error)
 }
 
-type pgAdminLookup struct{ pool *pgxpool.Pool }
+type pgAdminLookup struct{ repo *postgres.MFARepo }
 
 func (l pgAdminLookup) LookupActiveAdminByUID(ctx context.Context, uid string) (uuid.UUID, string, domain.Role, bool, error) {
-	var id uuid.UUID
-	var email, roleStr string
-	var disabledAt *time.Time
-	err := l.pool.QueryRow(ctx, `
-		SELECT id, COALESCE(email, ''), role::text, disabled_at
-		FROM users
-		WHERE firebase_uid = $1
-	`, uid).Scan(&id, &email, &roleStr, &disabledAt)
+	id, email, roleStr, active, err := l.repo.LookupAdminByFirebaseUID(ctx, uid)
 	if err != nil {
 		return uuid.Nil, "", "", false, err
 	}
-	return id, strings.ToLower(strings.TrimSpace(email)), domain.Role(roleStr), disabledAt == nil, nil
+	return id, strings.ToLower(strings.TrimSpace(email)), domain.Role(roleStr), active, nil
 }
 
 func parseAllowlist(raw string) map[string]bool {
@@ -165,7 +157,19 @@ func main() {
 	targetRoleFlag := flag.String("target-role", "", "Expected target role (owner or platform_ops)")
 	issuerStdin := flag.Bool("issuer-id-token-stdin", false, "Read issuer Firebase ID token from stdin")
 	approverStdin := flag.Bool("approver-id-token-stdin", false, "Read second-person approver Firebase ID token from stdin (required for platform_ops)")
+	outputFile := flag.String("output-file", "", "Write plaintext bootstrap token to a new owner-only file (mutually exclusive with -interactive)")
+	interactive := flag.Bool("interactive", false, "Display plaintext bootstrap token on the interactive terminal only (mutually exclusive with -output-file)")
 	flag.Parse()
+
+	method, outPath, err := resolveDeliveryMethod(*outputFile, *interactive)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mfa-bootstrap: %v\n", err)
+		os.Exit(2)
+	}
+	if err := preflightDelivery(method, outPath); err != nil {
+		fmt.Fprintf(os.Stderr, "mfa-bootstrap: delivery preflight failed: %v\n", err)
+		os.Exit(2)
+	}
 
 	uid, err := uuid.Parse(strings.TrimSpace(*userIDStr))
 	if err != nil {
@@ -201,20 +205,26 @@ func main() {
 		os.Exit(1)
 	}
 
-	dbURL := cfg.DatabaseMaintURL
+	dbURL := strings.TrimSpace(cfg.DatabaseMaintURL)
 	if dbURL == "" {
-		dbURL = cfg.DatabaseURL
+		fmt.Fprintln(os.Stderr, "mfa-bootstrap: DATABASE_MAINT_URL is required (fallback to DATABASE_URL is prohibited)")
+		os.Exit(1)
 	}
 	pool, err := postgres.NewPool(ctx, dbURL)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "mfa-bootstrap: db connect failed: %v\n", err)
+		fmt.Fprintln(os.Stderr, "mfa-bootstrap: db connect failed")
 		os.Exit(1)
 	}
 	defer pool.Close()
 
-	var roleStr string
-	var propID *uuid.UUID
-	if err := pool.QueryRow(ctx, `SELECT role::text, property_id FROM users WHERE id = $1 AND disabled_at IS NULL`, uid).Scan(&roleStr, &propID); err != nil {
+	if err := postgres.ValidateMaintBootstrapRole(ctx, pool); err != nil {
+		fmt.Fprintf(os.Stderr, "mfa-bootstrap: database role validation failed: %v\n", err)
+		os.Exit(1)
+	}
+
+	mfaRepo := postgres.NewMFARepo(pool)
+	roleStr, propID, err := mfaRepo.LookupBootstrapTarget(ctx, uid)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "mfa-bootstrap: active target user lookup failed: %v\n", err)
 		os.Exit(1)
 	}
@@ -242,7 +252,7 @@ func main() {
 		approverTok = tokens[1]
 	}
 
-	issuer, approver, err := validateTargetAndAuthorize(ctx, targetRole, verifier, pgAdminLookup{pool: pool}, tokens[0], approverTok, allowlist, time.Now().UTC())
+	issuer, approver, err := validateTargetAndAuthorize(ctx, targetRole, verifier, pgAdminLookup{repo: mfaRepo}, tokens[0], approverTok, allowlist, time.Now().UTC())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mfa-bootstrap: %v\n", err)
 		os.Exit(1)
@@ -269,9 +279,16 @@ func main() {
 		in.ApproverUID = &u
 		in.ApproverEmail = &e
 	}
-	if err := postgres.NewMFARepo(pool).CreateAdminBootstrapToken(ctx, in); err != nil {
+	tokenID, err := mfaRepo.CreateAdminBootstrapTokenWithID(ctx, in)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "mfa-bootstrap: persist token failed: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Printf("user_id=%s role=%s issuer_uid=%s expires_at=%s bootstrap_token=%s\n", uid, roleStr, issuer.UID, exp.Format(time.RFC3339), plain)
+	if err := deliverWithRevocation(ctx, mfaRepo, tokenID, method, outPath, plain, defaultDeliverToken, func(format string, args ...any) {
+		fmt.Fprintf(os.Stderr, format, args...)
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "mfa-bootstrap: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("issuance_id=%s user_id=%s role=%s issuer_uid=%s expires_at=%s delivery=%s\n", tokenID, uid, roleStr, issuer.UID, exp.Format(time.RFC3339), method)
 }

@@ -64,6 +64,57 @@ func ValidateStartupRoles(ctx context.Context, maintPool, appPool *pgxpool.Pool,
 	return ValidateRolesConfig(maintInfo, appInfo, maintURL, appURL, appEnv)
 }
 
+// ValidateMaintBootstrapRoleInfo checks that a RoleInfo and privileged-membership flag
+// satisfy the strict pgapp_maint boundary required by cmd/mfa-bootstrap.
+func ValidateMaintBootstrapRoleInfo(info RoleInfo, hasUnauthorizedRoleMember bool) error {
+	if info.RoleName != "pgapp_maint" {
+		return fmt.Errorf("mfa-bootstrap requires current_user 'pgapp_maint', got %q", info.RoleName)
+	}
+	if info.IsSuperuser {
+		return errors.New("mfa-bootstrap role must not be superuser")
+	}
+	if info.BypassRLS {
+		return errors.New("mfa-bootstrap role must not have BYPASSRLS")
+	}
+	if info.IsTableOwner {
+		return errors.New("mfa-bootstrap role must not own tables in public schema")
+	}
+	if hasUnauthorizedRoleMember {
+		return errors.New("mfa-bootstrap role must not have SET ROLE membership in privileged, superuser, or BYPASSRLS roles")
+	}
+	return nil
+}
+
+// ValidateMaintBootstrapRole verifies against PostgreSQL that the pool is connected as pgapp_maint
+// without superuser, BYPASSRLS, table ownership, or unauthorized privileged role memberships.
+func ValidateMaintBootstrapRole(ctx context.Context, pool *pgxpool.Pool) error {
+	if pool == nil {
+		return errors.New("nil database pool")
+	}
+	info, err := QueryRoleInfo(ctx, pool)
+	if err != nil {
+		return err
+	}
+	var hasUnauthorized bool
+	err = pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_roles r
+			WHERE r.rolname <> current_user
+			  AND (
+				r.rolsuper
+				OR r.rolbypassrls
+				OR r.rolname IN ('pgapp_auth_writer', 'pgapp_platform_ops', 'neondb_owner')
+			  )
+			  AND pg_has_role(session_user, r.oid, 'MEMBER')
+		)
+	`).Scan(&hasUnauthorized)
+	if err != nil {
+		return fmt.Errorf("inspect privileged role memberships: %w", err)
+	}
+	return ValidateMaintBootstrapRoleInfo(info, hasUnauthorized)
+}
+
 // ValidateRolesConfig validates inspected roles against security requirements.
 func ValidateRolesConfig(maintInfo, appInfo RoleInfo, maintURL, appURL, appEnv string) error {
 	if appEnv == "production" {
