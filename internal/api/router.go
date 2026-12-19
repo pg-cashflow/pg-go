@@ -60,7 +60,8 @@ type Deps struct {
 	WebhookIntentLookup  WebhookIntentLookup
 	WebhookDueLookup     WebhookDueLookup
 	IntentLifecycle      IntentLifecycle
-	FeatureKYCDigiLocker bool
+	FeatureKYCDigiLocker   bool
+	FeatureMinorOnboarding bool
 	PaymentLookup        PaymentLookup
 	Collector            *collector.Service
 	CashfreeSecret       string

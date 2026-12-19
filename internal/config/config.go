@@ -79,6 +79,7 @@ type Config struct {
 	KYCDocCryptoKeys                            map[byte][]byte
 	KYCVerificationValidityDays                 int
 	FeatureKYCDigiLocker                        bool
+	FeatureMinorOnboarding                      bool
 	CashfreeKYCDigiLockerVerifyAccountPreflight bool
 	RefundWindowDays                            int
 	CashfreePayoutClientID                      string
@@ -194,6 +195,7 @@ func Load() (*Config, error) {
 		KYCDocCryptoKey:                   strings.TrimSpace(os.Getenv("KYC_DOC_CRYPTO_KEY")),
 		KYCVerificationValidityDays:       envIntOr("KYC_VERIFICATION_VALIDITY_DAYS", 0),
 		FeatureKYCDigiLocker:              envBoolDefaultTrue("FEATURE_KYC_DIGILOCKER"),
+		FeatureMinorOnboarding:            envBoolDefaultFalse("FEATURE_MINOR_ONBOARDING"),
 		CashfreeKYCDigiLockerVerifyAccountPreflight: envBoolDefaultFalse("CASHFREE_KYC_DIGILOCKER_VERIFY_ACCOUNT_PREFLIGHT"),
 		RefundWindowDays:           envIntOr("REFUND_WINDOW_DAYS", 120),
 		FinanceEnabled:             envBoolDefaultTrue("FINANCE_ENABLED"),

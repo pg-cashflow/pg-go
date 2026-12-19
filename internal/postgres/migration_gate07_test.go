@@ -38,11 +38,47 @@ func TestGate07_MigrationSequenceContinuity(t *testing.T) {
 		t.Fatalf("expected at least 44 migration files, found %d", len(versions))
 	}
 
-	// Verify continuous numbering from 001 to N
-	for i, name := range versions {
-		expectedPrefix := fmt.Sprintf("%03d_", i+1)
-		if !strings.HasPrefix(name, expectedPrefix) {
-			t.Errorf("migration sequence gap detected at index %d: expected prefix %s, got file %s", i, expectedPrefix, name)
+	// Historical prefix collision explicitly preserved so existing schema_migrations
+	// filenames and checksums are never mutated (C2-MIG-01).
+	knownDuplicatePrefix := map[string][]string{
+		"170": {
+			"170_auth_audit_spool_receipts.sql",
+			"170_mfa_bootstrap_canonical_identity.sql",
+		},
+	}
+
+	byPrefix := make(map[string][]string)
+	var prefixes []string
+	for _, name := range versions {
+		m := seqRegex.FindStringSubmatch(name)
+		p := m[1]
+		if _, seen := byPrefix[p]; !seen {
+			prefixes = append(prefixes, p)
+		}
+		byPrefix[p] = append(byPrefix[p], name)
+	}
+	sort.Strings(prefixes)
+
+	// Verify continuous numbering from 001 to len(prefixes) with no gaps.
+	for i, p := range prefixes {
+		expectedPrefix := fmt.Sprintf("%03d", i+1)
+		if p != expectedPrefix {
+			t.Errorf("migration sequence gap detected at unique index %d: expected prefix %s, got %s (files: %v)", i, expectedPrefix, p, byPrefix[p])
+		}
+		files := byPrefix[p]
+		sort.Strings(files)
+		if len(files) > 1 {
+			allowed, ok := knownDuplicatePrefix[p]
+			if !ok || strings.Join(files, ",") != strings.Join(allowed, ",") {
+				t.Errorf("unexpected duplicate migration prefix %s: got %v (only documented historical 170 collision is permitted)", p, files)
+			}
+		}
+	}
+
+	// Verify newly added forward migrations 172 and 173 remain unique.
+	for _, p := range []string{"172", "173"} {
+		if len(byPrefix[p]) != 1 {
+			t.Errorf("expected exactly 1 migration with prefix %s, got %v", p, byPrefix[p])
 		}
 	}
 }

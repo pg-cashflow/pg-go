@@ -10,17 +10,23 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// expectedMFAFunctions maps each mfa_* SECURITY DEFINER helper to whether
-// runtime role pgapp_app is explicitly permitted to EXECUTE it.
-var expectedMFAFunctions = map[string]bool{
-	"mfa_complete_initial_owner_bootstrap": true,  // internal/postgres/mfa_repo.go:124,266
-	"mfa_create_admin_bootstrap_token":     false, // pgapp_maint CLI only
-	"mfa_create_manager_bootstrap_token":   true,  // internal/postgres/mfa_repo.go:513
-	"mfa_lookup_admin_by_firebase_uid":     false, // pgapp_maint CLI only
-	"mfa_lookup_bootstrap_target":          false, // pgapp_maint CLI only
-	"mfa_record_bootstrap_delivery_audit":  false, // pgapp_maint CLI only
-	"mfa_resolve_firebase_identity":        false, // internal helper for pgapp_auth_writer functions
-	"mfa_revoke_admin_bootstrap_token":     false, // pgapp_maint CLI only
+type expectedMFAPriv struct {
+	appExec   bool
+	maintExec bool
+}
+
+// expectedMFAFunctions maps each mfa_* SECURITY DEFINER helper to the exact
+// runtime (pgapp_app) and maintenance (pgapp_maint) EXECUTE allowlist.
+// Neither pgapp_worker nor PUBLIC may execute any of these functions.
+var expectedMFAFunctions = map[string]expectedMFAPriv{
+	"mfa_complete_initial_owner_bootstrap": {appExec: true, maintExec: false},  // internal/postgres/mfa_repo.go:124,266
+	"mfa_create_admin_bootstrap_token":     {appExec: false, maintExec: true},  // pgapp_maint CLI (migrations 168-171)
+	"mfa_create_manager_bootstrap_token":   {appExec: true, maintExec: false},  // internal/postgres/mfa_repo.go:513
+	"mfa_lookup_admin_by_firebase_uid":     {appExec: false, maintExec: true},  // pgapp_maint CLI (migrations 168-171)
+	"mfa_lookup_bootstrap_target":          {appExec: false, maintExec: true},  // pgapp_maint CLI (migrations 168-171)
+	"mfa_record_bootstrap_delivery_audit":  {appExec: false, maintExec: true},  // pgapp_maint CLI (migrations 168-171)
+	"mfa_resolve_firebase_identity":        {appExec: false, maintExec: false}, // internal helper for pgapp_auth_writer functions
+	"mfa_revoke_admin_bootstrap_token":     {appExec: false, maintExec: true},  // pgapp_maint CLI (migrations 168-171)
 }
 
 // TestLiveC2DB01_MFABootstrapStateRuntimePrivileges verifies migrations 172 & 173:
@@ -151,7 +157,7 @@ func TestLiveC2DB01_MFABootstrapStateRuntimePrivileges(t *testing.T) {
 	seen := make(map[string]bool, len(funcs))
 	for _, f := range funcs {
 		seen[f.name] = true
-		wantAppExec, isExpected := expectedMFAFunctions[f.name]
+		wantPriv, isExpected := expectedMFAFunctions[f.name]
 		if !isExpected {
 			t.Errorf("unexpected mfa_* SECURITY DEFINER function %q in public schema", f.name)
 		}
@@ -183,15 +189,20 @@ func TestLiveC2DB01_MFABootstrapStateRuntimePrivileges(t *testing.T) {
 			t.Errorf("SECURITY: function %s grants EXECUTE to PUBLIC", f.name)
 		}
 
-		// Enforce exact per-function EXECUTE allowlist for pgapp_app and always deny pgapp_worker.
-		var appCanExec bool
+		// Enforce exact per-function EXECUTE allowlist for pgapp_app & pgapp_maint; always deny pgapp_worker.
+		var appCanExec, maintCanExec, workerCanExec bool
 		if err := pool.QueryRow(ctx, `SELECT has_function_privilege('pgapp_app', $1::oid, 'EXECUTE')`, f.oid).Scan(&appCanExec); err != nil {
 			t.Fatalf("has_function_privilege(pgapp_app, %s): %v", f.name, err)
 		}
-		if appCanExec != wantAppExec {
-			t.Errorf("SECURITY: pgapp_app EXECUTE on %s = %v, want %v", f.name, appCanExec, wantAppExec)
+		if appCanExec != wantPriv.appExec {
+			t.Errorf("SECURITY: pgapp_app EXECUTE on %s = %v, want %v", f.name, appCanExec, wantPriv.appExec)
 		}
-		var workerCanExec bool
+		if err := pool.QueryRow(ctx, `SELECT has_function_privilege('pgapp_maint', $1::oid, 'EXECUTE')`, f.oid).Scan(&maintCanExec); err != nil {
+			t.Fatalf("has_function_privilege(pgapp_maint, %s): %v", f.name, err)
+		}
+		if maintCanExec != wantPriv.maintExec {
+			t.Errorf("SECURITY: pgapp_maint EXECUTE on %s = %v, want %v", f.name, maintCanExec, wantPriv.maintExec)
+		}
 		if err := pool.QueryRow(ctx, `SELECT has_function_privilege('pgapp_worker', $1::oid, 'EXECUTE')`, f.oid).Scan(&workerCanExec); err != nil {
 			t.Fatalf("has_function_privilege(pgapp_worker, %s): %v", f.name, err)
 		}

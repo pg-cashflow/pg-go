@@ -10,7 +10,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // DigiLocker client for Cashfree Secure ID (Verification Suite).
@@ -276,13 +278,28 @@ func (c *Client) GetDigiLockerStatus(ctx context.Context, verificationID string)
 	}, nil
 }
 
-// isMaskedAadhaar verifies that an Aadhaar number is properly masked (e.g. XXXXXXXX1234,
-// XXXX-XXXX-1234, or ********1234). It strictly rejects unmasked 12-digit Aadhaar numbers
-// to comply with UIDAI guidelines and DPDP Section 8(5).
-func isMaskedAadhaar(s string) bool {
-	s = strings.TrimSpace(s)
-	clean := strings.ReplaceAll(strings.ReplaceAll(s, "-", ""), " ", "")
-	if len(clean) != 12 {
+// isMaskedAadhaarBytes verifies that a JSON string token containing an Aadhaar number is
+// properly masked (e.g. XXXXXXXX1234, XXXX-XXXX-1234, or ********1234) without converting
+// an unmasked 12-digit number into an immutable Go string.
+func isMaskedAadhaarBytes(raw []byte) bool {
+	s := bytes.TrimSpace(raw)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = s[1 : len(s)-1]
+	}
+	s = bytes.TrimSpace(s)
+	var clean [12]byte
+	n := 0
+	for _, b := range s {
+		if b == '-' || b == ' ' {
+			continue
+		}
+		if n >= 12 {
+			return false
+		}
+		clean[n] = b
+		n++
+	}
+	if n != 12 {
 		return false
 	}
 	for i := 0; i < 8; i++ {
@@ -298,6 +315,35 @@ func isMaskedAadhaar(s string) bool {
 		}
 	}
 	return true
+}
+
+func zeroBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
+}
+
+func parseRetryAfter(val string) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(val); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// isMaskedAadhaar verifies that an Aadhaar number is properly masked (e.g. XXXXXXXX1234,
+// XXXX-XXXX-1234, or ********1234). It strictly rejects unmasked 12-digit Aadhaar numbers
+// to comply with UIDAI guidelines and DPDP Section 8(5).
+func isMaskedAadhaar(s string) bool {
+	return isMaskedAadhaarBytes([]byte(s))
 }
 
 // GetDigiLockerAadhaar fetches the Aadhaar details after the session is AUTHENTICATED.
@@ -317,21 +363,27 @@ func (c *Client) GetDigiLockerAadhaar(ctx context.Context, verificationID string
 	if err != nil {
 		return nil, err
 	}
+	// C3-DATA-01: Clear mutable HTTP response buffer before returning.
+	defer zeroBytes(raw)
 	if status == http.StatusAccepted {
 		return nil, ErrDigiLockerPending
 	}
 	var out struct {
-		VerificationID string     `json:"verification_id"`
-		ReferenceID    ProviderID `json:"reference_id"`
-		Status         string     `json:"status"`
-		UID            string     `json:"uid"`
-		AadhaarNumber  string     `json:"aadhaar_number"`
-		Name           string     `json:"name"`
-		DOB            string     `json:"dob"`
-		Gender         string     `json:"gender"`
-		YearOfBirth    int        `json:"year_of_birth"`
-		PhotoLink      string     `json:"photo_link"`
+		VerificationID string          `json:"verification_id"`
+		ReferenceID    ProviderID      `json:"reference_id"`
+		Status         string          `json:"status"`
+		UID            json.RawMessage `json:"uid"`
+		AadhaarNumber  json.RawMessage `json:"aadhaar_number"`
+		Name           string          `json:"name"`
+		DOB            string          `json:"dob"`
+		Gender         string          `json:"gender"`
+		YearOfBirth    int             `json:"year_of_birth"`
+		PhotoLink      string          `json:"photo_link"`
 	}
+	defer func() {
+		zeroBytes(out.UID)
+		zeroBytes(out.AadhaarNumber)
+	}()
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, &CorruptDocumentError{Reason: "digilocker aadhaar: invalid json"}
 	}
@@ -348,20 +400,25 @@ func (c *Client) GetDigiLockerAadhaar(ctx context.Context, verificationID string
 		return nil, &CorruptDocumentError{Reason: "digilocker aadhaar: unexpected status " + out.Status}
 	}
 
-	rawUID := strings.TrimSpace(out.UID)
-	if rawUID == "" {
-		rawUID = strings.TrimSpace(out.AadhaarNumber)
+	rawUID := bytes.TrimSpace(out.UID)
+	if len(rawUID) == 0 || bytes.Equal(rawUID, []byte("null")) || bytes.Equal(rawUID, []byte(`""`)) {
+		rawUID = bytes.TrimSpace(out.AadhaarNumber)
 	}
 
 	// A "SUCCESS" without identity fields must never reach the verification pipeline.
-	if strings.TrimSpace(out.Name) == "" || rawUID == "" ||
+	if strings.TrimSpace(out.Name) == "" || len(rawUID) == 0 || bytes.Equal(rawUID, []byte("null")) || bytes.Equal(rawUID, []byte(`""`)) ||
 		(strings.TrimSpace(out.DOB) == "" && out.YearOfBirth == 0) {
 		return nil, &CorruptDocumentError{Reason: "digilocker aadhaar: success response is missing identity fields"}
 	}
-	if !isMaskedAadhaar(rawUID) {
+	// C3-DATA-01: Validate masking on the mutable byte slice BEFORE creating a Go string.
+	if !isMaskedAadhaarBytes(rawUID) {
 		return nil, &CorruptDocumentError{Reason: "digilocker aadhaar: UID/aadhaar_number is not properly masked"}
 	}
-	res.MaskedUID = rawUID
+	var maskedUID string
+	if err := json.Unmarshal(rawUID, &maskedUID); err != nil {
+		return nil, &CorruptDocumentError{Reason: "digilocker aadhaar: invalid masked uid format"}
+	}
+	res.MaskedUID = strings.TrimSpace(maskedUID)
 	res.Name = strings.TrimSpace(out.Name)
 	res.DOB = strings.TrimSpace(out.DOB)
 	res.Gender = strings.TrimSpace(out.Gender)
@@ -422,10 +479,18 @@ func (c *Client) digiLockerDo(ctx context.Context, method, path string, query ur
 		return nil, 0, fmt.Errorf("cashfree digilocker: read response body: %w", readErr)
 	}
 	if len(b) > maxDigiLockerResponseBytes {
+		zeroBytes(b)
 		return nil, 0, &CorruptDocumentError{Reason: "digilocker response exceeds maximum size of 1 MiB"}
 	}
 	if resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, &APIError{StatusCode: resp.StatusCode, Status: resp.Status, Body: string(b)}
+		bodyStr := string(b)
+		zeroBytes(b)
+		return nil, resp.StatusCode, &APIError{
+			StatusCode: resp.StatusCode,
+			Status:     resp.Status,
+			Body:       bodyStr,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+		}
 	}
 	return b, resp.StatusCode, nil
 }

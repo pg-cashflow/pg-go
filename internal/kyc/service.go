@@ -586,6 +586,15 @@ func (s *Service) VerifyDocument(
 	if s.cashfree != nil {
 		resp, err = s.cashfree.UploadDocument(ctx, bytes.NewReader(fileBytes), filename, normDocType, correlationID)
 		if err != nil {
+			if retryAfter, rateLimited := isProviderRateLimitError(err); rateLimited {
+				reason := "provider_rate_limited"
+				if retryAfter > 0 {
+					reason = fmt.Sprintf("provider_rate_limited:retry_after=%s", retryAfter.Round(time.Second))
+				}
+				_ = s.repo.MarkRequestUnknownTx(ctx, pending.ID, reason, actor, leaseToken)
+				pending.Status = domain.KYCStatusRequestUnknown
+				return pending, fmt.Errorf("%w: rate limited (%v)", ErrProviderUnavailable, err)
+			}
 			if isProviderOperationalError(err) {
 				if expRepo, ok := s.repo.(interface {
 					ExpireVerificationTx(ctx context.Context, verificationID uuid.UUID, reason, actor string, leaseToken ...uuid.UUID) error
@@ -984,6 +993,18 @@ func (s *Service) InitiateDigiLockerVerification(ctx context.Context, tenantID u
 		UserFlow:       userFlow,
 	})
 	if err != nil {
+		if retryAfter, rateLimited := isProviderRateLimitError(err); rateLimited {
+			// C3-RETRY-01: HTTP 429 is a transient provider throttle, NOT an expired
+			// KYC attempt. Mark request_unknown so reconciliation/retry can handle it
+			// safely without consuming the tenant's verification as expired.
+			reason := "provider_rate_limited"
+			if retryAfter > 0 {
+				reason = fmt.Sprintf("provider_rate_limited:retry_after=%s", retryAfter.Round(time.Second))
+			}
+			_ = s.repo.MarkRequestUnknownTx(ctx, pending.ID, reason, actor, leaseToken)
+			pending.Status = domain.KYCStatusRequestUnknown
+			return pending, "", fmt.Errorf("%w: rate limited (%v)", ErrProviderUnavailable, err)
+		}
 		if isProviderOperationalError(err) {
 			if expRepo, ok := s.repo.(interface {
 				ExpireVerificationTx(ctx context.Context, verificationID uuid.UUID, reason, actor string, leaseToken ...uuid.UUID) error
@@ -1027,6 +1048,17 @@ func isAmbiguousTransportError(err error) bool {
 		strings.Contains(msg, "eof")
 }
 
+func isProviderRateLimitError(err error) (time.Duration, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var apiErr *cashfree.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusTooManyRequests {
+		return apiErr.RetryAfter, true
+	}
+	return 0, false
+}
+
 func isProviderOperationalError(err error) bool {
 	if err == nil {
 		return false
@@ -1034,8 +1066,7 @@ func isProviderOperationalError(err error) bool {
 	var apiErr *cashfree.APIError
 	if errors.As(err, &apiErr) {
 		return apiErr.StatusCode == http.StatusUnauthorized ||
-			apiErr.StatusCode == http.StatusForbidden ||
-			apiErr.StatusCode == http.StatusTooManyRequests
+			apiErr.StatusCode == http.StatusForbidden
 	}
 	return false
 }
@@ -1104,32 +1135,43 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 		v.CFReferenceID = &cfRefID
 	}
 
-	// Terminal states and completed retrieval (pending_manual_review) are immutable to callbacks.
+	// C3-STATE-01: Terminal states (including failed) and completed retrieval
+	// (pending_manual_review) are immutable to subsequent callbacks.
 	if v.Status == domain.KYCStatusPendingManualReview ||
 		v.Status == domain.KYCStatusVerified ||
 		v.Status == domain.KYCStatusRejected ||
 		v.Status == domain.KYCStatusRevoked ||
-		v.Status == domain.KYCStatusExpired {
+		v.Status == domain.KYCStatusExpired ||
+		v.Status == domain.KYCStatusFailed {
 		return v, nil
+	}
+
+	expireOrFail := func(reason string) (*domain.KYCVerification, error) {
+		if expRepo, ok := s.repo.(interface {
+			ExpireVerificationTx(ctx context.Context, verificationID uuid.UUID, reason, actor string, leaseToken ...uuid.UUID) error
+		}); ok {
+			if err := expRepo.ExpireVerificationTx(ctx, v.ID, reason, actor); err != nil {
+				return nil, fmt.Errorf("kyc service: expire verification on %s: %w", reason, err)
+			}
+			return s.repo.GetVerificationByID(ctx, v.ID)
+		}
+		if err := s.repo.FailVerificationTx(ctx, v.ID, reason, actor); err != nil {
+			return nil, fmt.Errorf("kyc service: fail verification on %s: %w", reason, err)
+		}
+		return s.repo.GetVerificationByID(ctx, v.ID)
 	}
 
 	// Handle link expiration / user consent failure events
 	switch eventType {
 	case domain.WebhookEventDigiLockerLinkExpired:
-		if err := s.repo.FailVerificationTx(ctx, v.ID, "LINK_EXPIRED", actor); err != nil {
-			return nil, fmt.Errorf("kyc service: fail verification on link expired: %w", err)
-		}
-		return s.repo.GetVerificationByID(ctx, v.ID)
+		return expireOrFail("LINK_EXPIRED")
 	case domain.WebhookEventDigiLockerConsentDenied:
 		if err := s.repo.FailVerificationTx(ctx, v.ID, "CONSENT_DENIED", actor); err != nil {
 			return nil, fmt.Errorf("kyc service: fail verification on consent denied: %w", err)
 		}
 		return s.repo.GetVerificationByID(ctx, v.ID)
 	case domain.WebhookEventDigiLockerConsentExpired:
-		if err := s.repo.FailVerificationTx(ctx, v.ID, "CONSENT_EXPIRED", actor); err != nil {
-			return nil, fmt.Errorf("kyc service: fail verification on consent expired: %w", err)
-		}
-		return s.repo.GetVerificationByID(ctx, v.ID)
+		return expireOrFail("CONSENT_EXPIRED")
 	case domain.WebhookEventDigiLockerFailure:
 		if err := s.repo.FailVerificationTx(ctx, v.ID, "VERIFICATION_FAILURE", actor); err != nil {
 			return nil, fmt.Errorf("kyc service: fail verification on verification failure: %w", err)
@@ -1138,10 +1180,7 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 	}
 
 	if status == string(cashfree.DigiLockerExpired) {
-		if err := s.repo.FailVerificationTx(ctx, v.ID, "LINK_EXPIRED", actor); err != nil {
-			return nil, fmt.Errorf("kyc service: fail verification on expired status: %w", err)
-		}
-		return s.repo.GetVerificationByID(ctx, v.ID)
+		return expireOrFail("LINK_EXPIRED")
 	}
 	if status == string(cashfree.DigiLockerConsentDenied) {
 		if err := s.repo.FailVerificationTx(ctx, v.ID, "CONSENT_DENIED", actor); err != nil {

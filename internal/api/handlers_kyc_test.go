@@ -747,6 +747,7 @@ func TestTenantKYCUpload_RejectsMultipleFiles(t *testing.T) {
 
 	h := &Handlers{
 		Deps: Deps{
+			FeatureMinorOnboarding: true,
 			KYCSvc: &fakeKYCSvc{},
 		},
 	}
@@ -1024,8 +1025,9 @@ func TestOwnerRecordGuardianConsent_Success(t *testing.T) {
 	}
 	tStore := &stubTenantStoreForKYC{tenant: tenant}
 	h := &Handlers{Deps: Deps{
-		KYCSvc:      &fakeKYCSvc{},
-		TenantStore: tStore,
+		KYCSvc:                 &fakeKYCSvc{},
+		TenantStore:            tStore,
+		FeatureMinorOnboarding: true,
 	}}
 	r.POST("/api/owner/tenants/:id/kyc/guardian-consent", h.OwnerRecordGuardianConsent)
 
@@ -1064,9 +1066,10 @@ func TestOwnerRequestGuardianConsentOTP_Success(t *testing.T) {
 	tStore := &stubTenantStoreForKYC{tenant: tenant}
 	authStub := &stubAuthService{}
 	h := &Handlers{Deps: Deps{
-		KYCSvc:      &fakeKYCSvc{},
-		TenantStore: tStore,
-		Auth:        authStub,
+		KYCSvc:                 &fakeKYCSvc{},
+		TenantStore:            tStore,
+		Auth:                   authStub,
+		FeatureMinorOnboarding: true,
 	}}
 	r.POST("/api/owner/tenants/:id/kyc/guardian-consent/request-otp", h.OwnerRequestGuardianConsentOTP)
 
@@ -1105,9 +1108,10 @@ func TestOwnerRecordGuardianConsent_WithOTP(t *testing.T) {
 	tStore := &stubTenantStoreForKYC{tenant: tenant}
 	authStub := &stubAuthService{}
 	h := &Handlers{Deps: Deps{
-		KYCSvc:      &fakeKYCSvc{},
-		TenantStore: tStore,
-		Auth:        authStub,
+		KYCSvc:                 &fakeKYCSvc{},
+		TenantStore:            tStore,
+		Auth:                   authStub,
+		FeatureMinorOnboarding: true,
 	}}
 	r.POST("/api/owner/tenants/:id/kyc/guardian-consent", h.OwnerRecordGuardianConsent)
 
@@ -1233,6 +1237,7 @@ func TestTenantPayable_MinorGate(t *testing.T) {
 
 	h := &Handlers{
 		Deps: Deps{
+			FeatureMinorOnboarding: true,
 			KYCSvc: &fakeKYCSvc{
 				statusFn: func(ctx context.Context, tid uuid.UUID) (*domain.KYCVerification, *domain.KYCConsent, error) {
 					return &domain.KYCVerification{

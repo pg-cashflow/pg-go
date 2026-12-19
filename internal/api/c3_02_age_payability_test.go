@@ -36,7 +36,28 @@ func TestC302_TenantPayability_AgeAndGuardianInvariants(t *testing.T) {
 		}
 	})
 
+	t.Run("MinorBlockedWhenFeatureDisabled", func(t *testing.T) {
+		futureMD := now.AddDate(2, 0, 0)
+		verifiedAt := now.Add(-time.Hour)
+		minor := &domain.Tenant{
+			ID:                        uuid.New(),
+			Status:                    domain.TenantStatusActive,
+			MajorityDate:              &futureMD,
+			GuardianConsentVerifiedAt: &verifiedAt,
+		}
+		ok, reason, err := h.tenantPayability(context.Background(), minor)
+		if err != nil || ok || reason != "MINOR_NOT_SUPPORTED" {
+			t.Fatalf("expected minor to be blocked with MINOR_NOT_SUPPORTED when FeatureMinorOnboarding=false, got (%v, %q, %v)", ok, reason, err)
+		}
+	})
+
 	t.Run("GuardianApproval_DoesNotBypassMinorStatus", func(t *testing.T) {
+		hEnabled := &Handlers{
+			Deps: Deps{
+				FeatureMinorOnboarding: true,
+				KYCSvc:                 h.KYCSvc,
+			},
+		}
 		futureMD := now.AddDate(2, 0, 0)
 		verifiedAt := now.Add(-time.Hour)
 		minor := &domain.Tenant{
@@ -51,9 +72,9 @@ func TestC302_TenantPayability_AgeAndGuardianInvariants(t *testing.T) {
 		if minor.GamificationActive(now) {
 			t.Fatal("expected minor with guardian consent NOT to bypass minor gamification restriction")
 		}
-		ok, reason, err := h.tenantPayability(context.Background(), minor)
+		ok, reason, err := hEnabled.tenantPayability(context.Background(), minor)
 		if err != nil || !ok || reason != "" {
-			t.Fatalf("expected minor with verified guardian consent to be payable, got (%v, %q, %v)", ok, reason, err)
+			t.Fatalf("expected minor with verified guardian consent to be payable when FeatureMinorOnboarding=true, got (%v, %q, %v)", ok, reason, err)
 		}
 	})
 }

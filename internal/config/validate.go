@@ -86,6 +86,13 @@ func (c *Config) ValidateForRealDeployment() error {
 		errs = append(errs, "KYC_IDENTITY_SECRET (or KYC_IDENTITY_SECRETS) is required when Cashfree KYC credentials are set")
 	}
 
+	// C3-WH-01: Dedicated KYC webhook secret required when Cashfree KYC is configured
+	// (no fallback to general payment gateway CashfreeWebhookSecret).
+	if (strings.TrimSpace(c.CashfreeKYCAppID) != "" || strings.TrimSpace(c.CashfreeKYCSecretKey) != "") &&
+		strings.TrimSpace(c.CashfreeKYCWebhookSecret) == "" && len(c.CashfreeKYCWebhookSecrets) == 0 {
+		errs = append(errs, "CASHFREE_KYC_WEBHOOK_SECRET (or CASHFREE_KYC_WEBHOOK_SECRETS) is required when Cashfree KYC credentials are set")
+	}
+
 	// Invariant: KYC_DOC_CRYPTO_KEY is mandatory whenever KYC is enabled (DPDP Section 8(5))
 	kycEnabled := strings.TrimSpace(c.KYCIdentitySecret) != "" || len(c.KYCIdentitySecrets) > 0
 	if kycEnabled {

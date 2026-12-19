@@ -814,6 +814,35 @@ func (r *KYCRepo) ListRequestUnknownVerifications(ctx context.Context, limit int
 	return results, rows.Err()
 }
 
+// ListStalePendingVerifications returns DigiLocker verifications stuck in pending status
+// older than olderThan so background reconciliation can recover missed webhooks (C3-REC-01).
+func (r *KYCRepo) ListStalePendingVerifications(ctx context.Context, olderThan time.Time, limit int) ([]*domain.KYCVerification, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := r.db.Query(ctx, `
+		SELECT `+kycVerificationCols+`
+		FROM kyc_verification
+		WHERE status = 'pending' AND method = 'digilocker' AND created_at <= $1
+		ORDER BY created_at ASC
+		LIMIT $2
+	`, olderThan.UTC(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("kyc: list stale pending: %w", err)
+	}
+	defer rows.Close()
+
+	var results []*domain.KYCVerification
+	for rows.Next() {
+		v, err := r.scanKYCVerification(rows)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, v)
+	}
+	return results, rows.Err()
+}
+
 // GetActiveVerificationByTenant retrieves any currently pending, under-review, or verified verification for a tenant.
 func (r *KYCRepo) GetActiveVerificationByTenant(ctx context.Context, tenantID uuid.UUID) (*domain.KYCVerification, error) {
 	return r.scanKYCVerification(r.db.QueryRow(ctx, `

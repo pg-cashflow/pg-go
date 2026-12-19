@@ -74,7 +74,8 @@ func (r *KYCReconciler) Start(ctx context.Context, interval time.Duration) {
 	}
 }
 
-// ReconcileBatch processes up to limit verifications currently in request_unknown status.
+// ReconcileBatch processes up to limit verifications currently in request_unknown status,
+// plus stale pending DigiLocker sessions whose webhooks may have been lost (C3-REC-01).
 func (r *KYCReconciler) ReconcileBatch(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 {
 		limit = 50
@@ -84,9 +85,24 @@ func (r *KYCReconciler) ReconcileBatch(ctx context.Context, limit int) (int, err
 		return 0, fmt.Errorf("kyc reconciler: list request_unknown: %w", err)
 	}
 
+	remaining := limit - len(items)
+	if remaining > 0 {
+		if staleRepo, ok := r.repo.(interface {
+			ListStalePendingVerifications(ctx context.Context, olderThan time.Time, limit int) ([]*domain.KYCVerification, error)
+		}); ok {
+			cutoff := r.nowFn().UTC().Add(-2 * time.Minute)
+			staleItems, staleErr := staleRepo.ListStalePendingVerifications(ctx, cutoff, remaining)
+			if staleErr != nil {
+				slog.WarnContext(ctx, "kyc reconciler: list stale pending failed", "err", staleErr)
+			} else {
+				items = append(items, staleItems...)
+			}
+		}
+	}
+
 	reconciled := 0
 	for _, v := range items {
-		if v == nil || v.Status != domain.KYCStatusRequestUnknown {
+		if v == nil || (v.Status != domain.KYCStatusRequestUnknown && v.Status != domain.KYCStatusPending) {
 			continue
 		}
 		if err := r.reconcileSingle(ctx, v); err != nil {

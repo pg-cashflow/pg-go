@@ -664,19 +664,67 @@ func (s *Service) Vacate(ctx context.Context, tenantID uuid.UUID) error {
 				return fmt.Errorf("supersede open payment intents: %w", err)
 			}
 
-			// 4. Retire active KYC verifications upon departure (mark expired)
+			// 4. C3-RET-01: Atomically retire active KYC verifications and purge DB-resident
+			// identity PII/documents upon tenant departure (preserving minimal consent/audit evidence).
 			_, err = tx.Exec(ctx, `
 				UPDATE kyc_verification
-				SET status='expired', updated_at=NOW()
-				WHERE tenant_id=$1 AND status IN ('verified', 'pending', 'pending_manual_review')`,
+				SET status = CASE
+						WHEN status IN ('verified', 'pending', 'request_unknown', 'pending_manual_review') THEN 'expired'
+						ELSE status
+					END,
+					masked_uid = NULL,
+					identity_hash = NULL,
+					attested_photo_bytes = NULL,
+					photo_stored = FALSE,
+					document_bytes = NULL,
+					document_content_type = NULL,
+					document_url = NULL,
+					ocr_data = NULL,
+					updated_at = NOW()
+				WHERE tenant_id = $1`,
 				tenantID,
 			)
 			if err != nil {
-				return fmt.Errorf("retire kyc on vacate: %w", err)
+				return fmt.Errorf("purge kyc on vacate: %w", err)
 			}
 
-			// 5. Update tenant status to vacated
-			_, err = tx.Exec(ctx, `UPDATE tenants SET status=$2, updated_at=NOW() WHERE id=$1`, tenantID, domain.TenantStatusVacated)
+			// 4b. Delete temporary candidate identity hashes for the vacated tenant.
+			_, err = tx.Exec(ctx, `DELETE FROM kyc_identity_hash_candidates WHERE tenant_id = $1`, tenantID)
+			if err != nil {
+				return fmt.Errorf("delete kyc candidate hashes on vacate: %w", err)
+			}
+
+			// 4c. Reconcile any queued webhook inbox items so delayed callbacks cannot repopulate PII.
+			_, err = tx.Exec(ctx, `
+				UPDATE kyc_webhook_inbox
+				SET processing_status = 'processed',
+					processed_at = NOW(),
+					error_message = 'tenant_vacated',
+					claim_token = NULL,
+					lease_expires_at = NULL
+				WHERE processing_status IN ('pending', 'processing', 'failed')
+				  AND (
+					verification_id IN (SELECT vendor_reference_id FROM kyc_verification WHERE tenant_id = $1 AND vendor_reference_id <> '')
+					OR reference_id IN (SELECT cf_reference_id FROM kyc_verification WHERE tenant_id = $1 AND cf_reference_id IS NOT NULL)
+				  )`,
+				tenantID,
+			)
+			if err != nil {
+				return fmt.Errorf("reconcile kyc inbox on vacate: %w", err)
+			}
+
+			// 5. Update tenant status to vacated and clear profile identity/guardian PII.
+			_, err = tx.Exec(ctx, `
+				UPDATE tenants
+				SET status = $2,
+					aadhaar_last4 = NULL,
+					guardian_name = NULL,
+					guardian_phone = NULL,
+					guardian_relation = NULL,
+					guardian_kyc_reference_id = NULL,
+					guardian_consent_verified_at = NULL,
+					updated_at = NOW()
+				WHERE id = $1`, tenantID, domain.TenantStatusVacated)
 			if err != nil {
 				return fmt.Errorf("update tenant status: %w", err)
 			}

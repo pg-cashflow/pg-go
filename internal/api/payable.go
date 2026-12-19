@@ -17,6 +17,12 @@ func (h *Handlers) tenantPayability(ctx context.Context, t *domain.Tenant) (bool
 	age := t.AgeStatus(time.Now().UTC())
 	switch age {
 	case domain.AgeStateMinor:
+		// C3-MINOR-01: Adult-only launch gate. Unless FEATURE_MINOR_ONBOARDING is
+		// explicitly enabled after DPDP Rule 10 guardian verification is verified,
+		// minor payment access is strictly blocked server-side while preserving records.
+		if !h.FeatureMinorOnboarding {
+			return false, "MINOR_NOT_SUPPORTED", nil
+		}
 		// Minor requires explicit reviewer-approved guardian consent (guardian_consent_verified_at != nil).
 		// Submission method/reference is audit metadata; approval timestamp is the single source of truth.
 		if t.GuardianConsentVerifiedAt == nil {

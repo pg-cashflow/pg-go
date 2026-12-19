@@ -38,6 +38,9 @@ var CanonicalConsentCatalog = map[string]map[string]string{
 		"ta-IN": "DPDP சட்டத்திற்கு இணங்க, PG தங்குமிடம் பதிவுகளுக்காக எனது அடையாள விவரங்கள் சரிபார்க்கப்பட்டு சேமிக்கப்படுவதை நான் ஒப்புக்கொள்கிறேன்.",
 		"kn-IN": "DPDP ಕಾಯ್ದೆಗೆ ಅನುಗುಣವಾಗಿ PG ವಾಸದ ದಾಖಲೆಗಳಿಗಾಗಿ ನನ್ನ ಗುರುತಿನ ವಿವರಗಳನ್ನು ಪರಿಶೀಲಿಸಲು ಮತ್ತು ಸಂಗ್ರಹಿಸಲು ನಾನು ಸಮ್ಮತಿಸುತ್ತೇನೆ.",
 	},
+	"v1.1": {
+		"en-IN": "I voluntarily consent to the collection and verification of my masked Aadhaar reference (last 4 digits only, never my full 12-digit number), name, date of birth, gender, and verification photograph via my chosen method (DigiLocker, Secure QR, or document upload) solely for PG occupancy verification, manual owner review, and payment eligibility. Verification data is shared only with the property owner/manager for review and, where selected, Cashfree Secure ID as verification processor. Source documents and derived identity data are erased upon consent revocation or tenancy departure; minimal consent and audit records are retained as required by law. I may withdraw consent at any time from my tenant KYC settings, or choose an alternative offline verification method.",
+	},
 }
 
 // ResolveConsentText returns the canonical server-owned text for a given version and locale.

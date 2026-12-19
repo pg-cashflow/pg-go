@@ -668,6 +668,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		IntentLifecycle:                 intentLifecycle,
 		OrderSettler:                    orderSettler,
 		FeatureKYCDigiLocker:            cfg.FeatureKYCDigiLocker,
+		FeatureMinorOnboarding:          cfg.FeatureMinorOnboarding,
 		PaymentLookup:                   maintPaymentRepo,
 		GatewayPaymentRepo:              maintPaymentRepo,
 		PaymentIntentQuarantine:         quarantineRepo,

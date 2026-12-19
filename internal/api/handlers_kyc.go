@@ -671,6 +671,10 @@ type requestGuardianConsentOTPBody struct {
 
 // OwnerRequestGuardianConsentOTP handles POST /api/owner/tenants/:id/kyc/guardian-consent/request-otp.
 func (h *Handlers) OwnerRequestGuardianConsentOTP(c *gin.Context) {
+	if !h.FeatureMinorOnboarding {
+		c.JSON(http.StatusForbidden, gin.H{"error": "minor tenant onboarding is disabled", "code": "MINOR_NOT_SUPPORTED"})
+		return
+	}
 	propertyID, ok := propertyIDFromClaims(c)
 	if !ok {
 		return
@@ -719,6 +723,10 @@ func (h *Handlers) OwnerRequestGuardianConsentOTP(c *gin.Context) {
 
 // OwnerRecordGuardianConsent handles POST /api/owner/tenants/:id/kyc/guardian-consent.
 func (h *Handlers) OwnerRecordGuardianConsent(c *gin.Context) {
+	if !h.FeatureMinorOnboarding {
+		c.JSON(http.StatusForbidden, gin.H{"error": "minor tenant onboarding is disabled", "code": "MINOR_NOT_SUPPORTED"})
+		return
+	}
 	svc := h.kycSvcOrErr(c)
 	if svc == nil {
 		return
@@ -1177,15 +1185,11 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 	}
 	c.Request.Body = io.NopCloser(bytes.NewReader(raw))
 
-	// Secrets hierarchy: KYC-specific secret first, fallback to general Cashfree secret
-	primarySec := h.CashfreeKYCWebhookSecret
-	if primarySec == "" {
-		primarySec = h.CashfreeSecret
-	}
+	// C3-WH-01: Strict secret isolation — KYC webhooks require a dedicated
+	// CASHFREE_KYC_WEBHOOK_SECRET (or versioned CASHFREE_KYC_WEBHOOK_SECRETS).
+	// Never fall back to the general payment gateway CashfreeSecret.
+	primarySec := strings.TrimSpace(h.CashfreeKYCWebhookSecret)
 	candidateSecrets := cashfree.OrderedCandidateSecrets(primarySec, h.CashfreeKYCWebhookSecrets)
-	if len(candidateSecrets) == 0 && len(h.CashfreeSecrets) > 0 {
-		candidateSecrets = cashfree.OrderedCandidateSecrets(primarySec, h.CashfreeSecrets)
-	}
 	if len(candidateSecrets) == 0 {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "kyc webhook secret not configured"})
 		return
@@ -1210,6 +1214,15 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 		return
 	}
 
+	// C3-WH-02: Bind event deduplication hash to the exact verified raw payload
+	// (plus timestamp header) before clearing raw bytes from memory, so distinct
+	// signed payloads (e.g. altered fraud_checks) cannot collapse to one hash.
+	hasher := sha256.New()
+	hasher.Write([]byte(ts))
+	hasher.Write([]byte{':'})
+	hasher.Write(raw)
+	eventHash := hex.EncodeToString(hasher.Sum(nil))
+
 	event, err := cashfree.ParseKYCWebhook(raw)
 	for i := range raw {
 		raw[i] = 0
@@ -1218,9 +1231,6 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid kyc webhook payload"})
 		return
 	}
-
-	eventHashBytes := sha256.Sum256([]byte(ts + ":" + event.EventType + ":" + event.VerificationID + ":" + event.ReferenceID + ":" + event.Status))
-	eventHash := hex.EncodeToString(eventHashBytes[:])
 
 	// Pre-drift Idempotency Suppression:
 	// Acknowledge retried delivery of already-received KYC callbacks with 200 OK
