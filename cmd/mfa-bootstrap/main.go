@@ -1,5 +1,6 @@
 // Command mfa-bootstrap issues a single-use, 15-minute TOTP enrollment bootstrap token
 // for an owner or platform_ops account using Firebase ID-token authentication on stdin.
+//m12:validate-maintenance privileged one-shot bootstrap CLI requiring explicit DATABASE_MAINT_URL, ValidateMaintBootstrapRole, Firebase auth freshness, admin allowlist, and two-person approval for platform_ops
 package main
 
 import (

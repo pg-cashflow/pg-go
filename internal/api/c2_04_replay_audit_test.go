@@ -149,4 +149,37 @@ func TestC2_04_ReplayAuditLostErrorIsDurableAndDeduplicated(t *testing.T) {
 			t.Fatalf("expected handler fallback to record exactly 1 event with 0 spooled (recorded=%d spooled=%d)", len(store.events), outbox.PendingCount())
 		}
 	})
+
+	t.Run("spool write failure degrades readiness tracker", func(t *testing.T) {
+		// Point spoolPath at an existing directory so Enqueue fails with a real filesystem error.
+		badSpoolDir := t.TempDir()
+		outbox := &AuthAuditDurableOutbox{spoolPath: badSpoolDir}
+		readiness := auth.NewAuditReadinessTracker()
+		store := &c204RecordingAuditStore{err: errors.New("db temporarily down")}
+		h := &Handlers{Deps: Deps{
+			AppEnv:             "test",
+			Auth:               &c204AuditOwnedAuthStub{rotateErr: lostErr},
+			AuthAudit:          store,
+			AuthAuditOutbox:    outbox,
+			AuthAuditReadiness: readiness,
+		}}
+
+		r := gin.New()
+		r.POST("/api/auth/refresh", h.AuthRefresh)
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/refresh", nil)
+		req.AddCookie(&http.Cookie{Name: RefreshCookieName, Value: "replayed-refresh-token"})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 when replay detected despite total audit failure, got %d (body=%s)", w.Code, w.Body.String())
+		}
+		snap := readiness.Snapshot()
+		if snap.Healthy {
+			t.Fatalf("expected audit readiness to be degraded after DB+spool failure, got healthy=true")
+		}
+		if snap.Reason != "total_audit_loss" {
+			t.Fatalf("expected degraded reason total_audit_loss, got %q", snap.Reason)
+		}
+	})
 }

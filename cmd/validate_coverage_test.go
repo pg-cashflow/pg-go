@@ -8,11 +8,31 @@ import (
 	"testing"
 )
 
-const exemptMarker = "//m12:validate-exempt"
+const (
+	exemptMarker      = "//m12:validate-exempt"
+	maintenanceMarker = "//m12:validate-maintenance"
+)
+
+func markerReason(content, marker string) string {
+	idx := strings.Index(content, marker)
+	if idx == -1 {
+		return ""
+	}
+	remainder := content[idx+len(marker):]
+	if eol := strings.Index(remainder, "\n"); eol != -1 {
+		remainder = remainder[:eol]
+	}
+	return strings.TrimSpace(remainder)
+}
 
 // checkCmdDirectory validates that all binaries in cmdDir (except server):
-// 1. Either declare //m12:validate-exempt <reason> OR call ValidateForRealDeployment.
-// 2. Non-exempt recurring jobs connect via DatabaseWorkerURL and call ValidateWorkerRole (ADR-030 / R5).
+//  1. Declare exactly one classification:
+//     - //m12:validate-exempt <reason> (no deployment validation required), OR
+//     - //m12:validate-maintenance <reason> (maintenance CLI: must call requireExplicitMaintDBURL
+//       and ValidateMaintBootstrapRole, prohibiting fallback to DATABASE_URL), OR
+//     - ValidateForRealDeployment (worker CLI: must connect via DatabaseWorkerURL and call
+//       ValidateWorkerRole per ADR-030 / R5).
+//  2. Reject unclassified commands and conflicting classifications.
 func checkCmdDirectory(cmdDir string) ([]string, error) {
 	entries, err := os.ReadDir(cmdDir)
 	if err != nil {
@@ -41,27 +61,45 @@ func checkCmdDirectory(cmdDir string) ([]string, error) {
 
 		hasValidate := strings.Contains(content, "ValidateForRealDeployment")
 		hasExempt := strings.Contains(content, exemptMarker)
+		hasMaint := strings.Contains(content, maintenanceMarker)
 
-		if !hasValidate && !hasExempt {
-			violations = append(violations, fmt.Sprintf("%s: missing ValidateForRealDeployment and %s annotation", binName, exemptMarker))
+		classCount := 0
+		if hasValidate {
+			classCount++
+		}
+		if hasExempt {
+			classCount++
+		}
+		if hasMaint {
+			classCount++
+		}
+
+		if classCount == 0 {
+			violations = append(violations, fmt.Sprintf("%s: missing ValidateForRealDeployment, %s, or %s annotation", binName, maintenanceMarker, exemptMarker))
+			continue
+		}
+		if classCount > 1 {
+			violations = append(violations, fmt.Sprintf("%s: conflicting command classifications (must declare exactly one of ValidateForRealDeployment, %s, or %s)", binName, maintenanceMarker, exemptMarker))
 			continue
 		}
 
-		if hasExempt {
-			// Require a non-empty reason after the marker
-			idx := strings.Index(content, exemptMarker)
-			remainder := content[idx+len(exemptMarker):]
-			eol := strings.Index(remainder, "\n")
-			line := remainder
-			if eol != -1 {
-				line = remainder[:eol]
-			}
-			reason := strings.TrimSpace(line)
-			if reason == "" {
+		switch {
+		case hasExempt:
+			if markerReason(content, exemptMarker) == "" {
 				violations = append(violations, fmt.Sprintf("%s: %s marker requires a documented reason", binName, exemptMarker))
 			}
-		} else {
-			// Recurring jobs must connect via DatabaseWorkerURL and call ValidateWorkerRole (ADR-030)
+		case hasMaint:
+			if markerReason(content, maintenanceMarker) == "" {
+				violations = append(violations, fmt.Sprintf("%s: %s marker requires a documented reason", binName, maintenanceMarker))
+			}
+			if !strings.Contains(content, "requireExplicitMaintDBURL") {
+				violations = append(violations, fmt.Sprintf("%s: maintenance CLI must call requireExplicitMaintDBURL", binName))
+			}
+			if !strings.Contains(content, "ValidateMaintBootstrapRole") {
+				violations = append(violations, fmt.Sprintf("%s: maintenance CLI must call postgres.ValidateMaintBootstrapRole", binName))
+			}
+		default:
+			// Recurring worker jobs must connect via DatabaseWorkerURL and call ValidateWorkerRole (ADR-030)
 			if !strings.Contains(content, "DatabaseWorkerURL") {
 				violations = append(violations, fmt.Sprintf("%s: non-exempt job must connect via DatabaseWorkerURL", binName))
 			}
@@ -182,4 +220,114 @@ func TestCommandValidationCoverage_NegativeFixture(t *testing.T) {
 	if len(violations) != 0 {
 		t.Fatalf("expected 0 violations for valid exempt binary, got: %v", violations)
 	}
+}
+
+func TestCommandValidationCoverage_Categories(t *testing.T) {
+	writeMain := func(dir, name, code string) string {
+		binDir := filepath.Join(dir, name)
+		if err := os.MkdirAll(binDir, 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "main.go"), []byte(code), 0644); err != nil {
+			t.Fatalf("write %s/main.go: %v", name, err)
+		}
+		return binDir
+	}
+
+	t.Run("accepts valid worker CLI", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeMain(tmp, "good-worker", `package main
+func main() {
+	_ = cfg.ValidateForRealDeployment()
+	_ = cfg.DatabaseWorkerURL
+	_ = postgres.ValidateWorkerRole(ctx, pool)
+}
+`)
+		violations, err := checkCmdDirectory(tmp)
+		if err != nil || len(violations) != 0 {
+			t.Fatalf("expected 0 violations for valid worker CLI, got err=%v violations=%v", err, violations)
+		}
+	})
+
+	t.Run("accepts valid maintenance CLI", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeMain(tmp, "good-maint", `//m12:validate-maintenance privileged bootstrap CLI
+package main
+func main() {
+	_, _ = requireExplicitMaintDBURL()
+	_ = postgres.ValidateMaintBootstrapRole(ctx, pool)
+}
+`)
+		violations, err := checkCmdDirectory(tmp)
+		if err != nil || len(violations) != 0 {
+			t.Fatalf("expected 0 violations for valid maintenance CLI, got err=%v violations=%v", err, violations)
+		}
+	})
+
+	t.Run("rejects maintenance CLI without explicit URL validation", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeMain(tmp, "maint-no-url", `//m12:validate-maintenance privileged bootstrap CLI
+package main
+func main() {
+	_ = postgres.ValidateMaintBootstrapRole(ctx, pool)
+}
+`)
+		violations, err := checkCmdDirectory(tmp)
+		if err != nil || len(violations) != 1 || !strings.Contains(violations[0], "requireExplicitMaintDBURL") {
+			t.Fatalf("expected requireExplicitMaintDBURL violation, got err=%v violations=%v", err, violations)
+		}
+	})
+
+	t.Run("rejects maintenance CLI without role validation", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeMain(tmp, "maint-no-role", `//m12:validate-maintenance privileged bootstrap CLI
+package main
+func main() {
+	_, _ = requireExplicitMaintDBURL()
+}
+`)
+		violations, err := checkCmdDirectory(tmp)
+		if err != nil || len(violations) != 1 || !strings.Contains(violations[0], "ValidateMaintBootstrapRole") {
+			t.Fatalf("expected ValidateMaintBootstrapRole violation, got err=%v violations=%v", err, violations)
+		}
+	})
+
+	t.Run("rejects maintenance CLI without reason", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeMain(tmp, "maint-no-reason", `//m12:validate-maintenance
+package main
+func main() {
+	_, _ = requireExplicitMaintDBURL()
+	_ = postgres.ValidateMaintBootstrapRole(ctx, pool)
+}
+`)
+		violations, err := checkCmdDirectory(tmp)
+		if err != nil || len(violations) != 1 || !strings.Contains(violations[0], "documented reason") {
+			t.Fatalf("expected documented reason violation, got err=%v violations=%v", err, violations)
+		}
+	})
+
+	t.Run("rejects conflicting classifications", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeMain(tmp, "conflict-maint-exempt", `//m12:validate-maintenance privileged CLI
+//m12:validate-exempt should not coexist
+package main
+func main() {}
+`)
+		writeMain(tmp, "conflict-worker-maint", `//m12:validate-maintenance privileged CLI
+package main
+func main() {
+	_ = cfg.ValidateForRealDeployment()
+}
+`)
+		violations, err := checkCmdDirectory(tmp)
+		if err != nil || len(violations) != 2 {
+			t.Fatalf("expected 2 conflicting classification violations, got err=%v violations=%v", err, violations)
+		}
+		for _, v := range violations {
+			if !strings.Contains(v, "conflicting command classifications") {
+				t.Fatalf("expected conflicting classification message, got: %s", v)
+			}
+		}
+	})
 }

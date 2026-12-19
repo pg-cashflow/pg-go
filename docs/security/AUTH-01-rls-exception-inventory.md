@@ -100,3 +100,28 @@ go test ./internal/postgres `
 - `TestLiveSQL_RLSDeepVerifyPG17` — **PASS** (after matching migration 154's `app.current_role = 'tenant'` GUC in the smoke test)
 - `TestLiveIDOR_RLSIsolationAndForceRLS` — **PASS**
 - `TestLivePhase5_RLSPoolReuseAndConcurrency` (commit/rollback GUC reset, cross-property payment/due write isolation, concurrent pool reuse) — **PASS**
+
+## 4. Complete Sensitive Database-Object Inventory (Beyond `property_id` Ratchet)
+
+The `rls_property_scope_ratchet.sql` script scans ordinary tables in `public` that contain a `property_id` column. A full static scan across all `migrations/*.sql` files identified:
+
+- **Total `CREATE TABLE` definitions:** 131
+- **Views / Materialized views:** 0 / 0
+- **Partitioned tables:** 0 (all `PARTITION BY` occurrences are SQL window functions)
+- **Non-`public` tables:** 0
+- **Tables explicitly covered by `FORCE ROW LEVEL SECURITY` in static SQL + DO-block loops (057, 127, 128, 149):** 108
+
+### Classification of the 23 Tables Outside the Direct `FORCE RLS` Regex Scan
+
+| Table | Category | Classification / Control | Live PG17 Verification Needed |
+| --- | --- | --- | --- |
+| `due_referral_adjustments`, `menu_votes`, `tenant_milestone_awards`, `tenant_streak_due_events`, `reminder_logs` | Child / tenant-scoped operational | No direct `property_id` `FORCE RLS` match in static scan; confirm parent-FK or app-layer scoping | Confirm `pg_class.relforcerowsecurity` & `pg_policies` |
+| `kyc_audit_log`, `kyc_consent`, `kyc_failure_log`, `kyc_in_flight_lock`, `kyc_otp_attempt_log`, `kyc_verification` | Tenant KYC / PII | Tenant-scoped KYC lifecycle; `kyc_in_flight_lock` also hardened in migration 128 | Confirm RLS / role grants in live PG17 catalog |
+| `refresh_tokens`, `otp_requests`, `user_identities`, `user_preferences` | Auth / User-scoped | Pre-property auth & session tables; `user_identities` restricted from `pgapp_auth_lookup` (153) with narrow grants to `pgapp_auth_writer` (170) | Confirm `pgapp_app` privileges and policy scope |
+| `mfa_bootstrap_state` | Privileged MFA bootstrap | `REVOKE ALL FROM PUBLIC`; `SELECT, INSERT, UPDATE` granted only to `pgapp_auth_writer` (migration 170) | Confirm no `pgapp_app` / `PUBLIC` grant |
+| `auth_audit_spool_receipts` | Audit spool deduplication | `SELECT, INSERT, DELETE` granted to `pgapp_app, pgapp_maint` (migration 170); idempotency receipt table | Confirm minimal grants & retention |
+| `properties` | Tenant/owner root entity | Root property table; `SELECT` granted to `pgapp_platform_ops` (migration 145) | Confirm cross-tenant isolation in live catalog |
+| `webhook_events`, `processed_webhook_events`, `rate_limit_bucket`, `resource_leases` | Global / Worker infrastructure | Shared webhook dedup, rate limiting, and lease fencing tables (no `property_id` tenant ownership) | Confirm worker/app grant separation |
+| `schema_migrations` | Internal migration metadata | `REVOKE ALL` from `pgapp_app, pgapp_maint` (058) and `pgapp_worker` (069) | Confirmed denied to runtime roles |
+
+> **Note:** Static migration scanning cannot replace inspecting the live `pg_class` / `pg_policy` / `information_schema.role_table_grants` catalogs against an isolated PostgreSQL 17 database (`TEST_DATABASE_URL`). Rerun the live SQL suites once `TEST_DATABASE_URL` is configured.
