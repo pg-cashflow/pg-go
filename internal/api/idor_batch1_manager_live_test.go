@@ -181,13 +181,13 @@ func TestIDORBatch1_ManagerRoutes_LivePG(t *testing.T) {
 		VALUES ($1,$2,$3,$4,'rent','paid',100000,100000,$5,$6,$7)`,
 		dueA, propA.propID, propA.tenantID, "D"+uuid.New().String()[:7], now, now.AddDate(0, 1, 0), now)
 	h.exec(t, `INSERT INTO payments (id, property_id, due_id, tenant_id, amount, provider, provider_payment_id, cf_payment_id, matched_by, recorded_by, matched_at, is_unapplied, created_at)
-		VALUES ($1,$2,$3,$4,100000,'cashfree',$5,$5,'webhook',$6,NOW(),false,NOW())`,
+		VALUES ($1,$2,$3,$4,100000,'cashfree',$5,$5,'cashfree',$6,NOW(),false,NOW())`,
 		payA, propA.propID, dueA, propA.tenantID, "CF"+uuid.New().String()[:10], propA.ownerID)
 	h.exec(t, `INSERT INTO gateway_refunds (
 		id, payment_id, property_id, provider, refund_reference, idempotency_key,
 		amount_paise, status, source, initiated_by, reason, created_at, updated_at
-	) VALUES ($1,$2,$3,'cashfree',$4,$5,10000,'pending','owner','manager','idor cancel test',NOW(),NOW())`,
-		refundA, payA, propA.propID, "RF"+uuid.New().String()[:8], "IDEM-"+uuid.NewString())
+	) VALUES ($1,$2,$3,'cashfree',$4,$5,10000,'pending','owner',$6,'idor cancel test',NOW(),NOW())`,
+		refundA, payA, propA.propID, "RF"+uuid.New().String()[:8], "IDEM-"+uuid.NewString(), propA.ownerID)
 
 	t.Run("GET /api/manager/payments/:id/refunds", func(t *testing.T) {
 		path := "/api/manager/payments/" + payA.String() + "/refunds"
