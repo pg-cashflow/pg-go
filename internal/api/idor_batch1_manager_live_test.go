@@ -179,6 +179,8 @@ func TestIDORBatch1_ManagerRoutes_LivePG(t *testing.T) {
 	dueA := uuid.New()
 	payA := uuid.New()
 	refundA := uuid.New()
+	refundReference := "RF" + uuid.New().String()[:8]
+	orderID := "order_idor_" + uuid.New().String()
 	now := time.Now().UTC()
 	h.exec(t, `INSERT INTO dues (id, property_id, tenant_id, due_code, kind, status, amount, original_amount, period_start, period_end, due_date)
 		VALUES ($1,$2,$3,$4,'rent','paid',100000,100000,$5,$6,$7)`,
@@ -193,9 +195,9 @@ func TestIDORBatch1_ManagerRoutes_LivePG(t *testing.T) {
 	if err := postgres.WithinTx(seedCtx, h.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(seedCtx, `INSERT INTO gateway_refunds (
 			id, payment_id, property_id, provider, refund_reference, idempotency_key,
-			amount_paise, status, source, initiated_by, reason, created_at, updated_at
-		) VALUES ($1,$2,$3,'cashfree',$4,$5,10000,'pending','owner',$6,'idor cancel test',NOW(),NOW())`,
-			refundA, payA, propA.propID, "RF"+uuid.New().String()[:8], "IDEM-"+uuid.NewString(), propA.ownerID); err != nil {
+			amount_paise, status, source, initiated_by, reason, raw_response, created_at, updated_at
+		) VALUES ($1,$2,$3,'cashfree',$4,$5,10000,'pending','owner',$6,'idor cancel test',jsonb_build_object('order_id',$7),NOW(),NOW())`,
+			refundA, payA, propA.propID, refundReference, "IDEM-"+uuid.NewString(), propA.ownerID, orderID); err != nil {
 			return err
 		}
 		_, err := tx.Exec(seedCtx, `INSERT INTO refund_allocations (refund_id, due_id, amount_paise, created_at)
@@ -265,7 +267,11 @@ func TestIDORBatch1_ManagerRoutes_LivePG(t *testing.T) {
 
 	t.Run("POST /api/manager/payments/:id/refunds/:refund_id/cancel", func(t *testing.T) {
 		path := fmt.Sprintf("/api/manager/payments/%s/refunds/%s/cancel", payA, refundA)
-		payload := map[string]string{"reason": "duplicate refund request"}
+		payload := map[string]string{
+			"reason": "duplicate refund request",
+			"otp":    "123456",
+		}
+		h.stepUpAuth.expectedPurpose = paymentRefundPurpose(payA)
 		forgedHeaders := map[string]string{"X-Property-ID": propA.propID.String()}
 
 		code, body := h.call(t, http.MethodPost, path, propA.tenantTok, nil, payload)
@@ -282,6 +288,12 @@ func TestIDORBatch1_ManagerRoutes_LivePG(t *testing.T) {
 		if got := h.queryString(t, `SELECT status FROM gateway_refunds WHERE id = $1`, refundA); got != "pending" {
 			t.Fatalf("gateway_refund mutated after rejected cancels: status=%q, want pending", got)
 		}
+		if h.cashfree.cancelCalls != 0 {
+			t.Fatalf("Cashfree cancellation called for rejected requests: got %d calls, want 0", h.cashfree.cancelCalls)
+		}
+		if h.stepUpAuth.verified {
+			t.Fatal("step-up OTP verified for a rejected request")
+		}
 
 		// Positive control: authorized manager A cancels an eligible pending refund on Property A.
 		code, body = h.call(t, http.MethodPost, path, propA.managerTok, nil, payload)
@@ -290,6 +302,12 @@ func TestIDORBatch1_ManagerRoutes_LivePG(t *testing.T) {
 		}
 		if got := h.queryString(t, `SELECT status FROM gateway_refunds WHERE id = $1`, refundA); got != "cancelled" {
 			t.Fatalf("gateway_refund status after authorized cancel: got %q, want cancelled", got)
+		}
+		if !h.stepUpAuth.verified || h.stepUpAuth.expectedPurpose != paymentRefundPurpose(payA) {
+			t.Fatalf("payment-bound step-up was not verified: verified=%v purpose=%q", h.stepUpAuth.verified, h.stepUpAuth.expectedPurpose)
+		}
+		if h.cashfree.cancelCalls != 1 || h.cashfree.lastOrderID != orderID || h.cashfree.lastRefundID != refundReference {
+			t.Fatalf("Cashfree cancellation binding mismatch: calls=%d order_id=%q refund_id=%q", h.cashfree.cancelCalls, h.cashfree.lastOrderID, h.cashfree.lastRefundID)
 		}
 	})
 }

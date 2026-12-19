@@ -14,6 +14,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pg-cashflow/pg-go/internal/auth"
+	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/events"
 	"github.com/pg-cashflow/pg-go/internal/gamification"
@@ -38,7 +40,55 @@ type idorLiveHarness struct {
 	slotInviteRepo  *postgres.SlotInviteRepo
 	gamification    *postgres.GamificationRepo
 	refundApprovals *postgres.RefundApprovalRepo
+	stepUpAuth      *idorStepUpAuthStub
+	cashfree        *idorCashfreeStub
 }
+
+// idorStepUpAuthStub permits only the payment-bound refund cancellation OTP used
+// by Batch 1. It fails closed for an unexpected phone, OTP, purpose, or batch.
+type idorStepUpAuthStub struct {
+	stubPayoutAuthService
+	expectedPurpose string
+	verified        bool
+}
+
+func (s *idorStepUpAuthStub) VerifyStepUpOTPSpecific(_ context.Context, phone, otp, purpose string, batchID *uuid.UUID) error {
+	if phone == "" || otp != "123456" || purpose != s.expectedPurpose || batchID != nil {
+		return auth.ErrInvalidOTP
+	}
+	s.verified = true
+	return nil
+}
+
+// idorCashfreeStub returns a deterministic, fully bound cancellation response.
+type idorCashfreeStub struct {
+	cancelCalls  int
+	lastOrderID  string
+	lastRefundID string
+}
+
+func (s *idorCashfreeStub) CreateRefund(context.Context, string, string, int64, string, string) (*cashfree.RefundDetails, error) {
+	return nil, fmt.Errorf("unexpected CreateRefund call in IDOR harness")
+}
+func (s *idorCashfreeStub) FetchRefundStatus(context.Context, string, string) (*cashfree.RefundDetails, error) {
+	return nil, fmt.Errorf("unexpected FetchRefundStatus call in IDOR harness")
+}
+func (s *idorCashfreeStub) FetchSuccessfulPayment(context.Context, string) (string, string, int64, bool, error) {
+	return "", "", 0, false, fmt.Errorf("unexpected FetchSuccessfulPayment call in IDOR harness")
+}
+func (s *idorCashfreeStub) CancelRefund(_ context.Context, orderID, refundID, _ string) (*cashfree.RefundDetails, error) {
+	s.cancelCalls++
+	s.lastOrderID = orderID
+	s.lastRefundID = refundID
+	return &cashfree.RefundDetails{
+		CFRefundID:   "cf_ref_idor_cancel",
+		RefundID:     refundID,
+		OrderID:      orderID,
+		RefundStatus: "CANCELLED",
+		AmountPaise:  10000,
+	}, nil
+}
+func (s *idorCashfreeStub) IsSandbox() bool { return true }
 
 type idorPropertyFixture struct {
 	propID       uuid.UUID
@@ -71,9 +121,13 @@ func newIDORLiveHarness(t *testing.T) *idorLiveHarness {
 	}
 	t.Cleanup(pool.Close)
 
+	stepUpAuth := &idorStepUpAuthStub{}
+	cashfreeStub := &idorCashfreeStub{}
 	h := &idorLiveHarness{
 		pool:            pool,
 		secret:          "idor-live-test-secret-key-32-bytes!",
+		stepUpAuth:      stepUpAuth,
+		cashfree:        cashfreeStub,
 		users:           postgres.NewUserRepo(pool),
 		tenants:         postgres.NewTenantRepo(pool),
 		dues:            postgres.NewDueRepo(pool),
@@ -92,6 +146,8 @@ func newIDORLiveHarness(t *testing.T) *idorLiveHarness {
 	gin.SetMode(gin.TestMode)
 	h.router = NewRouter(Deps{
 		JWTSecret:          h.secret,
+		Auth:               stepUpAuth,
+		CashfreeClient:     cashfreeStub,
 		Pool:               pool,
 		PropertyStore:      propRepo,
 		UserStore:          h.users,
