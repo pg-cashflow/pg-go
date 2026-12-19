@@ -350,6 +350,10 @@ func (h *Handlers) ActivateJoin(c *gin.Context) {
 
 // RejectJoin handles POST /owner/join-requests/:id/reject (incomplete profile only).
 func (h *Handlers) RejectJoin(c *gin.Context) {
+	if h.Joins == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "join service unavailable"})
+		return
+	}
 	pid, ok := propertyIDFromClaims(c)
 	if !ok {
 		return

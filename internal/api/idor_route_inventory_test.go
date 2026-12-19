@@ -50,8 +50,15 @@ func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 		"POST /api/tenant/dues/:id/reports":                 true,
 	}
 
-	postgresIntegrationPending := map[string]bool{
-		// Owner (62 pending live PostgreSQL integration)
+	// postgresLiveVerified tracks routes backed by live PostgreSQL 17 integration
+	// IDOR tests in idor_batch1_manager_live_test.go (7 manager),
+	// idor_batch2a_tenant_live_test.go (2 tenant),
+	// idor_batch2b_payments_live_test.go (20 owner),
+	// idor_batch2b_payouts_live_test.go (15 owner),
+	// idor_batch3a_kyc_departures_live_test.go (13 owner), and
+	// idor_batch3c_ops_live_test.go (14 owner).
+	postgresLiveVerified := map[string]bool{
+		// Owner (62 live PostgreSQL integration verified)
 		"POST /api/owner/slot-invites/:id/revoke":                            true,
 		"POST /api/owner/waitlist/:room_id/offer":                            true,
 		"POST /api/owner/join-requests/:id/activate":                         true,
@@ -139,10 +146,10 @@ func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 		}
 		key := rt.Method + " " + rt.Path
 		seen[key] = true
-		if inMemorySeeded[key] && postgresIntegrationPending[key] {
-			t.Fatalf("route %q is in both in_memory_seeded and postgres_integration_pending", key)
+		if inMemorySeeded[key] && postgresLiveVerified[key] {
+			t.Fatalf("route %q is in both in_memory_seeded and postgres_live_verified", key)
 		}
-		if !inMemorySeeded[key] && !postgresIntegrationPending[key] {
+		if !inMemorySeeded[key] && !postgresLiveVerified[key] {
 			t.Fatalf("unclassified parameterized route %q", key)
 		}
 	}
@@ -152,9 +159,9 @@ func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 			t.Fatalf("stale in_memory_seeded route %q is no longer registered", key)
 		}
 	}
-	for key := range postgresIntegrationPending {
+	for key := range postgresLiveVerified {
 		if !seen[key] {
-			t.Fatalf("stale postgres_integration_pending route %q is no longer registered", key)
+			t.Fatalf("stale postgres_live_verified route %q is no longer registered", key)
 		}
 	}
 }

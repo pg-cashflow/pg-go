@@ -857,7 +857,7 @@ func (r *GamificationRepo) GetInspectionItem(ctx context.Context, itemID uuid.UU
 	var it domain.InspectionItem
 	var insp domain.Inspection
 	err := r.pool.QueryRow(ctx, `
-		SELECT ii.id, ii.inspection_id, ii.item_key, ii.description, ii.passed, ii.has_photo, ii.notes,
+		SELECT ii.id, ii.inspection_id, ii.item_key, ii.description, ii.passed, (ii.photo_bytes IS NOT NULL), ii.notes,
 		       ii.disputed_at, ii.dispute_note, ii.resolved_at, ii.resolved_by, ii.resolution_status,
 		       i.id, i.property_id, i.inspection_type, i.room_id, i.floor_id, i.inspector_user_id, i.score_percent, i.passed, i.inspected_at, i.created_at
 		FROM inspection_items ii

@@ -196,7 +196,7 @@ func TestIDORBatch1_ManagerRoutes_LivePG(t *testing.T) {
 		if _, err := tx.Exec(seedCtx, `INSERT INTO gateway_refunds (
 			id, payment_id, property_id, provider, refund_reference, idempotency_key,
 			amount_paise, status, source, initiated_by, reason, raw_response, created_at, updated_at
-		) VALUES ($1,$2,$3,'cashfree',$4,$5,10000,'pending','owner',$6,'idor cancel test',jsonb_build_object('order_id',$7),NOW(),NOW())`,
+		) VALUES ($1,$2,$3,'cashfree',$4,$5,10000,'pending','owner',$6,'idor cancel test',jsonb_build_object('order_id',$7::text),NOW(),NOW())`,
 			refundA, payA, propA.propID, refundReference, "IDEM-"+uuid.NewString(), propA.ownerID, orderID); err != nil {
 			return err
 		}
