@@ -486,13 +486,18 @@ func TestRevokeOtherSessions_DeterministicInvalidationAndErrorPropagation(t *tes
 
 func TestRevokeSessionWithDetailsConfirmsOnlyAnActiveFamilyMutation(t *testing.T) {
 	repo := newMemoryRefreshTokenRepo()
+	user := &domain.User{ID: uuid.New(), Role: domain.RoleTenant, TokenVersion: 1}
 	svc := &Service{
 		jwtSecret:   "test-secret-key-that-is-at-least-32-bytes-long",
 		refreshRepo: repo,
+		users: &memoryUserRepo{
+			users: map[uuid.UUID]*domain.User{
+				user.ID: user,
+			},
+		},
 		atomicAudit: &stubAtomicAudit{},
 	}
 	ctx := context.Background()
-	user := &domain.User{ID: uuid.New(), Role: domain.RoleTenant, TokenVersion: 1}
 
 	_, originalRefresh, err := svc.IssueSessionWithClient(ctx, user, "test device", "203.0.113.9")
 	if err != nil {
