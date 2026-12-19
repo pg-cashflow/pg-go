@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -180,7 +181,7 @@ func TestAuthLogoutRetainsCookieOnRevokeError(t *testing.T) {
 func TestAuthLogoutClearsCookieAfterSuccessfulRevocation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	h := &Handlers{Deps: Deps{AppEnv: "test", Auth: &stubAuthService{}}}
+	h := &Handlers{Deps: Deps{AppEnv: "test", Auth: successfulLogoutContractService()}}
 	r.POST("/auth/logout", h.AuthLogout)
 
 	req := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
@@ -190,6 +191,13 @@ func TestAuthLogoutClearsCookieAfterSuccessfulRevocation(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK after successful revocation, got %d", w.Code)
+	}
+	var response map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode logout response: %v", err)
+	}
+	if response["revoked"] != true {
+		t.Fatalf("expected confirmed revocation, got %#v", response)
 	}
 	cookie := w.Header().Get("Set-Cookie")
 	if cookie == "" || !strings.Contains(cookie, "Max-Age=0") {

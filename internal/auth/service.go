@@ -28,26 +28,27 @@ const (
 )
 
 var (
-	ErrRateLimited            = errors.New("otp rate limit exceeded")
-	ErrInvalidOTP             = errors.New("invalid otp")
-	ErrOTPExpired             = errors.New("otp expired")
-	ErrOTPLocked              = errors.New("otp locked")
-	ErrNoAccount              = errors.New("no account for phone")
-	ErrInvalidInvite          = errors.New("invalid invite code")
-	ErrTenantVacated          = errors.New("tenant vacated")
-	ErrInvalidFirebaseToken   = errors.New("invalid firebase token")
-	ErrFirebaseNotConfigured  = errors.New("firebase auth not configured")
-	ErrEmailNotVerified       = errors.New("firebase email not verified")
-	ErrNoDeliveryChannel      = errors.New("no delivery channel configured for otp")
-	ErrStaleAuthToken         = errors.New("auth token is stale: fresh re-authentication required")
-	ErrRefreshTokenExpired    = errors.New("refresh token expired")
-	ErrNoCurrentSession       = errors.New("cannot identify current session")
-	ErrSessionNotFound        = errors.New("session not found")
-	ErrAccountReLinkDenied    = errors.New("auth: account re-link denied")
-	ErrAccessRevoked          = errors.New("auth: account disabled or access revoked")
-	ErrIdentityMergeRequired  = errors.New("auth: identity merge required")
-	ErrIdentityAlreadyLinked  = errors.New("auth: identity already linked to another user")
-	ErrRateLimiterUnavailable = errors.New("auth: rate limiter unavailable")
+	ErrRateLimited                  = errors.New("otp rate limit exceeded")
+	ErrInvalidOTP                   = errors.New("invalid otp")
+	ErrOTPExpired                   = errors.New("otp expired")
+	ErrOTPLocked                    = errors.New("otp locked")
+	ErrNoAccount                    = errors.New("no account for phone")
+	ErrInvalidInvite                = errors.New("invalid invite code")
+	ErrTenantVacated                = errors.New("tenant vacated")
+	ErrInvalidFirebaseToken         = errors.New("invalid firebase token")
+	ErrFirebaseNotConfigured        = errors.New("firebase auth not configured")
+	ErrEmailNotVerified             = errors.New("firebase email not verified")
+	ErrNoDeliveryChannel            = errors.New("no delivery channel configured for otp")
+	ErrStaleAuthToken               = errors.New("auth token is stale: fresh re-authentication required")
+	ErrRefreshTokenExpired          = errors.New("refresh token expired")
+	ErrNoCurrentSession             = errors.New("cannot identify current session")
+	ErrSessionNotFound              = errors.New("session not found")
+	ErrSessionRepositoryUnavailable = errors.New("session repository unavailable")
+	ErrAccountReLinkDenied          = errors.New("auth: account re-link denied")
+	ErrAccessRevoked                = errors.New("auth: account disabled or access revoked")
+	ErrIdentityMergeRequired        = errors.New("auth: identity merge required")
+	ErrIdentityAlreadyLinked        = errors.New("auth: identity already linked to another user")
+	ErrRateLimiterUnavailable       = errors.New("auth: rate limiter unavailable")
 )
 
 // RateLimitError conveys the remaining duration until retry is permitted.
@@ -1326,7 +1327,7 @@ func (s *Service) revokeFamilyChecked(ctx context.Context, familyID uuid.UUID) e
 	if s.refreshRepo == nil {
 		return nil
 	}
-	if err := s.refreshRepo.RevokeFamily(context.WithoutCancel(ctx), familyID); err != nil {
+	if err := s.refreshRepo.RevokeFamily(context.WithoutCancel(ctx), familyID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("revoke session family: %w", err)
 	}
 	return nil
@@ -1368,7 +1369,7 @@ func (s *Service) RevokeSession(ctx context.Context, plaintextToken string) erro
 // the resolved user and family IDs when the token existed in the store.
 func (s *Service) RevokeSessionWithDetails(ctx context.Context, plaintextToken string) (*RevokedSession, error) {
 	if s.refreshRepo == nil {
-		return nil, nil
+		return nil, ErrSessionRepositoryUnavailable
 	}
 	trimmed := strings.TrimSpace(plaintextToken)
 	if trimmed == "" {
@@ -1382,7 +1383,9 @@ func (s *Service) RevokeSessionWithDetails(ctx context.Context, plaintextToken s
 		}
 		return nil, fmt.Errorf("auth: revoke session lookup: %w", err) // infrastructure failure — propagate
 	}
-	InvalidateFamily(rt.FamilyID)
+	if rt == nil {
+		return nil, nil
+	}
 	if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {
 		ev := postgres.AuthAuditEvent{
 			EventType:     "auth.logout",
@@ -1392,12 +1395,17 @@ func (s *Service) RevokeSessionWithDetails(ctx context.Context, plaintextToken s
 			AuthMethod:    "refresh",
 			Metadata:      map[string]any{"refresh_cookie_present": true},
 		}
-		if err := audited.RevokeFamilyWithAudit(ctx, rt.FamilyID, ev); err != nil {
-			return nil, err
-		}
-	} else if err := s.refreshRepo.RevokeFamily(ctx, rt.FamilyID); err != nil {
+		err = audited.RevokeFamilyWithAudit(ctx, rt.FamilyID, ev)
+	} else {
+		err = s.refreshRepo.RevokeFamily(ctx, rt.FamilyID)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil // the family has no active refresh token to revoke
+	}
+	if err != nil {
 		return nil, err
 	}
+	InvalidateFamily(rt.FamilyID)
 	return &RevokedSession{UserID: rt.UserID, FamilyID: rt.FamilyID}, nil
 }
 
@@ -1433,26 +1441,30 @@ func (s *Service) ListSessions(ctx context.Context, userID uuid.UUID, currentFam
 // RevokeDeviceSession revokes an individual session family belonging to the user.
 // Ownership is verified in the durable store before invalidating the local family cache.
 func (s *Service) RevokeDeviceSession(ctx context.Context, userID, familyID uuid.UUID) error {
-	if s.refreshRepo != nil {
-		if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {
-			ev := postgres.AuthAuditEvent{
-				EventType:     "auth.session.revoke",
-				Outcome:       "success",
-				ActorID:       &userID,
-				SubjectUserID: &userID,
-			}
-			if err := audited.RevokeFamilyByUserWithAudit(ctx, userID, familyID, ev); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return ErrSessionNotFound
-				}
-				return err
-			}
-		} else if err := s.refreshRepo.RevokeFamilyByUser(ctx, userID, familyID); err != nil {
+	if userID == uuid.Nil || familyID == uuid.Nil {
+		return ErrSessionNotFound
+	}
+	if s.refreshRepo == nil {
+		return ErrSessionRepositoryUnavailable
+	}
+	if audited, ok := s.refreshRepo.(auditedRefreshRepo); ok {
+		ev := postgres.AuthAuditEvent{
+			EventType:     "auth.session.revoke",
+			Outcome:       "success",
+			ActorID:       &userID,
+			SubjectUserID: &userID,
+		}
+		if err := audited.RevokeFamilyByUserWithAudit(ctx, userID, familyID, ev); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrSessionNotFound
 			}
 			return err
 		}
+	} else if err := s.refreshRepo.RevokeFamilyByUser(ctx, userID, familyID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrSessionNotFound
+		}
+		return err
 	}
 	if s.mfaRepo != nil {
 		_ = s.mfaRepo.RevokeFamilyElevation(ctx, userID, familyID)

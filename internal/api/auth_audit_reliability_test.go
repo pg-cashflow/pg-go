@@ -19,18 +19,6 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
-type auditTestAuthService struct {
-	AuthService
-	revokeSessionFn func(ctx context.Context, rawRefresh string) error
-}
-
-func (s *auditTestAuthService) RevokeSession(ctx context.Context, rawRefresh string) error {
-	if s.revokeSessionFn != nil {
-		return s.revokeSessionFn(ctx, rawRefresh)
-	}
-	return nil
-}
-
 type failingAuthAuditStore struct {
 	mu         sync.Mutex
 	failErr    error
@@ -219,12 +207,12 @@ func TestAuthAudit_FailedAuditNeverBlocksLogoutRevocation(t *testing.T) {
 	secret := "test-secret-key-with-sufficient-length-32"
 
 	revoked := false
-	authSvc := &auditTestAuthService{
-		revokeSessionFn: func(_ context.Context, rawRefresh string) error {
+	authSvc := &logoutContractAuthService{
+		cookieRevoker: func(_ context.Context, rawRefresh string) (*auth.RevokedSession, error) {
 			if rawRefresh == "raw-refresh-token" {
 				revoked = true
 			}
-			return nil
+			return &auth.RevokedSession{UserID: uuid.New(), FamilyID: uuid.New()}, nil
 		},
 	}
 
@@ -392,10 +380,10 @@ func TestAuthAuditPolicy_TotalLossBehavior(t *testing.T) {
 	t.Run("logout completes revocation even when both audit DB and spool fail", func(t *testing.T) {
 		before := authAuditTotalLoss.Load()
 		revoked := false
-		authSvc := &auditTestAuthService{
-			revokeSessionFn: func(_ context.Context, rawRefresh string) error {
+		authSvc := &logoutContractAuthService{
+			cookieRevoker: func(_ context.Context, rawRefresh string) (*auth.RevokedSession, error) {
 				revoked = rawRefresh == "raw-refresh"
-				return nil
+				return &auth.RevokedSession{UserID: uuid.New(), FamilyID: uuid.New()}, nil
 			},
 		}
 		h := &Handlers{Deps: Deps{

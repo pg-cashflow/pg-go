@@ -103,13 +103,18 @@ func (m *memoryRefreshTokenRepo) RevokeFamily(ctx context.Context, familyID uuid
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
+	affected := 0
 	for _, rt := range m.tokens {
-		if rt.FamilyID == familyID {
+		if rt.FamilyID == familyID && !rt.Revoked {
 			rt.Revoked = true
 			if rt.RevokedAt == nil {
 				rt.RevokedAt = &now
 			}
+			affected++
 		}
+	}
+	if affected == 0 {
+		return pgx.ErrNoRows
 	}
 	return nil
 }

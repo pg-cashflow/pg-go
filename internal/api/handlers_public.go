@@ -844,79 +844,165 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 }
 
 // AuthLogout handles POST /auth/logout.
-// Revokes the presented refresh token family and clears the cookie.
+// It prefers the refresh cookie and uses a verified access token only when the cookie is absent.
 func (h *Handlers) AuthLogout(c *gin.Context) {
+	cookie, cookieErr := c.Cookie(RefreshCookieName)
+	cookiePresent := cookieErr == nil && strings.TrimSpace(cookie) != ""
+
+	confirmed := false
+	reasonCode := ""
+	authMethod := "refresh"
+	var actorID *uuid.UUID
+	var familyID *uuid.UUID
 	var revokeErr error
-	var revoked *auth.RevokedSession
-	cookiePresent := false
-	if cookie, err := c.Cookie(RefreshCookieName); err == nil && strings.TrimSpace(cookie) != "" {
-		cookiePresent = true
-		if detailed, ok := h.Auth.(AuthLogoutDetailService); ok {
-			revoked, revokeErr = detailed.RevokeSessionWithDetails(c.Request.Context(), cookie)
+
+	if cookiePresent {
+		if h.Auth == nil {
+			revokeErr = errors.New("auth service unavailable")
+		} else if detailed, ok := h.Auth.(AuthLogoutDetailService); ok {
+			revoked, err := detailed.RevokeSessionWithDetails(c.Request.Context(), cookie)
+			revokeErr = err
+			if errors.Is(revokeErr, auth.ErrSessionNotFound) {
+				revokeErr = nil
+				reasonCode = "unknown_or_already_revoked"
+			}
+			if revoked != nil && revokeErr == nil {
+				if revoked.UserID != uuid.Nil && revoked.FamilyID != uuid.Nil {
+					confirmed = true
+					actorID = &revoked.UserID
+					familyID = &revoked.FamilyID
+				} else {
+					reasonCode = "invalid_revocation_result"
+				}
+			}
 		} else {
+			// The legacy method does not identify the affected family.
+			// A nil error therefore cannot prove that a family was revoked.
 			revokeErr = h.Auth.RevokeSession(c.Request.Context(), cookie)
+			if errors.Is(revokeErr, auth.ErrSessionNotFound) {
+				revokeErr = nil
+				reasonCode = "unknown_or_already_revoked"
+			}
 		}
-		if revokeErr != nil {
-			slog.Error("security.auth.logout",
-				"event", "auth.logout",
-				"outcome", "failure",
-				"reason", "session_revocation_failed",
-			)
-			h.recordAuthAudit(c, postgres.AuthAuditEvent{
-				EventType:  "auth.logout",
-				Outcome:    "failure",
-				ReasonCode: "session_revocation_failed",
-				AuthMethod: "refresh",
-			})
+		if !confirmed && reasonCode == "" && revokeErr == nil {
+			reasonCode = "unknown_or_already_revoked"
+		}
+	} else {
+		authMethod = "bearer"
+		rawToken, headerPresent := bearerTokenFromRequest(c)
+		switch {
+		case !headerPresent:
+			reasonCode = "no_session_credentials"
+		case rawToken == "":
+			reasonCode = "invalid_bearer_token"
+		default:
+			claims, err := auth.VerifyToken(h.JWTSecret, rawToken)
+			switch {
+			case err != nil:
+				reasonCode = "invalid_bearer_token"
+			case claims.UserID == uuid.Nil || claims.Subject != claims.UserID.String():
+				reasonCode = "invalid_bearer_claims"
+			case claims.FamilyID == nil || *claims.FamilyID == uuid.Nil:
+				reasonCode = "missing_family_id"
+			case h.Auth == nil:
+				revokeErr = errors.New("auth service unavailable")
+			default:
+				actorID = &claims.UserID
+				familyID = claims.FamilyID
+				revokeErr = h.Auth.RevokeDeviceSession(c.Request.Context(), claims.UserID, *claims.FamilyID)
+				if errors.Is(revokeErr, auth.ErrSessionNotFound) {
+					revokeErr = nil
+					reasonCode = "unknown_or_already_revoked"
+				} else if revokeErr == nil {
+					confirmed = true
+				}
+			}
 		}
 	}
+
 	if revokeErr != nil {
-		// Keep the HttpOnly refresh cookie so the browser can retry revocation.
-		// Clearing it here would strand a still-valid token family after a DB outage.
+		// Keep a presented refresh cookie so the browser can retry after an outage.
+		slog.Error("security.auth.logout",
+			"event", "auth.logout",
+			"outcome", "failure",
+			"reason", "session_revocation_failed",
+		)
+		h.recordAuthAudit(c, postgres.AuthAuditEvent{
+			EventType:       "auth.logout",
+			Outcome:         "failure",
+			ReasonCode:      "session_revocation_failed",
+			ActorID:         actorID,
+			SubjectUserID:   actorID,
+			SessionFamilyID: familyID,
+			AuthMethod:      authMethod,
+			Metadata:        map[string]any{"refresh_cookie_present": cookiePresent},
+		})
 		c.JSON(http.StatusServiceUnavailable, apierr.ErrorEnvelope{
 			Error: "remote session revocation is pending; retry logout",
 		})
 		return
 	}
+
 	h.clearRefreshCookie(c)
-	var actorID *uuid.UUID
-	var familyID *uuid.UUID
-	if revoked != nil {
-		actorID = &revoked.UserID
-		familyID = &revoked.FamilyID
+	if confirmed {
 		slog.Info("security.auth.logout",
 			"event", "auth.logout",
 			"outcome", "success",
+			"method", authMethod,
 			"refresh_cookie_present", cookiePresent,
-			"actor_user_id", revoked.UserID,
-			"session_family_id", revoked.FamilyID,
+			"actor_user_id", actorID,
+			"session_family_id", familyID,
 		)
 	} else {
+		if reasonCode == "" {
+			reasonCode = "unknown_or_already_revoked"
+		}
 		slog.Info("security.auth.logout",
 			"event", "auth.logout",
-			"outcome", "success",
+			"outcome", "not_confirmed",
+			"method", authMethod,
 			"refresh_cookie_present", cookiePresent,
+			"reason", reasonCode,
 		)
 	}
-	reasonCode := ""
-	if !cookiePresent {
-		reasonCode = "no_refresh_cookie"
-	} else if revoked == nil {
-		reasonCode = "unknown_or_already_revoked"
-	}
-	if !h.authServiceOwnsAudit() || revoked == nil {
+
+	// The auth service records successful family revocations transactionally.
+	// The handler records unknown, already-revoked, and invalid-token outcomes.
+	if !confirmed || !h.authServiceOwnsAudit() {
+		outcome := "success"
+		if !confirmed {
+			outcome = "not_found"
+			if reasonCode != "unknown_or_already_revoked" && reasonCode != "no_session_credentials" {
+				outcome = "blocked"
+			}
+		}
 		h.recordAuthAudit(c, postgres.AuthAuditEvent{
 			EventType:       "auth.logout",
-			Outcome:         "success",
+			Outcome:         outcome,
 			ReasonCode:      reasonCode,
 			ActorID:         actorID,
 			SubjectUserID:   actorID,
 			SessionFamilyID: familyID,
-			AuthMethod:      "refresh",
-			Metadata:        map[string]any{"refresh_cookie_present": cookiePresent},
+			AuthMethod:      authMethod,
+			Metadata: map[string]any{
+				"refresh_cookie_present": cookiePresent,
+				"revoked":                confirmed,
+			},
 		})
 	}
-	c.JSON(http.StatusOK, gin.H{"ok": true})
+	c.JSON(http.StatusOK, gin.H{"ok": true, "revoked": confirmed})
+}
+
+func bearerTokenFromRequest(c *gin.Context) (token string, headerPresent bool) {
+	header := strings.TrimSpace(c.GetHeader("Authorization"))
+	if header == "" {
+		return "", false
+	}
+	parts := strings.Fields(header)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
+		return "", true
+	}
+	return parts[1], true
 }
 
 // GetActiveSessions handles GET /auth/sessions.

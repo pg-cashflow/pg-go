@@ -121,26 +121,63 @@ func (r *RefreshTokenRepo) RevokeRefreshToken(ctx context.Context, id uuid.UUID)
 }
 
 func (r *RefreshTokenRepo) RevokeFamily(ctx context.Context, familyID uuid.UUID) error {
-	_, err := r.db.Exec(ctx, `
-		UPDATE refresh_tokens
-		SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL
-		WHERE family_id = $1`, familyID,
-	)
-	return err
+	noActiveRows := false
+	if err := ExecuteInTx(ctx, r.db, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE refresh_tokens
+			SET revoked = TRUE, revoked_at = NOW()
+			WHERE family_id = $1 AND revoked = FALSE`, familyID,
+		)
+		if err != nil {
+			return err
+		}
+		noActiveRows = tag.RowsAffected() == 0
+		_, err = tx.Exec(ctx, `
+			UPDATE refresh_tokens
+			SET grace_ciphertext = NULL, grace_expires_at = NULL
+			WHERE family_id = $1`, familyID,
+		)
+		return err
+	}); err != nil {
+		return err
+	}
+	if noActiveRows {
+		return pgx.ErrNoRows
+	}
+	return nil
 }
 
 func (r *RefreshTokenRepo) RevokeFamilyWithAudit(ctx context.Context, familyID uuid.UUID, ev AuthAuditEvent) error {
-	return ExecuteInTx(ctx, r.db, func(tx pgx.Tx) error {
+	noActiveRows := false
+	if err := ExecuteInTx(ctx, r.db, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE refresh_tokens
+			SET revoked = TRUE, revoked_at = NOW()
+			WHERE family_id = $1 AND revoked = FALSE`, familyID,
+		)
+		if err != nil {
+			return err
+		}
+		noActiveRows = tag.RowsAffected() == 0
 		if _, err := tx.Exec(ctx, `
 			UPDATE refresh_tokens
-			SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL
+			SET grace_ciphertext = NULL, grace_expires_at = NULL
 			WHERE family_id = $1`, familyID,
 		); err != nil {
 			return err
 		}
+		if noActiveRows {
+			return nil
+		}
 		ev.SessionFamilyID = &familyID
 		return NewAuthAuditRepo(tx).Record(ctx, ev)
-	})
+	}); err != nil {
+		return err
+	}
+	if noActiveRows {
+		return pgx.ErrNoRows
+	}
+	return nil
 }
 
 func (r *RefreshTokenRepo) RevokeFamilyByUser(ctx context.Context, userID, familyID uuid.UUID) error {

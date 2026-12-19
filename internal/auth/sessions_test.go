@@ -483,3 +483,67 @@ func TestRevokeOtherSessions_DeterministicInvalidationAndErrorPropagation(t *tes
 		}
 	})
 }
+
+func TestRevokeSessionWithDetailsConfirmsOnlyAnActiveFamilyMutation(t *testing.T) {
+	repo := newMemoryRefreshTokenRepo()
+	svc := &Service{
+		jwtSecret:   "test-secret-key-that-is-at-least-32-bytes-long",
+		refreshRepo: repo,
+		atomicAudit: &stubAtomicAudit{},
+	}
+	ctx := context.Background()
+	user := &domain.User{ID: uuid.New(), Role: domain.RoleTenant, TokenVersion: 1}
+
+	_, originalRefresh, err := svc.IssueSessionWithClient(ctx, user, "test device", "203.0.113.9")
+	if err != nil {
+		t.Fatalf("issue session: %v", err)
+	}
+	_, rotatedRefresh, _, err := svc.RotateRefreshTokenWithClient(ctx, originalRefresh, "test device", "203.0.113.9")
+	if err != nil {
+		t.Fatalf("rotate session: %v", err)
+	}
+
+	// A rotated predecessor still identifies its family while a successor remains active.
+	first, err := svc.RevokeSessionWithDetails(ctx, originalRefresh)
+	if err != nil {
+		t.Fatalf("revoke family through rotated predecessor: %v", err)
+	}
+	if first == nil {
+		t.Fatal("expected active successor family to be revoked through its predecessor")
+	}
+
+	// A repeat cannot claim a second revocation after every family token is revoked.
+	second, err := svc.RevokeSessionWithDetails(ctx, rotatedRefresh)
+	if err != nil {
+		t.Fatalf("repeat revoke: %v", err)
+	}
+	if second != nil {
+		t.Fatalf("expected nil details when no active family token remains, got %+v", second)
+	}
+}
+
+func TestRevokeDeviceSessionFailsWhenSessionRepositoryIsUnavailable(t *testing.T) {
+	svc := &Service{}
+	err := svc.RevokeDeviceSession(context.Background(), uuid.New(), uuid.New())
+	if !errors.Is(err, ErrSessionRepositoryUnavailable) {
+		t.Fatalf("expected ErrSessionRepositoryUnavailable, got %v", err)
+	}
+}
+
+func TestRevokeSessionWithDetailsFailsWhenSessionRepositoryIsUnavailable(t *testing.T) {
+	svc := &Service{}
+	_, err := svc.RevokeSessionWithDetails(context.Background(), "refresh-token")
+	if !errors.Is(err, ErrSessionRepositoryUnavailable) {
+		t.Fatalf("expected ErrSessionRepositoryUnavailable, got %v", err)
+	}
+}
+
+func TestRevokeFamilyCheckedRemainsIdempotentForAlreadyRevokedFamily(t *testing.T) {
+	repo := newMemoryRefreshTokenRepo()
+	svc := &Service{refreshRepo: repo}
+	familyID := uuid.New()
+
+	if err := svc.revokeFamilyChecked(context.Background(), familyID); err != nil {
+		t.Fatalf("already-revoked family must remain idempotent outside logout: %v", err)
+	}
+}
