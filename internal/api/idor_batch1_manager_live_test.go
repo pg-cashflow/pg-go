@@ -1,12 +1,15 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
 // C2-AUTH-01 Batch 1 — Live PostgreSQL IDOR & capability boundary tests for all 7
@@ -180,14 +183,27 @@ func TestIDORBatch1_ManagerRoutes_LivePG(t *testing.T) {
 	h.exec(t, `INSERT INTO dues (id, property_id, tenant_id, due_code, kind, status, amount, original_amount, period_start, period_end, due_date)
 		VALUES ($1,$2,$3,$4,'rent','paid',100000,100000,$5,$6,$7)`,
 		dueA, propA.propID, propA.tenantID, "D"+uuid.New().String()[:7], now, now.AddDate(0, 1, 0), now)
-	h.exec(t, `INSERT INTO payments (id, property_id, due_id, tenant_id, amount, provider, provider_payment_id, cf_payment_id, matched_by, recorded_by, matched_at, is_unapplied, created_at)
-		VALUES ($1,$2,$3,$4,100000,'cashfree',$5,$5,'cashfree',$6,NOW(),false,NOW())`,
+	h.exec(t, `INSERT INTO payments (id, property_id, due_id, tenant_id, amount, provider, provider_payment_id, cf_payment_id, matched_by, recorded_by, matched_at, provider_payment_at, is_unapplied, created_at)
+		VALUES ($1,$2,$3,$4,100000,'cashfree',$5,$5,'cashfree',$6,NOW(),NOW(),false,NOW())`,
 		payA, propA.propID, dueA, propA.tenantID, "CF"+uuid.New().String()[:10], propA.ownerID)
-	h.exec(t, `INSERT INTO gateway_refunds (
-		id, payment_id, property_id, provider, refund_reference, idempotency_key,
-		amount_paise, status, source, initiated_by, reason, created_at, updated_at
-	) VALUES ($1,$2,$3,'cashfree',$4,$5,10000,'pending','owner',$6,'idor cancel test',NOW(),NOW())`,
-		refundA, payA, propA.propID, "RF"+uuid.New().String()[:8], "IDEM-"+uuid.NewString(), propA.ownerID)
+	// Insert gateway_refunds and its matching refund_allocations inside one transaction
+	// so the DEFERRABLE INITIALLY DEFERRED trg_refund_allocation_sum_guard passes at commit.
+	seedCtx, seedCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer seedCancel()
+	if err := postgres.WithinTx(seedCtx, h.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(seedCtx, `INSERT INTO gateway_refunds (
+			id, payment_id, property_id, provider, refund_reference, idempotency_key,
+			amount_paise, status, source, initiated_by, reason, created_at, updated_at
+		) VALUES ($1,$2,$3,'cashfree',$4,$5,10000,'pending','owner',$6,'idor cancel test',NOW(),NOW())`,
+			refundA, payA, propA.propID, "RF"+uuid.New().String()[:8], "IDEM-"+uuid.NewString(), propA.ownerID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(seedCtx, `INSERT INTO refund_allocations (refund_id, due_id, amount_paise, created_at)
+			VALUES ($1,$2,10000,NOW())`, refundA, dueA)
+		return err
+	}); err != nil {
+		t.Fatalf("seed gateway_refund + refund_allocation: %v", err)
+	}
 
 	t.Run("GET /api/manager/payments/:id/refunds", func(t *testing.T) {
 		path := "/api/manager/payments/" + payA.String() + "/refunds"

@@ -220,6 +220,7 @@ func (h *idorLiveHarness) scrubProperty(propID uuid.UUID) {
 	_ = postgres.WithinTx(ctx, h.pool, func(tx pgx.Tx) error {
 		for _, q := range []string{
 			"DELETE FROM refund_approval_requests WHERE property_id = $1",
+			"DELETE FROM refund_allocations WHERE refund_id IN (SELECT id FROM gateway_refunds WHERE property_id = $1)",
 			"DELETE FROM gateway_refunds WHERE property_id = $1",
 			"DELETE FROM payment_allocations WHERE payment_id IN (SELECT id FROM payments WHERE property_id = $1)",
 			"DELETE FROM payments WHERE property_id = $1",
