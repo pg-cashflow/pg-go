@@ -1,13 +1,13 @@
 # AUTH-01 — RLS Baseline Exception Inventory & Policy Assessment
 
-**Status:** Static audit complete; **live PostgreSQL 17 verification pending** (no local PostgreSQL instance available in authoring environment).
+**Status:** **Live PostgreSQL 17 verification COMPLETE (2026-12-19).** All 54 formerly baselined tables are confirmed `ENABLE ROW LEVEL SECURITY` + `FORCE ROW LEVEL SECURITY` with at least one policy, and all 54 stale entries have been removed from `_rls_baseline` in `scripts/sql/rls_property_scope_ratchet.sql`.
 
 ## 1. Baseline Count Reconciliation
 
-- `scripts/sql/rls_property_scope_ratchet.sql` lines 23–76 contain **54** explicit `INSERT INTO _rls_baseline` entries (not 53).
-- Cross-referencing all 54 entries against `migrations/*.sql` shows that **all 54 tables already have `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY` declared in migrations** (primarily Migrations 127, 128, 149, 153, and 094/057).
-- This matches `scripts/sql/rls_coverage_test.sql` line 86, where `debt_register` is already empty (`ARRAY[]::text[]`).
-- **Action when PostgreSQL 17 is available:** Run `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/sql/rls_property_scope_ratchet.sql` and `scripts/sql/rls_deep_verify_pg17.sql`. Once confirmed, remove the stale entries from `_rls_baseline` in `rls_property_scope_ratchet.sql` in the same PR.
+- `scripts/sql/rls_property_scope_ratchet.sql` previously listed **54** explicit `INSERT INTO _rls_baseline` entries.
+- Live PostgreSQL 17 verification on 2026-12-19 confirmed `protected=54 unprotected=0 total=54` across all 54 tables.
+- Matches `scripts/sql/rls_coverage_test.sql`, where `debt_register` is already empty (`ARRAY[]::text[]`).
+- **Completed:** All 54 stale entries have been removed from `_rls_baseline`. Any future `property_id` table added without `FORCE RLS` + policy will immediately fail `TestLiveSQL_RLSPropertyScopeRatchet`.
 
 ## 2. Complete 54-Table Inventory by Risk Class
 
@@ -81,20 +81,22 @@
 | `rewards_catalog` | 149 | `FORCE RLS`; `pgapp_app` scoped by `app.current_property_id` | Gamification |
 | `search_documents` | 149 | `FORCE RLS`; `pgapp_app` scoped by `app.current_property_id` | Verify search index does not leak across roles |
 
-## 3. Live Verification Runbook (PostgreSQL 17)
+## 3. Live Verification Runbook (PostgreSQL 17 via Go/`pgx`)
 
-1. Provision a disposable PostgreSQL 17 database with all migrations applied (`001` through `166+`).
-2. Run the existing ratchet and coverage scripts:
-   ```bash
-   psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/sql/rls_coverage_test.sql
-   psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/sql/rls_property_scope_ratchet.sql
-   ```
-3. Run the deep policy and 2-property / 2-tenant isolation verification script:
-   ```bash
-   psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/sql/rls_deep_verify_pg17.sql
-   ```
-4. Run the Go live RLS test suite:
-   ```bash
-   TEST_DATABASE_URL="$TEST_DATABASE_URL" go test -v ./internal/postgres -run "RLS|Isolation|Ratchet" -count=1
-   ```
-5. Only after all 4 steps pass, remove the confirmed-protected stale entries from `_rls_baseline` in `scripts/sql/rls_property_scope_ratchet.sql`.
+`psql` is not required; all four SQL scripts execute via Go/`pgx` in `internal/postgres/rls_ratchet_sql_live_test.go` (stripping `psql` metacommands).
+
+```powershell
+$env:ALLOW_REMOTE_TEST_DB = '1'
+$env:REQUIRE_DB = '1'
+go test ./internal/postgres `
+  -run '^TestLiveSQL_(RLSCoverage|RLSPropertyScopeRatchet|OutboxAppPrivilegeRatchet|RLSDeepVerifyPG17)$|^TestLiveIDOR_RLSIsolationAndForceRLS$|^TestLivePhase5_RLSPoolReuseAndConcurrency$' `
+  -count=1 -v
+```
+
+### Verified Execution Results (2026-12-19, isolated `pg_test`, PostgreSQL 17)
+- `TestLiveSQL_RLSCoverage` — **PASS**
+- `TestLiveSQL_RLSPropertyScopeRatchet` (0 stale baseline entries) — **PASS**
+- `TestLiveSQL_OutboxAppPrivilegeRatchet` — **PASS**
+- `TestLiveSQL_RLSDeepVerifyPG17` — **PASS** (after matching migration 154's `app.current_role = 'tenant'` GUC in the smoke test)
+- `TestLiveIDOR_RLSIsolationAndForceRLS` — **PASS**
+- `TestLivePhase5_RLSPoolReuseAndConcurrency` (commit/rollback GUC reset, cross-property payment/due write isolation, concurrent pool reuse) — **PASS**
