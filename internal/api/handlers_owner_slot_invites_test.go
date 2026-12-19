@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/apierr"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
@@ -145,4 +149,77 @@ func (s *stubCapabilityStore) Revoke(context.Context, uuid.UUID, uuid.UUID, stri
 
 func (s *stubCapabilityStore) RevokeAll(context.Context, uuid.UUID, uuid.UUID) error {
 	return nil
+}
+
+func TestRespondSlotInviteErr_Categories(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	cases := []struct {
+		name        string
+		err         error
+		wantStatus  int
+		wantCode    apierr.Code
+		mustNotLeak string
+	}{
+		{
+			name:       "pgx ErrNoRows returns 404",
+			err:        pgx.ErrNoRows,
+			wantStatus: http.StatusNotFound,
+			wantCode:   apierr.CodeJoinNotFound,
+		},
+		{
+			name:       "wrapped pgx ErrNoRows returns 404",
+			err:        fmt.Errorf("lookup slot invite: %w", pgx.ErrNoRows),
+			wantStatus: http.StatusNotFound,
+			wantCode:   apierr.CodeJoinNotFound,
+		},
+		{
+			name:       "domain ErrNotFound returns 404",
+			err:        domain.ErrNotFound,
+			wantStatus: http.StatusNotFound,
+			wantCode:   apierr.CodeJoinNotFound,
+		},
+		{
+			name:       "wrapped domain ErrNotFound returns 404",
+			err:        fmt.Errorf("resolve invite: %w", domain.ErrNotFound),
+			wantStatus: http.StatusNotFound,
+			wantCode:   apierr.CodeJoinNotFound,
+		},
+		{
+			name:       "cross property returns 404",
+			err:        postgres.ErrSlotCrossProperty,
+			wantStatus: http.StatusNotFound,
+			wantCode:   apierr.CodeJoinNotFound,
+		},
+		{
+			name:        "generic DB error stays 500 without leaking details",
+			err:         errors.New("pq: secret connection password failed"),
+			wantStatus:  http.StatusInternalServerError,
+			mustNotLeak: "secret connection password",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			respondSlotInviteErr(c, tc.err)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status: got %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantCode != "" {
+				var env apierr.ErrorEnvelope
+				if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+					t.Fatalf("decode envelope: %v", err)
+				}
+				if env.Code != tc.wantCode {
+					t.Fatalf("code: got %q, want %q", env.Code, tc.wantCode)
+				}
+			}
+			if tc.mustNotLeak != "" && strings.Contains(rec.Body.String(), tc.mustNotLeak) {
+				t.Fatalf("response leaked internal error detail %q in body %s", tc.mustNotLeak, rec.Body.String())
+			}
+		})
+	}
 }

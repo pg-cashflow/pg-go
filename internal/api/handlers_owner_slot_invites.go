@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/apierr"
 	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
@@ -139,7 +140,9 @@ func respondSlotInviteErr(c *gin.Context, err error) {
 		apierr.RespondClientErr(c, http.StatusUnprocessableEntity, "create floors and rooms before slot invites", apierr.CodeOnboardingRoomMasterMissing)
 	case errors.Is(err, postgres.ErrSlotInviteNotOpen):
 		apierr.RespondClientErr(c, http.StatusConflict, "invite is not open", apierr.CodeSlotInviteNotOpen)
-	case errors.Is(err, postgres.ErrSlotCrossProperty):
+	case errors.Is(err, postgres.ErrSlotCrossProperty),
+		errors.Is(err, pgx.ErrNoRows),
+		errors.Is(err, domain.ErrNotFound):
 		apierr.RespondClientErr(c, http.StatusNotFound, "not found", apierr.CodeJoinNotFound)
 	default:
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "slot invite failed"})
