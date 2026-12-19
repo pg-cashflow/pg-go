@@ -28,7 +28,7 @@ func TestSessionStillValid_RejectsTokenWithoutFamilyInNonTestMode(t *testing.T) 
 	if sessionStillValid(c, nil, claims) {
 		t.Fatal("expected sessionStillValid to reject claims without FamilyID in release mode")
 	}
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden, got %d", w.Code)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized, got %d", w.Code)
 	}
 }

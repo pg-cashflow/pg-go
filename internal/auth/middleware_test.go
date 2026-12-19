@@ -616,8 +616,8 @@ func TestRequireOwner_FamilyBoundSessionRevocation(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("expected 403 Forbidden for revoked family, got %d", w.Code)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 Unauthorized for revoked family, got %d", w.Code)
 		}
 	}
 
@@ -650,8 +650,8 @@ func TestRequireOwner_FamilyBoundSessionRevocation(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("expected 403 Forbidden when family lookup is unconfigured, got %d", w.Code)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 Unauthorized when family lookup is unconfigured, got %d", w.Code)
 		}
 	}
 }

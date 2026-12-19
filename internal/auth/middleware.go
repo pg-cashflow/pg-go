@@ -762,7 +762,7 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 		// Legacy/unit-test tokens without a session family are permitted only inside
 		// Go test runs under gin.TestMode; production/staging always require a family_id.
 		if !(gin.Mode() == gin.TestMode && testing.Testing()) {
-			apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
+			apierr.Abort(c, http.StatusUnauthorized, "access revoked", apierr.CodeAuthAccessRevoked)
 			return false
 		}
 	}
@@ -770,7 +770,7 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 	if claims.FamilyID != nil && *claims.FamilyID != uuid.Nil {
 		// Fast path in-memory check
 		if IsFamilyRevoked(*claims.FamilyID) {
-			apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
+			apierr.Abort(c, http.StatusUnauthorized, "access revoked", apierr.CodeAuthAccessRevoked)
 			return false
 		}
 
@@ -781,7 +781,7 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 				checker, ok := users.(SessionFamilyChecker)
 				if !ok || checker == nil {
 					// Fail closed if durable session-family lookup is not configured on UserLookup
-					apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
+					apierr.Abort(c, http.StatusUnauthorized, "access revoked", apierr.CodeAuthAccessRevoked)
 					return false
 				}
 
@@ -793,7 +793,7 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 				}
 				if !active {
 					InvalidateFamily(*claims.FamilyID)
-					apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)
+					apierr.Abort(c, http.StatusUnauthorized, "access revoked", apierr.CodeAuthAccessRevoked)
 					return false
 				}
 				SetFamilyCachedActive(*claims.FamilyID)

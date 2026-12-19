@@ -38,6 +38,6 @@ Repository evidence (`internal/auth/middleware.go:402–425` and `internal/confi
    - Authenticate User U on Replica A; capture access JWT `T1` and refresh cookie `R1`.
    - Call `POST /api/auth/logout` (or `POST /api/auth/revoke-sessions`) routed to Replica B.
    - Immediately send `POST /api/auth/refresh` with `R1` to Replica A → **must fail (401)** and not issue a new token.
-   - Immediately send `GET /api/auth/sessions` with `T1` to Replica A → **must fail (401)** with zero 10s/30s grace window.
+   - Immediately send `GET /api/auth/sessions` with `T1` to Replica A → **must fail (401 `auth.accessRevoked`)** with zero 10s/30s grace window.
 3. **Database-unavailable fail-closed test:**
-   - With `AUTH_CACHE_MODE=disabled`, simulate DB connectivity loss on an authenticated request → **must return HTTP 503** (fail closed, never fall back to stale cache).
+   - With `AUTH_CACHE_MODE=disabled`, simulate DB connectivity loss on an authenticated request with a valid session → **must return HTTP 503 (`service.unavailable`)** (fail closed, never fall back to stale cache, never emit a false 401/403).

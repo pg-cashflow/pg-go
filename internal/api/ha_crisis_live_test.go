@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -187,12 +188,18 @@ func TestHACrisis_CrossReplicaRevocationAndDBOutageFailClosed(t *testing.T) {
 		t.Fatalf("RevokeFamily on replica A: %v", err)
 	}
 
-	// 4. Immediately call Replica B with T1 -> MUST return 401/403 with zero grace window!
+	// 4. Immediately call Replica B with T1 -> MUST return exact 401 auth.accessRevoked with zero grace window!
 	revCode, revBody, revDur := doGet(srvB.URL+"/api/auth/sessions", tok)
-	if revCode != http.StatusUnauthorized && revCode != http.StatusForbidden {
-		t.Fatalf("post-revoke Replica B GET /api/auth/sessions: expected 401/403, got %d (%s) (zero grace window violated!)", revCode, revBody)
+	if revCode != http.StatusUnauthorized {
+		t.Fatalf("post-revoke Replica B GET /api/auth/sessions: expected exact 401, got %d (%s)", revCode, revBody)
 	}
-	t.Logf("post-revoke Replica B rejected with HTTP %d in %v (%s) (zero grace window)", revCode, revDur, revBody)
+	var revEnv struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(revBody), &revEnv); err != nil || revEnv.Code != "auth.accessRevoked" {
+		t.Fatalf("post-revoke Replica B GET /api/auth/sessions: expected code auth.accessRevoked, got %q (body=%s)", revEnv.Code, revBody)
+	}
+	t.Logf("post-revoke Replica B rejected with exact HTTP %d code=%s in %v (zero grace window)", revCode, revEnv.Code, revDur)
 
 	// Also attempt refresh on Replica B with revoked cookie R1 -> MUST return 401.
 	refreshReq, _ := http.NewRequest(http.MethodPost, srvB.URL+"/api/auth/refresh", nil)
@@ -242,7 +249,13 @@ func TestHACrisis_CrossReplicaRevocationAndDBOutageFailClosed(t *testing.T) {
 	if outCode != http.StatusServiceUnavailable {
 		t.Fatalf("DB outage Replica B (valid session): expected fail-closed 503, got %d (%s)", outCode, outBody)
 	}
-	t.Logf("DB-outage Replica B failed closed with HTTP %d in %v (%s)", outCode, outageDur, outBody)
+	var outEnv struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(outBody), &outEnv); err != nil || outEnv.Code != "service.unavailable" {
+		t.Fatalf("DB outage Replica B: expected code service.unavailable, got %q (body=%s)", outEnv.Code, outBody)
+	}
+	t.Logf("DB-outage Replica B failed closed with exact HTTP %d code=%s in %v", outCode, outEnv.Code, outageDur)
 
 	// Capture post-test memory and pool stats.
 	runtime.ReadMemStats(&mAfter)

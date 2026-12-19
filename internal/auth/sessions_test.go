@@ -243,13 +243,13 @@ func TestRevokeDeviceSession_AccessJWTInvalidatedImmediately(t *testing.T) {
 		t.Fatalf("RevokeDeviceSession A: %v", err)
 	}
 
-	// 4. Token A must immediately fail with 403 Forbidden and auth.accessRevoked
+	// 4. Token A must immediately fail with 401 Unauthorized and auth.accessRevoked
 	reqA2 := httptest.NewRequest(http.MethodGet, "/protected", nil)
 	reqA2.Header.Set("Authorization", "Bearer "+accA)
 	wA2 := httptest.NewRecorder()
 	router.ServeHTTP(wA2, reqA2)
-	if wA2.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden for revoked token A, got %d", wA2.Code)
+	if wA2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized for revoked token A, got %d", wA2.Code)
 	}
 	if !strings.Contains(wA2.Body.String(), string(apierr.CodeAuthAccessRevoked)) {
 		t.Fatalf("expected CodeAuthAccessRevoked in body, got: %s", wA2.Body.String())
@@ -461,8 +461,8 @@ func TestRevokeOtherSessions_DeterministicInvalidationAndErrorPropagation(t *tes
 		req.Header.Set("Authorization", "Bearer "+tok2)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("expected 403 for revoked fam2 access token, got %d", w.Code)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for revoked fam2 access token, got %d", w.Code)
 		}
 	})
 
