@@ -13,7 +13,7 @@ Repository evidence covers backend Firebase token-exchange rate limits (`interna
 | Authorized domains allowlist | Firebase Console → Authentication → Settings → Authorized domains | Only production/staging domains (`localhost` removed or restricted to dev project) | [ ] Pending |
 | Phone Auth SMS quota & daily cap | Firebase Console / Google Cloud Identity Platform → Quotas | Daily SMS spend/send cap configured; region allowlist restricted to target country (`+91`) if applicable | [ ] Pending |
 | SMS pumping / Toll-fraud protection | Firebase Console → Authentication → Settings → SMS Pumping Protection | Enabled and set to block/challenge anomalous traffic | [ ] Pending |
-| App Check enforcement | Firebase Console → App Check & backend `APP_CHECK_REQUIRED=true` | ReCAPTCHA Enterprise / Play Integrity / App Attest enforced on web & mobile | [ ] Pending |
+| App Check enforcement | Firebase Console → App Check & backend `APP_CHECK_ENABLED=true` (enforcement derived from staging/production env) | ReCAPTCHA Enterprise / Play Integrity / App Attest enforced on web & mobile | [ ] Pending |
 | reCAPTCHA Enterprise / invisible reCAPTCHA | Google Cloud Console → reCAPTCHA Enterprise | Score threshold & domain binding verified; no test keys in staging/prod | [ ] Pending |
 | Billing & anomaly alerts | Google Cloud Billing → Budgets & Alerts | Alert configured for unexpected SMS/Identity Platform spend spikes | [ ] Pending |
 

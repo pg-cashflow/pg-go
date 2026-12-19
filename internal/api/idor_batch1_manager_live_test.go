@@ -13,7 +13,7 @@ import (
 )
 
 // C2-AUTH-01 Batch 1 — Live PostgreSQL IDOR & capability boundary tests for all 7
-// manager parameterized routes currently marked postgres_integration_pending in
+// manager parameterized routes classified as postgres_live_verified in
 // internal/api/idor_route_inventory_test.go:
 //  1. POST /api/manager/slot-invites/:id/revoke
 //  2. POST /api/manager/inspections/items/:id/resolve

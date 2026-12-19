@@ -744,7 +744,10 @@ func (h *Handlers) AuthRefresh(c *gin.Context) {
 				"event", "auth.refresh_replay_detected",
 				"outcome", "blocked",
 			)
-			if !h.authServiceOwnsAudit() {
+			var lost *postgres.ReplayAuditLostError
+			if errors.As(err, &lost) {
+				h.recordAuthAudit(c, lost.Event)
+			} else if !h.authServiceOwnsAudit() {
 				h.recordAuthAudit(c, postgres.AuthAuditEvent{
 					EventType:  "auth.refresh_replay",
 					Outcome:    "blocked",

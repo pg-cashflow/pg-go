@@ -1225,6 +1225,10 @@ func (s *Service) RotateRefreshTokenWithClient(ctx context.Context, plaintextTok
 			return "", "", nil, ErrInvalidToken
 		}
 		if errors.Is(err, domain.ErrReplayDetected) {
+			var lost *postgres.ReplayAuditLostError
+			if errors.As(err, &lost) {
+				return "", "", nil, lost
+			}
 			return "", "", nil, ErrReplayDetected
 		}
 		if errors.Is(err, domain.ErrRefreshTokenExpired) {

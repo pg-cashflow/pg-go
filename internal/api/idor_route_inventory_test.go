@@ -11,8 +11,8 @@ import (
 // classification for every parameterized /api/owner, /api/manager, and /api/tenant route:
 //   - in_memory_seeded: verified with seeded foreign objects, attacker's own property
 //     context, exact 403/404 assertions, state checks, and positive controls.
-//   - postgres_integration_pending: backed by concrete *postgres.*Repo types; requires
-//     live PostgreSQL integration tests (NOT counted as covered).
+//   - postgres_live_verified: backed by concrete *postgres.*Repo types and verified
+//     against live PostgreSQL 17 integration suites (62 owner, 7 manager, 2 tenant).
 func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := NewRouter(Deps{JWTSecret: "idor-inventory-test-secret-32-bytes"})
@@ -121,7 +121,7 @@ func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 		"GET /api/owner/settlements/:id":                                     true,
 		"POST /api/owner/settlements/:id/resolve":                            true,
 		"PUT /api/owner/staff/:id/status":                                    true,
-		// Manager (7 pending live PostgreSQL integration)
+		// Manager (7 live PostgreSQL integration verified)
 		"POST /api/manager/slot-invites/:id/revoke":                true,
 		"POST /api/manager/inspections/items/:id/resolve":          true,
 		"POST /api/manager/hazards/:id/resolve":                    true,
@@ -129,7 +129,7 @@ func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 		"POST /api/manager/payments/:id/refund/requests":           true,
 		"POST /api/manager/payments/:id/refunds/:refund_id/cancel": true,
 		"GET /api/manager/payments/:id/refunds":                    true,
-		// Tenant (2 pending live PostgreSQL integration)
+		// Tenant (2 live PostgreSQL integration verified)
 		"POST /api/tenant/rewards/:id/redeem":            true,
 		"POST /api/tenant/inspections/items/:id/dispute": true,
 	}

@@ -86,29 +86,35 @@ func TestLivePhase5_RLSPoolReuseAndConcurrency(t *testing.T) {
 	ownerB := uuid.New()
 	now := time.Now().UTC()
 
+	seed := time.Now().UnixNano() % 100000000
+	ownerAPhone := fmt.Sprintf("+919%08d1", seed)
+	ownerBPhone := fmt.Sprintf("+919%08d2", seed)
+	tenantAPhone := fmt.Sprintf("+918%08d3", seed)
+	tenantBPhone := fmt.Sprintf("+918%08d4", seed)
+
 	err := WithinTx(ctx, pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SET LOCAL app.ledger_maintenance = 'on'"); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
-			VALUES ($1,'RLS Pool A','1 A Rd','+919777700001','rpa@upi','Owner A','ra@test.local',$3),
-			       ($2,'RLS Pool B','2 B Rd','+919777700002','rpb@upi','Owner B','rb@test.local',$4)`,
-			propA, propB, "RA"+uuid.NewString()[:6], "RB"+uuid.NewString()[:6]); err != nil {
+			VALUES ($1,'RLS Pool A','1 A Rd',$5,'rpa@upi','Owner A','ra@test.local',$3),
+			       ($2,'RLS Pool B','2 B Rd',$6,'rpb@upi','Owner B','rb@test.local',$4)`,
+			propA, propB, "RA"+uuid.NewString()[:6], "RB"+uuid.NewString()[:6], ownerAPhone, ownerBPhone); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO users (id, phone, role, property_id)
-			VALUES ($1,'+919777700001','owner',$3),
-			       ($2,'+919777700002','owner',$4)`,
-			ownerA, ownerB, propA, propB); err != nil {
+			VALUES ($1,$5,'owner',$3),
+			       ($2,$6,'owner',$4)`,
+			ownerA, ownerB, propA, propB, ownerAPhone, ownerBPhone); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO tenants (id, property_id, name, phone, rent_amount, due_day, status)
-			VALUES ($1,$3,'Tenant A','+919777700011',10000,5,'active'),
-			       ($2,$4,'Tenant B','+919777700012',12000,5,'active')`,
-			tenantA, tenantB, propA, propB); err != nil {
+			VALUES ($1,$3,'Tenant A',$5,10000,5,'active'),
+			       ($2,$4,'Tenant B',$6,12000,5,'active')`,
+			tenantA, tenantB, propA, propB, tenantAPhone, tenantBPhone); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `

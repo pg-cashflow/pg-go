@@ -11,7 +11,7 @@ import (
 )
 
 // C2-AUTH-03 / C2-03 Stage 2A — Live PostgreSQL IDOR & role boundary tests for
-// the 2 tenant parameterized routes currently marked postgres_integration_pending
+// the 2 tenant parameterized routes classified as postgres_live_verified
 // in internal/api/idor_route_inventory_test.go:
 //  1. POST /api/tenant/rewards/:id/redeem
 //  2. POST /api/tenant/inspections/items/:id/dispute

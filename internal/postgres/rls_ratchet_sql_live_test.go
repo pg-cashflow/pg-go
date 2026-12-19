@@ -57,3 +57,7 @@ func TestLiveSQL_RLSPropertyScopeRatchet(t *testing.T) {
 func TestLiveSQL_OutboxAppPrivilegeRatchet(t *testing.T) {
 	runSQLScriptStrippingMetacommands(t, filepath.Join("scripts", "sql", "outbox_app_privilege_ratchet.sql"))
 }
+
+func TestLiveSQL_RLSDeepVerifyPG17(t *testing.T) {
+	runSQLScriptStrippingMetacommands(t, filepath.Join("scripts", "sql", "rls_deep_verify_pg17.sql"))
+}

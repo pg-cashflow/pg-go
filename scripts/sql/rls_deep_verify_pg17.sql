@@ -104,17 +104,17 @@ DECLARE
     due_b uuid := gen_random_uuid();
     cnt int;
 BEGIN
-    INSERT INTO properties (id, name, owner_phone) VALUES
-        (prop_a, 'RLS Verify Prop A', '+919999000001'),
-        (prop_b, 'RLS Verify Prop B', '+919999000002');
+    INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code) VALUES
+        (prop_a, 'RLS Verify Prop A', '1 A Rd', '+919999000001', 'rls-a@upi', 'Owner A', 'rlsa@test.local', 'VA' || substr(prop_a::text, 1, 6)),
+        (prop_b, 'RLS Verify Prop B', '2 B Rd', '+919999000002', 'rls-b@upi', 'Owner B', 'rlsb@test.local', 'VB' || substr(prop_b::text, 1, 6));
 
-    INSERT INTO tenants (id, property_id, name, phone, status) VALUES
-        (tenant_a, prop_a, 'Tenant A', '+919999000011', 'active'),
-        (tenant_b, prop_a, 'Tenant B', '+919999000012', 'active');
+    INSERT INTO tenants (id, property_id, name, phone, rent_amount, due_day, status) VALUES
+        (tenant_a, prop_a, 'Tenant A', '+919999000011', 500000, 5, 'active'),
+        (tenant_b, prop_a, 'Tenant B', '+919999000012', 600000, 5, 'active');
 
-    INSERT INTO dues (id, property_id, tenant_id, amount_paise, status, due_date) VALUES
-        (due_a, prop_a, tenant_a, 500000, 'pending', CURRENT_DATE),
-        (due_b, prop_a, tenant_b, 600000, 'pending', CURRENT_DATE);
+    INSERT INTO dues (id, property_id, tenant_id, due_code, kind, status, amount, original_amount, period_start, period_end, due_date) VALUES
+        (due_a, prop_a, tenant_a, 'D' || substr(due_a::text, 1, 7), 'rent', 'pending', 500000, 500000, CURRENT_DATE - 30, CURRENT_DATE, CURRENT_DATE),
+        (due_b, prop_a, tenant_b, 'D' || substr(due_b::text, 1, 7), 'rent', 'pending', 600000, 600000, CURRENT_DATE - 30, CURRENT_DATE, CURRENT_DATE);
 
     SET LOCAL ROLE pgapp_app;
 
@@ -135,6 +135,7 @@ BEGIN
 
     -- Tenant A under Property A must not see Tenant B dues
     PERFORM set_config('app.current_property_id', prop_a::text, true);
+    PERFORM set_config('app.current_role', 'tenant', true);
     PERFORM set_config('app.current_tenant_id', tenant_a::text, true);
     SELECT count(*) INTO cnt FROM dues WHERE id = due_b;
     IF cnt <> 0 THEN
@@ -143,8 +144,8 @@ BEGIN
 
     -- Cross-property INSERT must fail RLS WITH CHECK
     BEGIN
-        INSERT INTO dues (id, property_id, tenant_id, amount_paise, status, due_date)
-        VALUES (gen_random_uuid(), prop_b, tenant_a, 10000, 'pending', CURRENT_DATE);
+        INSERT INTO dues (id, property_id, tenant_id, due_code, kind, status, amount, original_amount, period_start, period_end, due_date)
+        VALUES (gen_random_uuid(), prop_b, tenant_a, 'DX' || substr(gen_random_uuid()::text, 1, 6), 'rent', 'pending', 10000, 10000, CURRENT_DATE - 30, CURRENT_DATE, CURRENT_DATE);
         RAISE EXCEPTION 'FAIL: cross-property INSERT into dues succeeded under pgapp_app';
     EXCEPTION WHEN insufficient_privilege THEN
         NULL; -- expected

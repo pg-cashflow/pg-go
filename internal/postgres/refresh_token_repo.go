@@ -316,6 +316,26 @@ func (r *RefreshTokenRepo) RotateTokenTx(ctx context.Context, oldHash string, ne
 // success audit persistence to auditTxFn (allowing savepoint + prepared-spool fallback).
 // When executing inside an external pgx.Tx without a PostCommitQueue, the post-commit
 // callback is returned to the caller instead of being executed prematurely.
+// ReplayAuditLostError wraps ErrReplayDetected when the compromised token family
+// was successfully revoked and committed, but the best-effort savepoint audit
+// write inside PostgreSQL failed. Callers must route Event through the durable
+// outbox / fallback pipeline without restoring the compromised session.
+type ReplayAuditLostError struct {
+	Event AuthAuditEvent
+	Err   error
+}
+
+func (e *ReplayAuditLostError) Error() string {
+	if e == nil || e.Err == nil {
+		return ErrReplayDetected.Error()
+	}
+	return fmt.Sprintf("%s (replay audit write failed: %v)", ErrReplayDetected.Error(), e.Err)
+}
+
+func (e *ReplayAuditLostError) Unwrap() error {
+	return ErrReplayDetected
+}
+
 func (r *RefreshTokenRepo) RotateTokenWithAuditHookTx(
 	ctx context.Context,
 	oldHash string,
@@ -474,12 +494,19 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 		if _, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked = TRUE, revoked_at = NOW(), grace_ciphertext = NULL, grace_expires_at = NULL WHERE family_id = $1`, current.FamilyID); err != nil {
 			return nil, nil, fmt.Errorf("revoke compromised token family: %w", err)
 		}
+		var replayAuditErr error
+		var lostReplayEv AuthAuditEvent
 		if replayEv != nil {
 			ev := *replayEv
+			if ev.ID == uuid.Nil {
+				ev.ID = uuid.New()
+			}
 			ev.ActorID = &current.UserID
 			ev.SubjectUserID = &current.UserID
 			ev.SessionFamilyID = &current.FamilyID
 			if auditErr := RecordBestEffortInSavepoint(ctx, tx, ev); auditErr != nil {
+				replayAuditErr = auditErr
+				lostReplayEv = ev
 				slog.Error("security.auth.replay_audit_write_failed",
 					"event", "auth.refresh_replay",
 					"session_family_id", current.FamilyID,
@@ -492,6 +519,9 @@ func (r *RefreshTokenRepo) rotateTokenTx(ctx context.Context, oldHash string, ne
 			if err := tx.Commit(ctx); err != nil {
 				return nil, nil, fmt.Errorf("commit revoke family tx: %w", err)
 			}
+		}
+		if replayAuditErr != nil {
+			return nil, nil, &ReplayAuditLostError{Event: lostReplayEv, Err: replayAuditErr}
 		}
 		return nil, nil, ErrReplayDetected
 	}
