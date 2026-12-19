@@ -780,8 +780,13 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 			if users != nil {
 				checker, ok := users.(SessionFamilyChecker)
 				if !ok || checker == nil {
-					// Fail closed if durable session-family lookup is not configured on UserLookup
-					apierr.Abort(c, http.StatusUnauthorized, "access revoked", apierr.CodeAuthAccessRevoked)
+					// Server wiring failure — do NOT falsely report 401 auth.accessRevoked.
+					slog.Error("ALERT: authoritative request missing SessionFamilyChecker on UserLookup",
+						"user_id", claims.UserID,
+						"role", claims.Role,
+					)
+					c.Header("Retry-After", "3")
+					apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
 					return false
 				}
 
@@ -802,11 +807,13 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 				if users != nil {
 					mfaChecker, ok := users.(MFAElevationLookup)
 					if !ok || mfaChecker == nil {
+						// Server wiring failure — do NOT falsely report missing MFA elevation.
 						slog.Error("ALERT: privileged authoritative request missing MFAElevationLookup on UserLookup",
 							"user_id", claims.UserID,
 							"role", claims.Role,
 						)
-						apierr.Abort(c, http.StatusForbidden, "mfa verification required", apierr.CodeAuthMFARequired)
+						c.Header("Retry-After", "3")
+						apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
 						return false
 					}
 					elevated, merr := mfaChecker.IsFamilyMFAElevated(c.Request.Context(), claims.UserID, *claims.FamilyID)

@@ -650,9 +650,47 @@ func TestRequireOwner_FamilyBoundSessionRevocation(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
-		if w.Code != http.StatusUnauthorized {
-			t.Fatalf("expected 401 Unauthorized when family lookup is unconfigured, got %d", w.Code)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 Service Unavailable when family lookup is unconfigured, got %d (%s)", w.Code, w.Body.String())
 		}
+		if !strings.Contains(w.Body.String(), "service.unavailable") {
+			t.Fatalf("expected service.unavailable code, got %s", w.Body.String())
+		}
+	}
+}
+
+type validAuthDepStore struct {
+	*mockFamilyUserLookup
+}
+
+func (validAuthDepStore) IncrementTokenVersion(context.Context, uuid.UUID) error { return nil }
+func (validAuthDepStore) IsFamilyMFAElevated(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+	return true, nil
+}
+
+type missingFamilyDepStore struct{ *mockUserLookup }
+
+func (missingFamilyDepStore) IncrementTokenVersion(context.Context, uuid.UUID) error { return nil }
+func (missingFamilyDepStore) IsFamilyMFAElevated(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+	return true, nil
+}
+
+type missingMFADepStore struct{ *mockFamilyUserLookup }
+
+func (missingMFADepStore) IncrementTokenVersion(context.Context, uuid.UUID) error { return nil }
+
+func TestValidateAuthDependencies(t *testing.T) {
+	if err := ValidateAuthDependencies(nil); err == nil {
+		t.Fatal("expected error for nil SessionStore")
+	}
+	if err := ValidateAuthDependencies(missingFamilyDepStore{}); err == nil {
+		t.Fatal("expected error for missing SessionFamilyChecker")
+	}
+	if err := ValidateAuthDependencies(missingMFADepStore{}); err == nil {
+		t.Fatal("expected error for missing MFAElevationLookup")
+	}
+	if err := ValidateAuthDependencies(validAuthDepStore{}); err != nil {
+		t.Fatalf("expected nil error for valid store, got %v", err)
 	}
 }
 
@@ -1024,7 +1062,7 @@ func TestAuthoritativePrivilegedMFAElevationRevalidation(t *testing.T) {
 		}
 	})
 
-	t.Run("missing MFAElevationLookup fails closed with 403 auth.mfa_required", func(t *testing.T) {
+	t.Run("missing MFAElevationLookup fails closed with 503 service.unavailable", func(t *testing.T) {
 		ResetTokenVersionCache()
 		ResetRevokedFamilyCache()
 		users := &sessionFamilyUserLookup{mockUserLookup: &mockUserLookup{user: ownerUser}}
@@ -1036,11 +1074,11 @@ func TestAuthoritativePrivilegedMFAElevationRevalidation(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("got %d, want 403 (body=%s)", w.Code, w.Body.String())
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("got %d, want 503 (body=%s)", w.Code, w.Body.String())
 		}
-		if !strings.Contains(w.Body.String(), string(apierr.CodeAuthMFARequired)) {
-			t.Fatalf("expected error code %s, got body=%s", apierr.CodeAuthMFARequired, w.Body.String())
+		if !strings.Contains(w.Body.String(), "service.unavailable") {
+			t.Fatalf("expected error code service.unavailable, got body=%s", w.Body.String())
 		}
 	})
 

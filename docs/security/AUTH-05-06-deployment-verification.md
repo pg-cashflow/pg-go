@@ -21,7 +21,7 @@ Repository evidence covers backend Firebase token-exchange rate limits (`interna
 
 ## AUTH-06 — Multi-Replica Cache & Cross-Instance Revocation Verification
 
-Repository evidence (`internal/auth/middleware.go:402–425` and `internal/config/validate.go:290–301`) enforces at startup that `AUTH_API_REPLICA_COUNT > 1` cannot be combined with `AUTH_CACHE_MODE=local`.
+Repository evidence (`internal/auth/middleware.go:755–800` and `internal/config/validate.go:290–301`) enforces at startup that `AUTH_API_REPLICA_COUNT > 1` cannot be combined with `AUTH_CACHE_MODE=local`.
 
 ### Topology Matrix
 | `AUTH_API_REPLICA_COUNT` | `AUTH_CACHE_MODE` | Startup Validation | Revocation Latency |

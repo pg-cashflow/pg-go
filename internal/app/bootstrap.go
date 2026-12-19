@@ -139,6 +139,9 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	eventRepo := postgres.NewEventRepo(scopedDB)
 	userRepo := postgres.NewUserRepo(scopedDB)
 	authIdentityRepo := postgres.NewAuthIdentityRepo(scopedDB, maintPool)
+	if err := auth.ValidateAuthDependencies(authIdentityRepo); err != nil {
+		return nil, err
+	}
 	otpRepo := postgres.NewOTPRepo(maintPool)
 	tokenRepo := postgres.NewTokenRepo(maintPool)
 	pushRepo := postgres.NewPushRepo(maintPool)

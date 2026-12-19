@@ -10,12 +10,27 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// TestLiveC2DB01_MFABootstrapStateRuntimePrivileges verifies migration 172:
-//   - pgapp_app, pgapp_maint, and pgapp_worker hold zero effective DML privileges
-//     on public.mfa_bootstrap_state and cannot inherit/SET ROLE to pgapp_auth_writer.
+// expectedMFAFunctions maps each mfa_* SECURITY DEFINER helper to whether
+// runtime role pgapp_app is explicitly permitted to EXECUTE it.
+var expectedMFAFunctions = map[string]bool{
+	"mfa_complete_initial_owner_bootstrap": true,  // internal/postgres/mfa_repo.go:124,266
+	"mfa_create_admin_bootstrap_token":     false, // pgapp_maint CLI only
+	"mfa_create_manager_bootstrap_token":   true,  // internal/postgres/mfa_repo.go:513
+	"mfa_lookup_admin_by_firebase_uid":     false, // pgapp_maint CLI only
+	"mfa_lookup_bootstrap_target":          false, // pgapp_maint CLI only
+	"mfa_record_bootstrap_delivery_audit":  false, // pgapp_maint CLI only
+	"mfa_resolve_firebase_identity":        false, // internal helper for pgapp_auth_writer functions
+	"mfa_revoke_admin_bootstrap_token":     false, // pgapp_maint CLI only
+}
+
+// TestLiveC2DB01_MFABootstrapStateRuntimePrivileges verifies migrations 172 & 173:
+//   - pgapp_app, pgapp_maint, and pgapp_worker hold zero effective DML/DDL privileges
+//     (SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER) on
+//     public.mfa_bootstrap_state and cannot inherit/SET ROLE to pgapp_auth_writer.
 //   - Direct SELECT/INSERT/UPDATE/DELETE attempts fail with SQLSTATE 42501.
-//   - pgapp_auth_writer retains SELECT, INSERT, UPDATE (and not DELETE).
-//   - All mfa_* SECURITY DEFINER helpers stay owned by pgapp_auth_writer with pinned search_path.
+//   - pgapp_auth_writer retains SELECT, INSERT, UPDATE (and not DELETE/TRUNCATE/REFERENCES/TRIGGER).
+//   - Exact 8-function mfa_* SECURITY DEFINER inventory owned by pgapp_auth_writer,
+//     pinned search_path=pg_catalog, public, no PUBLIC/pgapp_app/pgapp_worker EXECUTE.
 func TestLiveC2DB01_MFABootstrapStateRuntimePrivileges(t *testing.T) {
 	dbURL := os.Getenv("TEST_DATABASE_URL")
 	if dbURL == "" {
@@ -23,7 +38,7 @@ func TestLiveC2DB01_MFABootstrapStateRuntimePrivileges(t *testing.T) {
 	}
 	if dbURL == "" {
 		if os.Getenv("REQUIRE_DB") == "1" {
-			t.Fatal("REQUIRE_DB=1 but TEST_MAINT_DATABASE_URL/TEST_DATABASE_URL is not set")
+			t.Fatal("REQUIRE_DB=1 but TEST_DATABASE_URL/TEST_MAINT_DATABASE_URL is not set")
 		}
 		t.Skip("TEST_DATABASE_URL not set")
 	}
@@ -37,43 +52,41 @@ func TestLiveC2DB01_MFABootstrapStateRuntimePrivileges(t *testing.T) {
 	}
 	defer pool.Close()
 
-	// 1. Assert effective privileges via has_table_privilege.
-	type privRow struct {
-		role                                  string
-		canSel, canIns, canUpd, canDel        bool
-		wantSel, wantIns, wantUpd, wantDel    bool
-		checkNoAuthWriterMember               bool
-	}
-	cases := []privRow{
-		{role: "pgapp_app", wantSel: false, wantIns: false, wantUpd: false, wantDel: false, checkNoAuthWriterMember: true},
-		{role: "pgapp_maint", wantSel: false, wantIns: false, wantUpd: false, wantDel: false, checkNoAuthWriterMember: true},
-		{role: "pgapp_worker", wantSel: false, wantIns: false, wantUpd: false, wantDel: false, checkNoAuthWriterMember: true},
-		{role: "pgapp_auth_writer", wantSel: true, wantIns: true, wantUpd: true, wantDel: false, checkNoAuthWriterMember: false},
+	// 1. Assert effective privileges via has_table_privilege (including TRUNCATE/REFERENCES/TRIGGER).
+	allPrivs := []string{"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"}
+	wantByRole := map[string]map[string]bool{
+		"pgapp_app":    {},
+		"pgapp_maint":  {},
+		"pgapp_worker": {},
+		"pgapp_auth_writer": {
+			"SELECT": true,
+			"INSERT": true,
+			"UPDATE": true,
+		},
 	}
 
-	for _, tc := range cases {
-		err := pool.QueryRow(ctx, `
-			SELECT
-				has_table_privilege($1, 'public.mfa_bootstrap_state', 'SELECT'),
-				has_table_privilege($1, 'public.mfa_bootstrap_state', 'INSERT'),
-				has_table_privilege($1, 'public.mfa_bootstrap_state', 'UPDATE'),
-				has_table_privilege($1, 'public.mfa_bootstrap_state', 'DELETE')
-		`, tc.role).Scan(&tc.canSel, &tc.canIns, &tc.canUpd, &tc.canDel)
-		if err != nil {
-			t.Fatalf("has_table_privilege(%s): %v", tc.role, err)
-		}
-		if tc.canSel != tc.wantSel || tc.canIns != tc.wantIns || tc.canUpd != tc.wantUpd || tc.canDel != tc.wantDel {
-			t.Errorf("role %s effective privs on public.mfa_bootstrap_state = (S:%v I:%v U:%v D:%v), want (S:%v I:%v U:%v D:%v)",
-				tc.role, tc.canSel, tc.canIns, tc.canUpd, tc.canDel, tc.wantSel, tc.wantIns, tc.wantUpd, tc.wantDel)
+	for role, wantMap := range wantByRole {
+		for _, priv := range allPrivs {
+			var has bool
+			if err := pool.QueryRow(ctx,
+				`SELECT has_table_privilege($1, 'public.mfa_bootstrap_state', $2)`,
+				role, priv,
+			).Scan(&has); err != nil {
+				t.Fatalf("has_table_privilege(%s, %s): %v", role, priv, err)
+			}
+			want := wantMap[priv]
+			if has != want {
+				t.Errorf("role %s %s on public.mfa_bootstrap_state = %v, want %v", role, priv, has, want)
+			}
 		}
 
-		if tc.checkNoAuthWriterMember {
+		if role != "pgapp_auth_writer" {
 			var isMember bool
-			if err := pool.QueryRow(ctx, `SELECT pg_has_role($1, 'pgapp_auth_writer', 'MEMBER')`, tc.role).Scan(&isMember); err != nil {
-				t.Fatalf("pg_has_role(%s, pgapp_auth_writer): %v", tc.role, err)
+			if err := pool.QueryRow(ctx, `SELECT pg_has_role($1, 'pgapp_auth_writer', 'MEMBER')`, role).Scan(&isMember); err != nil {
+				t.Fatalf("pg_has_role(%s, pgapp_auth_writer): %v", role, err)
 			}
 			if isMember {
-				t.Errorf("SECURITY: role %s must NOT be a member of pgapp_auth_writer", tc.role)
+				t.Errorf("SECURITY: role %s must NOT be a member of pgapp_auth_writer", role)
 			}
 		}
 	}
@@ -106,9 +119,10 @@ func TestLiveC2DB01_MFABootstrapStateRuntimePrivileges(t *testing.T) {
 		}
 	}
 
-	// 3. Assert mfa_* SECURITY DEFINER functions remain owned by pgapp_auth_writer with pinned search_path.
+	// 3. Assert exact 8-function mfa_* SECURITY DEFINER inventory, owner, pinned search_path,
+	//    and EXECUTE ACL (reject PUBLIC, pgapp_app, and pgapp_worker).
 	rows, err := pool.Query(ctx, `
-		SELECT p.proname, pg_get_userbyid(p.proowner), coalesce(p.proconfig, ARRAY[]::text[])
+		SELECT p.oid, p.proname, pg_get_userbyid(p.proowner), coalesce(p.proconfig, ARRAY[]::text[])
 		FROM pg_proc p
 		JOIN pg_namespace n ON n.oid = p.pronamespace
 		WHERE n.nspname = 'public' AND p.prosecdef AND p.proname LIKE 'mfa_%'
@@ -117,30 +131,82 @@ func TestLiveC2DB01_MFABootstrapStateRuntimePrivileges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query mfa_* security definer functions: %v", err)
 	}
-	defer rows.Close()
-	count := 0
+	type fnInfo struct {
+		oid   uint32
+		name  string
+		owner string
+		cfg   []string
+	}
+	var funcs []fnInfo
 	for rows.Next() {
-		var name, owner string
-		var cfg []string
-		if err := rows.Scan(&name, &owner, &cfg); err != nil {
+		var f fnInfo
+		if err := rows.Scan(&f.oid, &f.name, &f.owner, &f.cfg); err != nil {
+			rows.Close()
 			t.Fatalf("scan: %v", err)
 		}
-		count++
-		if owner != "pgapp_auth_writer" {
-			t.Errorf("function %s owner = %q, want pgapp_auth_writer", name, owner)
+		funcs = append(funcs, f)
+	}
+	rows.Close()
+
+	seen := make(map[string]bool, len(funcs))
+	for _, f := range funcs {
+		seen[f.name] = true
+		wantAppExec, isExpected := expectedMFAFunctions[f.name]
+		if !isExpected {
+			t.Errorf("unexpected mfa_* SECURITY DEFINER function %q in public schema", f.name)
+		}
+		if f.owner != "pgapp_auth_writer" {
+			t.Errorf("function %s owner = %q, want pgapp_auth_writer", f.name, f.owner)
 		}
 		hasPinned := false
-		for _, c := range cfg {
+		for _, c := range f.cfg {
 			if c == "search_path=pg_catalog, public" {
 				hasPinned = true
 			}
 		}
 		if !hasPinned {
-			t.Errorf("function %s missing pinned search_path=pg_catalog, public (got %v)", name, cfg)
+			t.Errorf("function %s missing pinned search_path=pg_catalog, public (got %v)", f.name, f.cfg)
+		}
+
+		// No PUBLIC EXECUTE allowed.
+		var pubExec bool
+		if err := pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+				WHERE p.oid = $1 AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+			)
+		`, f.oid).Scan(&pubExec); err != nil {
+			t.Fatalf("check PUBLIC EXECUTE on %s: %v", f.name, err)
+		}
+		if pubExec {
+			t.Errorf("SECURITY: function %s grants EXECUTE to PUBLIC", f.name)
+		}
+
+		// Enforce exact per-function EXECUTE allowlist for pgapp_app and always deny pgapp_worker.
+		var appCanExec bool
+		if err := pool.QueryRow(ctx, `SELECT has_function_privilege('pgapp_app', $1::oid, 'EXECUTE')`, f.oid).Scan(&appCanExec); err != nil {
+			t.Fatalf("has_function_privilege(pgapp_app, %s): %v", f.name, err)
+		}
+		if appCanExec != wantAppExec {
+			t.Errorf("SECURITY: pgapp_app EXECUTE on %s = %v, want %v", f.name, appCanExec, wantAppExec)
+		}
+		var workerCanExec bool
+		if err := pool.QueryRow(ctx, `SELECT has_function_privilege('pgapp_worker', $1::oid, 'EXECUTE')`, f.oid).Scan(&workerCanExec); err != nil {
+			t.Fatalf("has_function_privilege(pgapp_worker, %s): %v", f.name, err)
+		}
+		if workerCanExec {
+			t.Errorf("SECURITY: role pgapp_worker must NOT have EXECUTE on %s", f.name)
 		}
 	}
-	if count == 0 {
-		t.Fatal("expected at least one mfa_* SECURITY DEFINER function")
+
+	for wantName := range expectedMFAFunctions {
+		if !seen[wantName] {
+			t.Errorf("missing expected mfa_* SECURITY DEFINER function %q", wantName)
+		}
 	}
-	t.Logf("verified %d mfa_* SECURITY DEFINER functions owned by pgapp_auth_writer with pinned search_path", count)
+	if len(funcs) != len(expectedMFAFunctions) {
+		t.Errorf("mfa_* SECURITY DEFINER function count = %d, want exact %d", len(funcs), len(expectedMFAFunctions))
+	}
+	t.Logf("verified exact %d mfa_* SECURITY DEFINER functions (owner, search_path, no PUBLIC/pgapp_app/pgapp_worker EXECUTE)", len(funcs))
 }

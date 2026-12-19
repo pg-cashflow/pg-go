@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,6 +32,30 @@ type SessionStore interface {
 	UserLookup
 	IncrementTokenVersion(ctx context.Context, id uuid.UUID) error
 }
+
+// ValidateAuthDependencies verifies that a production SessionStore implements
+// the mandatory SessionFamilyChecker and MFAElevationLookup extensions before
+// starting the HTTP server (returns an error instead of panicking).
+func ValidateAuthDependencies(store SessionStore) error {
+	if store == nil {
+		return errors.New("auth: missing SessionStore")
+	}
+	if _, ok := store.(SessionFamilyChecker); !ok {
+		return errors.New("auth: SessionStore missing SessionFamilyChecker")
+	}
+	if _, ok := store.(MFAElevationLookup); !ok {
+		return errors.New("auth: SessionStore missing MFAElevationLookup")
+	}
+	return nil
+}
+
+// Compile-time assertions that production AuthIdentityRepo satisfies all
+// mandatory session-revocation and MFA-elevation contracts.
+var (
+	_ SessionStore         = (*postgres.AuthIdentityRepo)(nil)
+	_ SessionFamilyChecker = (*postgres.AuthIdentityRepo)(nil)
+	_ MFAElevationLookup   = (*postgres.AuthIdentityRepo)(nil)
+)
 
 // UserRepository is the subset of postgres.UserRepo used by auth.
 type UserRepository interface {
