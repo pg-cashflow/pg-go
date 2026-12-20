@@ -80,6 +80,33 @@ func TestRedactingLogFormatter(t *testing.T) {
 	}
 }
 
+func TestCalendarICSRoutesBeforeAppCheck(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	deps := Deps{
+		JWTSecret:        "test-secret-key-with-sufficient-length-32",
+		AppCheckRequired: true,
+		AppCheckVerifier: &stubAppCheckVerifier{},
+	}
+	r := NewRouter(deps)
+
+	// External calendar readers send no X-Firebase-AppCheck header.
+	// The request must reach OwnerCalendarICS (401 "missing token"), NOT RequireAppCheck (401 "app check token required").
+	reqICS := httptest.NewRequest(http.MethodGet, "/api/owner/calendar.ics", nil)
+	wICS := httptest.NewRecorder()
+	r.ServeHTTP(wICS, reqICS)
+	if wICS.Code != http.StatusUnauthorized || !strings.Contains(wICS.Body.String(), "missing token") {
+		t.Fatalf("expected /api/owner/calendar.ics to bypass App Check and reach handler (missing token), got %d: %s", wICS.Code, wICS.Body.String())
+	}
+
+	// Other API routes must still enforce App Check.
+	reqProtected := httptest.NewRequest(http.MethodGet, "/api/push/vapid-public-key", nil)
+	wProtected := httptest.NewRecorder()
+	r.ServeHTTP(wProtected, reqProtected)
+	if wProtected.Code != http.StatusUnauthorized || !strings.Contains(wProtected.Body.String(), "app check token required") {
+		t.Fatalf("expected protected route to require App Check, got %d: %s", wProtected.Code, wProtected.Body.String())
+	}
+}
+
 func TestRouterVerificationSuite(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	deps := Deps{

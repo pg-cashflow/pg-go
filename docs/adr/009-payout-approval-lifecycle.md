@@ -27,3 +27,13 @@ Operating a PG involves regular operational disbursements: staff salaries, utili
 ## Consequences
 - Error prevention against duplicate payments to vendors and departing tenants.
 - Clean operational audit trail for tax, expense tracking, and financial statements.
+
+## Amendment (2026-12-20): Platform Operations Two-Person Control
+
+- **Superseded clause:** "Approval requires authenticated owner verification."
+- **Updated authority model (applies from Year 1, including solo-owner properties — no owner-only release bypass):**
+  1. **Property Owner:** creates and attests the payout batch, its purpose, payees, and amount (with step-up authentication).
+  2. **Platform Operations Maker:** reviews payees, supporting evidence, balance, and batch integrity and submits an approval proposal.
+  3. **Independent Platform Operations Checker:** distinct operator who approves or rejects release. The maker cannot approve their own proposal.
+  4. **Release gate:** dispatch may begin only after independent checker approval. Any modification to batch contents invalidates the approval snapshot.
+- **Note:** Platform Operations batch approval endpoints remain an implementation follow-up (`handlers_platform_payouts.go` currently implements two-person reconciliation, not batch release). Do not remove existing fail-closed guards until those endpoints and regression tests are in place.

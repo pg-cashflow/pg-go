@@ -231,6 +231,29 @@ func TestCookieOrIPRateLimitFallsBackWithoutPool(t *testing.T) {
 	if second.Code != http.StatusTooManyRequests {
 		t.Fatalf("second cookie request should be limited, got %d", second.Code)
 	}
+
+	// A2-01 regression: rotating random cookies from the same IP must still hit the IP limit.
+	h2 := &api.Handlers{}
+	r2 := gin.New()
+	r2.POST("/limited-cookie-ip", h2.CookieOrIPRateLimit(api.RefreshCookieName, 0, 2), func(c *gin.Context) { c.Status(http.StatusOK) })
+	for i := 0; i < 2; i++ {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/limited-cookie-ip", nil)
+		req.RemoteAddr = "198.51.100.10:12345"
+		req.AddCookie(&http.Cookie{Name: api.RefreshCookieName, Value: "random-cookie-" + uuid.NewString()})
+		r2.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("request %d within IP burst should pass, got %d", i+1, w.Code)
+		}
+	}
+	wBlocked := httptest.NewRecorder()
+	reqBlocked := httptest.NewRequest(http.MethodPost, "/limited-cookie-ip", nil)
+	reqBlocked.RemoteAddr = "198.51.100.10:12345"
+	reqBlocked.AddCookie(&http.Cookie{Name: api.RefreshCookieName, Value: "random-cookie-" + uuid.NewString()})
+	r2.ServeHTTP(wBlocked, reqBlocked)
+	if wBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("rotating cookies from same IP must be rate limited (429), got %d", wBlocked.Code)
+	}
 }
 
 func TestAuthAuditLogReasonDoesNotExposeErrorText(t *testing.T) {

@@ -10,12 +10,14 @@ import (
 func registerAPIRoutes(r *gin.Engine, d Deps, h *Handlers, health gin.HandlerFunc) {
 	api := r.Group("/api", NoStoreAPI())
 	api.GET("/healthz", health)
+	// External calendar readers (Apple/Google Calendar) cannot send Firebase App Check headers.
+	// This route is authenticated by a property-scoped revocable feed token and rate-limited via PostgreSQL.
+	api.GET("/owner/calendar.ics", h.IPRateLimit(60.0/60, 20), h.OwnerCalendarICS)
 	api.Use(RequireAppCheck(d.AppCheckVerifier, d.AppCheckRequired))
 	api.GET("/push/vapid-public-key", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"public_key": d.VAPIDPublicKey})
 	})
-	api.GET("/join/invite/:code", ipRateLimit(60.0/60, 100), h.LookupInvite)
-	api.GET("/owner/calendar.ics", ipRateLimit(60.0/60, 20), h.OwnerCalendarICS)
+	api.GET("/join/invite/:code", h.IPRateLimit(60.0/60, 100), h.LookupInvite)
 
 	// RequireSameOrigin is defense-in-depth behind SameSite=Strict cookies.
 	// It rejects browser-initiated cross-origin POSTs without preventing
@@ -73,7 +75,7 @@ func registerAPIRoutes(r *gin.Engine, d Deps, h *Handlers, health gin.HandlerFun
 	platform := api.Group("/platform", auth.RequireAuthoritativeAuth(), auth.RequirePlatformOps(d.JWTSecret, d.AuthUserRepo))
 	registerPlatformRoutes(platform, d, h)
 
-	api.GET("/search", auth.RequireAuthenticatedRole(d.JWTSecret, d.AuthUserRepo), auth.RequireTenantLinkedIfTenant(), auth.RequireActiveTenantIfTenant(d.AuthTenantRepo), userOrIPRateLimit(120.0/60, 20), h.Search)
+	api.GET("/search", auth.RequireAuthenticatedRole(d.JWTSecret, d.AuthUserRepo), auth.RequireTenantLinkedIfTenant(), auth.RequireActiveTenantIfTenant(d.AuthTenantRepo), h.UserOrIPRateLimit(120.0/60, 20), h.Search)
 	api.GET("/locales", h.ListLocales)
 
 	prefs := api.Group("/me/preferences", auth.RequireAuthenticatedRole(d.JWTSecret, d.AuthUserRepo), auth.RequireActiveTenantIfTenant(d.AuthTenantRepo))

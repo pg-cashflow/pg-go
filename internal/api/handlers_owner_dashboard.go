@@ -903,28 +903,58 @@ func verifyCalendarToken(token, secret string) (uuid.UUID, bool) {
 	return uuid.Nil, false
 }
 
-// OwnerGetCalendarToken handles GET /owner/calendar/token.
-// Returns the signed subscription URL for external calendar readers.
+// OwnerGetCalendarToken handles POST /owner/calendar/token.
+// Ensures at most one active long-lived subscription token exists per property.
+// Repeating the call without rotate=true reports the existing active token instead of
+// minting unbounded rows. Passing ?rotate=true revokes any prior token and mints a new one.
 func (h *Handlers) OwnerGetCalendarToken(c *gin.Context) {
 	pid, ok := propertyIDFromClaims(c)
 	if !ok {
 		return
 	}
-
-	tok := generateCalendarToken(pid, h.calendarFeedSecret())
-	hash := sha256.Sum256([]byte(tok))
-	tokenHash := hex.EncodeToString(hash[:])
-	expiresAt := time.Now().UTC().Add(30 * 24 * time.Hour)
-
-	if h.CalendarTokenStore != nil {
-		if err := h.CalendarTokenStore.InsertToken(c.Request.Context(), pid, tokenHash, expiresAt); err != nil {
-			slog.ErrorContext(c.Request.Context(), "failed to store calendar token", "property_id", pid, "err", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to store calendar token"})
-			return
-		}
-	} else {
+	if h.CalendarTokenStore == nil {
 		slog.ErrorContext(c.Request.Context(), "calendar token store unavailable", "property_id", pid)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "calendar token storage unavailable"})
+		return
+	}
+
+	rotate := strings.EqualFold(strings.TrimSpace(c.Query("rotate")), "true") || c.Query("rotate") == "1"
+	if !rotate {
+		exists, activeExp, err := h.CalendarTokenStore.GetActiveToken(c.Request.Context(), pid)
+		if err != nil {
+			slog.ErrorContext(c.Request.Context(), "failed to check active calendar token", "property_id", pid, "err", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to check calendar token"})
+			return
+		}
+		if exists {
+			resp := gin.H{
+				"property_id": pid,
+				"active":      true,
+				"reused":      true,
+			}
+			if !activeExp.IsZero() {
+				resp["expires_at"] = activeExp.UTC().Format(time.RFC3339)
+			}
+			c.JSON(http.StatusOK, resp)
+			return
+		}
+	}
+
+	// Revoke any prior active tokens before inserting the new one to maintain a single active token per property.
+	if _, err := h.CalendarTokenStore.RevokeTokens(c.Request.Context(), pid); err != nil {
+		slog.ErrorContext(c.Request.Context(), "failed to revoke previous calendar tokens", "property_id", pid, "err", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to rotate calendar token"})
+		return
+	}
+
+	expiresAt := time.Now().UTC().Add(365 * 24 * time.Hour)
+	tok := generateCalendarToken(pid, h.calendarFeedSecret(), expiresAt)
+	hash := sha256.Sum256([]byte(tok))
+	tokenHash := hex.EncodeToString(hash[:])
+
+	if err := h.CalendarTokenStore.InsertToken(c.Request.Context(), pid, tokenHash, expiresAt); err != nil {
+		slog.ErrorContext(c.Request.Context(), "failed to store calendar token", "property_id", pid, "err", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to store calendar token"})
 		return
 	}
 
@@ -938,6 +968,9 @@ func (h *Handlers) OwnerGetCalendarToken(c *gin.Context) {
 		"property_id":  pid,
 		"token":        tok,
 		"calendar_url": calendarURL,
+		"expires_at":   expiresAt.Format(time.RFC3339),
+		"active":       true,
+		"reused":       false,
 	})
 }
 

@@ -29,6 +29,30 @@ func (r *CalendarTokenRepo) InsertToken(ctx context.Context, propertyID uuid.UUI
 	return err
 }
 
+// GetActiveToken returns whether an active (non-revoked, non-expired) calendar
+// feed token currently exists for the property, along with its expiry timestamp.
+func (r *CalendarTokenRepo) GetActiveToken(ctx context.Context, propertyID uuid.UUID) (exists bool, expiresAt time.Time, err error) {
+	var exp *time.Time
+	err = r.db.QueryRow(ctx, `
+		SELECT expires_at FROM property_calendar_tokens
+		WHERE property_id = $1
+		  AND revoked_at IS NULL
+		  AND (expires_at IS NULL OR expires_at > NOW())
+		ORDER BY created_at DESC
+		LIMIT 1
+	`, propertyID).Scan(&exp)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, time.Time{}, nil
+		}
+		return false, time.Time{}, err
+	}
+	if exp != nil {
+		return true, *exp, nil
+	}
+	return true, time.Time{}, nil
+}
+
 // GetTokenRevocation retrieves the revocation status and existence of a token for a property.
 func (r *CalendarTokenRepo) GetTokenRevocation(ctx context.Context, propertyID uuid.UUID, tokenHash string) (revoked bool, exists bool, err error) {
 	var revokedAt *time.Time

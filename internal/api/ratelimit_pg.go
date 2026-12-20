@@ -117,25 +117,27 @@ func (h *Handlers) UserOrIPRateLimit(rps float64, burst int) gin.HandlerFunc {
 	}
 }
 
-// CookieOrIPRateLimit applies a durable token bucket keyed by a hash of the
-// named cookie, falling back to client IP when the cookie is absent. Raw cookie
-// values are never persisted in rate_limit_bucket.
+// CookieOrIPRateLimit applies durable token buckets keyed by client IP (always)
+// and, when the named cookie is present, also by a hash of the cookie value.
+// Checking the IP bucket first prevents clients sending random cookies from
+// bypassing rate limits or creating unbounded rate_limit_bucket rows.
+// Raw cookie values are never persisted in rate_limit_bucket.
 func (h *Handlers) CookieOrIPRateLimit(cookieName string, rps float64, burst int) gin.HandlerFunc {
 	if h == nil || h.Pool == nil {
 		return cookieOrIPRateLimit(cookieName, rps, burst)
 	}
 	pgLimiter := NewPGRateLimiter(h.Pool)
 	return func(c *gin.Context) {
-		identity := "ip:" + c.ClientIP()
-		if cookie, err := c.Cookie(cookieName); err == nil && cookie != "" {
-			identity = "cookie:" + auth.HashRefreshToken(cookie)
-		}
 		route := c.FullPath()
 		if route == "" {
 			route = c.Request.URL.Path
 		}
-		key := "auth-edge:" + identity + ":" + c.Request.Method + ":" + route
-		allowed, err := pgLimiter.Allow(c.Request.Context(), key, rps, float64(burst))
+		suffix := ":" + c.Request.Method + ":" + route
+
+		// Always enforce an IP-scoped bucket first so rotating junk cookies cannot
+		// bypass the limiter or flood rate_limit_bucket with new keys.
+		ipKey := "auth-edge:ip:" + c.ClientIP() + suffix
+		allowed, err := pgLimiter.Allow(c.Request.Context(), ipKey, rps, float64(burst))
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "service unavailable"})
 			return
@@ -143,6 +145,19 @@ func (h *Handlers) CookieOrIPRateLimit(cookieName string, rps float64, burst int
 		if !allowed {
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too many requests"})
 			return
+		}
+
+		if cookie, err := c.Cookie(cookieName); err == nil && cookie != "" {
+			cookieKey := "auth-edge:cookie:" + auth.HashRefreshToken(cookie) + suffix
+			allowed, err = pgLimiter.Allow(c.Request.Context(), cookieKey, rps, float64(burst))
+			if err != nil {
+				c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "service unavailable"})
+				return
+			}
+			if !allowed {
+				c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too many requests"})
+				return
+			}
 		}
 		c.Next()
 	}

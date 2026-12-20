@@ -111,14 +111,24 @@ func userOrIPRateLimitBounded(rps float64, burst int, maxEntries int, ttl time.D
 	})
 }
 
-// cookieOrIPRateLimit keys on the hash of the named cookie to prevent shared
-// Wi-Fi or carrier NAT IP collisions. If the cookie is not present, it keys on ClientIP.
+// cookieOrIPRateLimit enforces a per-IP bucket first and, when the named cookie
+// is present, also enforces a per-cookie bucket keyed on the cookie hash.
+// Checking IP first prevents rotating random cookies from bypassing the limit.
 func cookieOrIPRateLimit(cookieName string, rps float64, burst int) gin.HandlerFunc {
-	return keyedRateLimitBounded(rps, burst, defaultMaxIPEntries, defaultEntryTTL, func(c *gin.Context) string {
-		cookie, err := c.Cookie(cookieName)
-		if err == nil && cookie != "" {
+	ipMW := ipRateLimitBounded(rps, burst, defaultMaxIPEntries, defaultEntryTTL)
+	cookieMW := keyedRateLimitBounded(rps, burst, defaultMaxIPEntries, defaultEntryTTL, func(c *gin.Context) string {
+		if cookie, err := c.Cookie(cookieName); err == nil && cookie != "" {
 			return "ck:" + auth.HashRefreshToken(cookie)
 		}
-		return "ip:" + c.ClientIP()
+		return ""
 	})
+	return func(c *gin.Context) {
+		ipMW(c)
+		if c.IsAborted() {
+			return
+		}
+		if cookie, err := c.Cookie(cookieName); err == nil && cookie != "" {
+			cookieMW(c)
+		}
+	}
 }

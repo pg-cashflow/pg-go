@@ -669,6 +669,22 @@ func (m *mockCalendarTokenStore) InsertToken(_ context.Context, _ uuid.UUID, tok
 	return nil
 }
 
+func (m *mockCalendarTokenStore) GetActiveToken(_ context.Context, _ uuid.UUID) (bool, time.Time, error) {
+	if m.lookupErr != nil {
+		return false, time.Time{}, m.lookupErr
+	}
+	now := time.Now().UTC()
+	for h, exp := range m.tokens {
+		if _, revoked := m.revokedTokens[h]; revoked {
+			continue
+		}
+		if exp.IsZero() || exp.After(now) {
+			return true, exp, nil
+		}
+	}
+	return false, time.Time{}, nil
+}
+
 func (m *mockCalendarTokenStore) GetTokenRevocation(_ context.Context, _ uuid.UUID, tokenHash string) (bool, bool, error) {
 	if m.lookupErr != nil {
 		return false, false, m.lookupErr
@@ -729,12 +745,12 @@ func TestOwnerCalendar_TokenAndFeedGeneration(t *testing.T) {
 
 	r := gin.New()
 	ownerGroup := r.Group("/owner", auth.RequireOwner(jwtSecret, nil))
-	ownerGroup.GET("/calendar/token", h.OwnerGetCalendarToken)
+	ownerGroup.POST("/calendar/token", h.OwnerGetCalendarToken)
 	ownerGroup.POST("/calendar/revoke", h.OwnerRevokeCalendarToken)
 	r.GET("/api/owner/calendar.ics", h.OwnerCalendarICS)
 
-	// 1. Get calendar subscription URL
-	reqToken := httptest.NewRequest(http.MethodGet, "/owner/calendar/token", nil)
+	// 1. Create calendar subscription URL via POST
+	reqToken := httptest.NewRequest(http.MethodPost, "/owner/calendar/token", nil)
 	reqToken.Header.Set("Authorization", "Bearer "+token)
 	wToken := httptest.NewRecorder()
 	r.ServeHTTP(wToken, reqToken)
@@ -746,11 +762,36 @@ func TestOwnerCalendar_TokenAndFeedGeneration(t *testing.T) {
 	var tokenRes struct {
 		Token       string `json:"token"`
 		CalendarURL string `json:"calendar_url"`
+		Active      bool   `json:"active"`
+		Reused      bool   `json:"reused"`
 	}
 	_ = json.Unmarshal(wToken.Body.Bytes(), &tokenRes)
 
 	if tokenRes.Token == "" || !strings.Contains(tokenRes.CalendarURL, "/api/owner/calendar.ics?token=") {
 		t.Fatalf("unexpected token response: %+v", tokenRes)
+	}
+	if !tokenRes.Active || tokenRes.Reused {
+		t.Fatalf("expected active=true, reused=false on first create, got %+v", tokenRes)
+	}
+
+	// 1b. Repeating POST without rotate=true must reuse the active token without inserting a new row
+	reqReuse := httptest.NewRequest(http.MethodPost, "/owner/calendar/token", nil)
+	reqReuse.Header.Set("Authorization", "Bearer "+token)
+	wReuse := httptest.NewRecorder()
+	r.ServeHTTP(wReuse, reqReuse)
+	if wReuse.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on repeated calendar token POST, got %d: %s", wReuse.Code, wReuse.Body.String())
+	}
+	var reuseRes struct {
+		Active bool `json:"active"`
+		Reused bool `json:"reused"`
+	}
+	_ = json.Unmarshal(wReuse.Body.Bytes(), &reuseRes)
+	if !reuseRes.Active || !reuseRes.Reused {
+		t.Fatalf("expected active=true, reused=true on repeat POST, got %+v", reuseRes)
+	}
+	if len(mockStore.tokens) != 1 {
+		t.Fatalf("expected 1 stored calendar token after repeat POST, got %d", len(mockStore.tokens))
 	}
 
 	// 2. Access feed without token -> 401 Unauthorized
@@ -841,9 +882,9 @@ func TestOwnerCalendar_TokenAndFeedGeneration(t *testing.T) {
 	}
 	mockStore.lookupErr = nil
 
-	// 9. Security Check: Database insert failure on token generation -> 500 Internal Server Error
+	// 9. Security Check: Database insert failure on token generation/rotation -> 500 Internal Server Error
 	mockStore.insertErr = errors.New("simulated database insert failure")
-	reqTokenFail := httptest.NewRequest(http.MethodGet, "/owner/calendar/token", nil)
+	reqTokenFail := httptest.NewRequest(http.MethodPost, "/owner/calendar/token?rotate=true", nil)
 	reqTokenFail.Header.Set("Authorization", "Bearer "+token)
 	wTokenFail := httptest.NewRecorder()
 	r.ServeHTTP(wTokenFail, reqTokenFail)

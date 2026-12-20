@@ -43,7 +43,7 @@ func registerOwnerRoutes(owner, ownerAuth *gin.RouterGroup, h *Handlers) {
 	owner.GET("/occupancy", h.OwnerOccupancy)
 	owner.GET("/dashboard/summary", h.OwnerDashboardSummary)
 	ownerAuth.GET("/dashboard/monthly-cashflow", h.OwnerMonthlyCashFlow)
-	owner.GET("/calendar/token", h.OwnerGetCalendarToken)
+	ownerAuth.POST("/calendar/token", h.UserOrIPRateLimit(10.0/60, 5), h.OwnerGetCalendarToken)
 	ownerAuth.POST("/calendar/revoke", h.OwnerRevokeCalendarToken)
 	owner.GET("/settings", h.OwnerGetPropertySettings)
 	ownerAuth.PATCH("/settings", h.OwnerUpdatePropertySettings)
