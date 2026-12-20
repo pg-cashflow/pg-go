@@ -154,3 +154,25 @@ func (r *AuthIdentityRepo) IsFamilyMFAElevated(ctx context.Context, userID, fami
 	`, familyID, userID).Scan(&elevated)
 	return elevated, err
 }
+
+// IsFamilyMFAElevatedWithin satisfies auth.MFAFreshElevationLookup on AuthIdentityRepo
+// under pgapp_app FORCE RLS.
+func (r *AuthIdentityRepo) IsFamilyMFAElevatedWithin(ctx context.Context, userID, familyID uuid.UUID, maxAge time.Duration) (bool, error) {
+	if r == nil || r.scopedDB == nil {
+		return false, fmt.Errorf("auth identity repo: nil scoped db")
+	}
+	scopedCtx := requestscope.WithUserID(ctx, userID)
+	var elevated bool
+	maxAgeSec := int64(maxAge.Seconds())
+	err := r.scopedDB.QueryRow(scopedCtx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM session_mfa_elevations
+			WHERE family_id = $1
+			  AND user_id = $2
+			  AND expires_at > NOW()
+			  AND verified_at >= NOW() - ($3 * INTERVAL '1 second')
+		)
+	`, familyID, userID, maxAgeSec).Scan(&elevated)
+	return elevated, err
+}

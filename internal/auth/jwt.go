@@ -25,14 +25,33 @@ type Claims struct {
 	jwt.RegisteredClaims
 }
 
-// IsPrivilegedRole reports whether role requires mandatory TOTP step-up authentication.
-func IsPrivilegedRole(role domain.Role) bool {
+// RequiresGlobalMFA reports whether role requires mandatory TOTP step-up authentication
+// on all protected routes (Owner and Platform Operations).
+func RequiresGlobalMFA(role domain.Role) bool {
+	switch role {
+	case domain.RoleOwner, domain.RolePlatformOps:
+		return true
+	default:
+		return false
+	}
+}
+
+// CanEnrollMFA reports whether role is permitted to enroll and verify TOTP MFA
+// (Owner, Manager for sensitive capabilities, and Platform Operations).
+func CanEnrollMFA(role domain.Role) bool {
 	switch role {
 	case domain.RoleOwner, domain.RoleManager, domain.RolePlatformOps:
 		return true
 	default:
 		return false
 	}
+}
+
+// IsPrivilegedRole reports whether role requires mandatory global TOTP step-up authentication.
+// Managers are excluded from global MFA (A2-04) and instead require route-level step-up
+// elevation on sensitive capabilities.
+func IsPrivilegedRole(role domain.Role) bool {
+	return RequiresGlobalMFA(role)
 }
 
 func tokenVersionOf(user *domain.User) int {
@@ -47,8 +66,9 @@ const (
 	JWTIssuer   = "pg-cashflow"
 	JWTAudience = "pg-cashflow-api"
 
-	AccessTokenTTL  = 15 * time.Minute
-	RefreshTokenTTL = 30 * 24 * time.Hour
+	AccessTokenTTL                  = 15 * time.Minute
+	ManagerSensitiveMFAElevationTTL = 15 * time.Minute
+	RefreshTokenTTL                 = 30 * 24 * time.Hour
 )
 
 func issueTokenWithTTLAndMFA(secret string, user *domain.User, ttl time.Duration, mfaRequired, mfaVerified bool, familyID ...*uuid.UUID) (string, error) {

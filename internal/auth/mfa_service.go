@@ -77,6 +77,19 @@ type MFAElevationLookup interface {
 	IsFamilyMFAElevated(ctx context.Context, userID, familyID uuid.UUID) (bool, error)
 }
 
+// MFAFreshElevationLookup enforces a maximum elevation age against verified_at
+// so legacy long-lived elevation rows cannot satisfy short-lived manager step-up rules.
+type MFAFreshElevationLookup interface {
+	IsFamilyMFAElevatedWithin(ctx context.Context, userID, familyID uuid.UUID, maxAge time.Duration) (bool, error)
+}
+
+func mfaElevationTTLForRole(role domain.Role) time.Duration {
+	if role == domain.RoleManager {
+		return ManagerSensitiveMFAElevationTTL
+	}
+	return RefreshTokenTTL
+}
+
 // MFAStatus describes a user's TOTP enrollment and current session elevation state.
 type MFAStatus struct {
 	Required        bool `json:"required"`
@@ -128,10 +141,10 @@ func (s *Service) requireMFAConfigured() error {
 	return nil
 }
 
-// GetMFAStatus returns whether MFA is required, whether TOTP is enrolled, and whether the current session family is elevated.
+// GetMFAStatus returns whether MFA is globally required, whether TOTP is enrolled, and whether the current session family is elevated.
 func (s *Service) GetMFAStatus(ctx context.Context, userID uuid.UUID, role domain.Role, familyID *uuid.UUID) (MFAStatus, error) {
-	st := MFAStatus{Required: IsPrivilegedRole(role)}
-	if !st.Required {
+	st := MFAStatus{Required: RequiresGlobalMFA(role)}
+	if !CanEnrollMFA(role) {
 		st.SessionVerified = true
 		return st, nil
 	}
@@ -160,7 +173,7 @@ func (s *Service) BeginTOTPEnrollment(ctx context.Context, user *domain.User, ac
 	if err := s.requireMFAConfigured(); err != nil {
 		return "", "", err
 	}
-	if user == nil || !IsPrivilegedRole(user.Role) {
+	if user == nil || !CanEnrollMFA(user.Role) {
 		return "", "", ErrMFARequired
 	}
 	if bootstrapToken == "" {
@@ -272,7 +285,7 @@ func (s *Service) ConfirmTOTPEnrollment(ctx context.Context, user *domain.User, 
 		step,
 		hashes,
 		mfaElevationMethodTOTP,
-		time.Now().UTC().Add(RefreshTokenTTL),
+		time.Now().UTC().Add(mfaElevationTTLForRole(user.Role)),
 		func(txCtx context.Context, tx pgx.Tx) (func(), error) {
 			return s.atomicAudit.RecordInTx(txCtx, tx, ev)
 		},
@@ -332,7 +345,7 @@ func (s *Service) VerifyTOTPAndElevate(ctx context.Context, user *domain.User, f
 		*familyID,
 		step,
 		mfaElevationMethodTOTP,
-		time.Now().UTC().Add(RefreshTokenTTL),
+		time.Now().UTC().Add(mfaElevationTTLForRole(user.Role)),
 		func(txCtx context.Context, tx pgx.Tx) (func(), error) {
 			return s.atomicAudit.RecordInTx(txCtx, tx, ev)
 		},
@@ -384,7 +397,7 @@ func (s *Service) VerifyRecoveryCodeAndElevate(ctx context.Context, user *domain
 		*familyID,
 		HashRecoveryCode(recoveryCode),
 		mfaElevationMethodCode,
-		time.Now().UTC().Add(RefreshTokenTTL),
+		time.Now().UTC().Add(mfaElevationTTLForRole(user.Role)),
 		mfaMaxFailedAttempts,
 		mfaLockDuration,
 		func(txCtx context.Context, tx pgx.Tx) (func(), error) {

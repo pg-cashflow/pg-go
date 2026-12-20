@@ -79,7 +79,7 @@ func (h *Handlers) MFAEnrollBegin(c *gin.Context) {
 		apierr.Abort(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
 		return
 	}
-	if !auth.IsPrivilegedRole(claims.Role) {
+	if !auth.CanEnrollMFA(claims.Role) {
 		apierr.Abort(c, http.StatusForbidden, "mfa enrollment is only for privileged roles", apierr.CodeAuthForbidden)
 		return
 	}
@@ -175,7 +175,7 @@ func (h *Handlers) MFAEnrollConfirm(c *gin.Context) {
 		apierr.Abort(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
 		return
 	}
-	if !auth.IsPrivilegedRole(claims.Role) {
+	if !auth.CanEnrollMFA(claims.Role) {
 		apierr.Abort(c, http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden)
 		return
 	}
@@ -224,7 +224,7 @@ func (h *Handlers) MFAVerify(c *gin.Context) {
 		apierr.Abort(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
 		return
 	}
-	if !auth.IsPrivilegedRole(claims.Role) {
+	if !auth.CanEnrollMFA(claims.Role) {
 		apierr.Abort(c, http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden)
 		return
 	}
@@ -276,7 +276,7 @@ func (h *Handlers) MFARecovery(c *gin.Context) {
 		apierr.Abort(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
 		return
 	}
-	if !auth.IsPrivilegedRole(claims.Role) {
+	if !auth.CanEnrollMFA(claims.Role) {
 		apierr.Abort(c, http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden)
 		return
 	}

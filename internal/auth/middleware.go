@@ -85,6 +85,65 @@ func requirePrivilegedMFA(c *gin.Context, claims *Claims) bool {
 	return true
 }
 
+// RequireManagerSensitiveMFA enforces live, database-verified TOTP step-up elevation
+// on sensitive manager routes (expenses.post, expenses.void, refunds.request).
+// Owners already satisfy mandatory global MFA; non-manager roles pass through.
+// Fails closed with 503 if the MFA store is missing or unavailable, and 403 if
+// elevation is missing or older than ManagerSensitiveMFAElevationTTL (15 minutes).
+func RequireManagerSensitiveMFA(users UserLookup) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claims, ok := ClaimsFromContext(c)
+		if !ok {
+			apierr.Abort(c, http.StatusUnauthorized, "unauthorized", apierr.CodeAuthUnauthorized)
+			return
+		}
+		if claims.Role != domain.RoleManager {
+			c.Next()
+			return
+		}
+		if claims.FamilyID == nil || *claims.FamilyID == uuid.Nil {
+			apierr.Abort(c, http.StatusForbidden, "mfa verification required", apierr.CodeAuthMFARequired)
+			return
+		}
+		if users == nil {
+			c.Header("Retry-After", "3")
+			apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
+			return
+		}
+		if freshChecker, ok := users.(MFAFreshElevationLookup); ok && freshChecker != nil {
+			elevated, err := freshChecker.IsFamilyMFAElevatedWithin(c.Request.Context(), claims.UserID, *claims.FamilyID, ManagerSensitiveMFAElevationTTL)
+			if err != nil {
+				c.Header("Retry-After", "3")
+				apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
+				return
+			}
+			if !elevated {
+				apierr.Abort(c, http.StatusForbidden, "mfa verification required", apierr.CodeAuthMFARequired)
+				return
+			}
+			c.Next()
+			return
+		}
+		mfaChecker, ok := users.(MFAElevationLookup)
+		if !ok || mfaChecker == nil {
+			c.Header("Retry-After", "3")
+			apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
+			return
+		}
+		elevated, err := mfaChecker.IsFamilyMFAElevated(c.Request.Context(), claims.UserID, *claims.FamilyID)
+		if err != nil {
+			c.Header("Retry-After", "3")
+			apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
+			return
+		}
+		if !elevated {
+			apierr.Abort(c, http.StatusForbidden, "mfa verification required", apierr.CodeAuthMFARequired)
+			return
+		}
+		c.Next()
+	}
+}
+
 // RequirePreMFAAuthenticated validates the Bearer JWT and session family without requiring
 // completed MFA, allowing privileged users to enroll or verify TOTP on /api/auth/mfa/*.
 func RequirePreMFAAuthenticated(jwtSecret string, users UserLookup) gin.HandlerFunc {

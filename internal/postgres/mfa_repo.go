@@ -536,6 +536,26 @@ func (r *MFARepo) IsFamilyMFAElevated(ctx context.Context, userID, familyID uuid
 	return elevated, err
 }
 
+// IsFamilyMFAElevatedWithin returns true if familyID has an active, non-expired MFA elevation
+// for userID whose verified_at is no older than maxAge.
+func (r *MFARepo) IsFamilyMFAElevatedWithin(ctx context.Context, userID, familyID uuid.UUID, maxAge time.Duration) (bool, error) {
+	var elevated bool
+	maxAgeSec := int64(maxAge.Seconds())
+	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1
+				FROM session_mfa_elevations
+				WHERE family_id = $1
+				  AND user_id = $2
+				  AND expires_at > NOW()
+				  AND verified_at >= NOW() - ($3 * INTERVAL '1 second')
+			)
+		`, familyID, userID, maxAgeSec).Scan(&elevated)
+	})
+	return elevated, err
+}
+
 // RevokeFamilyElevation removes MFA elevation for a single session family.
 func (r *MFARepo) RevokeFamilyElevation(ctx context.Context, userID, familyID uuid.UUID) error {
 	return WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
@@ -723,5 +743,29 @@ func (r *UserRepo) IsFamilyMFAElevated(ctx context.Context, userID, familyID uui
 			  AND expires_at > NOW()
 		)
 	`, familyID, userID).Scan(&elevated)
+	return elevated, err
+}
+
+// IsFamilyMFAElevatedWithin satisfies auth.MFAFreshElevationLookup on UserRepo.
+func (r *UserRepo) IsFamilyMFAElevatedWithin(ctx context.Context, userID, familyID uuid.UUID, maxAge time.Duration) (bool, error) {
+	if r.db == nil {
+		return false, fmt.Errorf("mfa: nil db")
+	}
+	scopedCtx := requestscope.WithUserID(ctx, userID)
+	if pool, ok := r.db.(*pgxpool.Pool); ok {
+		return NewMFARepo(pool).IsFamilyMFAElevatedWithin(scopedCtx, userID, familyID, maxAge)
+	}
+	var elevated bool
+	maxAgeSec := int64(maxAge.Seconds())
+	err := r.db.QueryRow(scopedCtx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM session_mfa_elevations
+			WHERE family_id = $1
+			  AND user_id = $2
+			  AND expires_at > NOW()
+			  AND verified_at >= NOW() - ($3 * INTERVAL '1 second')
+		)
+	`, familyID, userID, maxAgeSec).Scan(&elevated)
 	return elevated, err
 }
