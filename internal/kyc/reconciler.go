@@ -188,20 +188,29 @@ func (r *KYCReconciler) reconcileSingle(ctx context.Context, v *domain.KYCVerifi
 	}
 }
 
+// DigiLockerLinkValidity matches Cashfree's 10-minute DigiLocker URL expiry (KYC-03-R1).
+// Both the 60-second KYCReconciler and the 5-minute expiry job enforce this same deadline.
+const DigiLockerLinkValidity = 10 * time.Minute
+
 func (r *KYCReconciler) reconcileDigiLocker(ctx context.Context, v *domain.KYCVerification, now time.Time, actor string, leaseToken uuid.UUID) error {
+	// KYC-03-R1: Enforce the 10-minute deadline BEFORE issuing any Cashfree status request.
+	if !v.CreatedAt.IsZero() && now.Sub(v.CreatedAt) >= DigiLockerLinkValidity {
+		return r.repo.ExpireVerificationTx(ctx, v.ID, "DIGILOCKER_SESSION_EXPIRED", actor, leaseToken)
+	}
+
 	if r.cashfree == nil || v.VendorReferenceID == "" {
-		if now.Sub(v.CreatedAt) > 24*time.Hour {
-			return r.repo.ExpireVerificationTx(ctx, v.ID, "digilocker session expired without vendor reference", actor, leaseToken)
-		}
 		return nil
 	}
 
 	statusRes, err := r.cashfree.GetDigiLockerStatus(ctx, v.VendorReferenceID)
 	if err != nil {
-		// If gateway returns 404 or definitively not found, or if session expired (>24h)
+		// If gateway returns 404 or definitively not found, fail closed immediately.
 		var apiErr *cashfree.APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == 404 {
 			return r.repo.FailVerificationTx(ctx, v.ID, "DIGILOCKER_SESSION_NOT_FOUND", actor, leaseToken)
+		}
+		if r.nowFn().UTC().Sub(v.CreatedAt) >= DigiLockerLinkValidity && !v.CreatedAt.IsZero() {
+			return r.repo.ExpireVerificationTx(ctx, v.ID, "DIGILOCKER_SESSION_EXPIRED", actor, leaseToken)
 		}
 		if errors.As(err, &apiErr) && apiErr.StatusCode == 429 {
 			if schedRepo, ok := r.repo.(reconcileScheduleRepo); ok {
@@ -215,9 +224,6 @@ func (r *KYCReconciler) reconcileDigiLocker(ctx context.Context, v *domain.KYCVe
 			}
 			return fmt.Errorf("query digilocker status rate limited: %w", err)
 		}
-		if now.Sub(v.CreatedAt) > 24*time.Hour {
-			return r.repo.ExpireVerificationTx(ctx, v.ID, "digilocker session query timed out after 24 hours", actor, leaseToken)
-		}
 		if schedRepo, ok := r.repo.(reconcileScheduleRepo); ok {
 			nextAt := computeNextReconcileAt(now, 2, 0)
 			_ = schedRepo.RecordReconcileAttemptTx(ctx, v.ID, nextAt, "ERROR", "reconcile_error", nil, leaseToken)
@@ -227,6 +233,13 @@ func (r *KYCReconciler) reconcileDigiLocker(ctx context.Context, v *domain.KYCVe
 
 	if statusRes == nil {
 		return nil
+	}
+
+	// KYC-03-R1: Re-check the 10-minute deadline AFTER provider I/O returns so a slow
+	// response arriving past expiry can never trigger ProcessDigiLockerCallback.
+	afterIO := r.nowFn().UTC()
+	if !v.CreatedAt.IsZero() && afterIO.Sub(v.CreatedAt) >= DigiLockerLinkValidity {
+		return r.repo.ExpireVerificationTx(ctx, v.ID, "DIGILOCKER_SESSION_EXPIRED", actor, leaseToken)
 	}
 
 	st := strings.ToUpper(strings.TrimSpace(string(statusRes.Status)))
@@ -249,13 +262,9 @@ func (r *KYCReconciler) reconcileDigiLocker(ctx context.Context, v *domain.KYCVe
 		return r.repo.FailVerificationTx(ctx, v.ID, "DIGILOCKER_VERIFICATION_FAILED", actor, leaseToken)
 
 	default:
-		// Still in progress at provider. If past 24h, expire. Otherwise schedule
-		// next check with exponential backoff so stale sessions are not polled every minute.
-		if now.Sub(v.CreatedAt) > 24*time.Hour {
-			return r.repo.ExpireVerificationTx(ctx, v.ID, "digilocker pending timeout exceeded 24 hours", actor, leaseToken)
-		}
+		// Still in progress at provider. Never extend the 10-minute link deadline.
 		if schedRepo, ok := r.repo.(reconcileScheduleRepo); ok {
-			nextAt := computeNextReconcileAt(now, 2, 0)
+			nextAt := computeNextReconcileAt(afterIO, 2, 0)
 			_ = schedRepo.RecordReconcileAttemptTx(ctx, v.ID, nextAt, st, "provider_pending", nil, leaseToken)
 		}
 		return nil

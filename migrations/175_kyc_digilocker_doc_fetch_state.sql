@@ -13,6 +13,8 @@
 --
 -- Invariant: No transition returns to 'not_started' after a retrieval claim succeeds.
 
+SET lock_timeout = '5s';
+
 ALTER TABLE kyc_verification
     ADD COLUMN IF NOT EXISTS digilocker_doc_fetch_status TEXT NOT NULL DEFAULT 'not_started',
     ADD COLUMN IF NOT EXISTS digilocker_doc_fetch_claim_id UUID,

@@ -46,11 +46,56 @@ func (c *countingCashfree) GetDigiLockerAadhaar(ctx context.Context, verificatio
 // atomic one-shot claim semantics mirroring migrations/175_kyc_digilocker_doc_fetch_state.sql.
 type durableFetchFakeRepo struct {
 	*fakeRepo
-	mu          sync.Mutex
-	fetchStatus domain.DigiLockerDocFetchStatus
-	claimID     uuid.UUID
-	failureCode string
-	claimWins   int
+	mu               sync.Mutex
+	fetchStatus      domain.DigiLockerDocFetchStatus
+	claimID          uuid.UUID
+	failureCode      string
+	claimWins        int
+	tenantNameErr    error
+	failPersistCount int
+	persistAttempts  int
+}
+
+func (r *durableFetchFakeRepo) GetTenantName(_ context.Context, _ uuid.UUID) (string, error) {
+	if r.tenantNameErr != nil {
+		return "", r.tenantNameErr
+	}
+	return r.tenantName, nil
+}
+
+func (r *durableFetchFakeRepo) SubmitManualReviewAndMarkFetchedTx(
+	_ context.Context,
+	verificationID uuid.UUID,
+	claimID uuid.UUID,
+	maskedUID, identityHash string,
+	hashKeyVersion int16,
+	_ []domain.IdentityHashCandidate,
+	ocrData string,
+	_ []byte,
+	_ string,
+	_ string,
+) (*domain.KYCVerification, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.persistAttempts++
+	if r.failPersistCount > 0 {
+		r.failPersistCount--
+		return nil, errors.New("simulated db write error")
+	}
+	if r.verification == nil || r.verification.ID != verificationID {
+		return nil, domain.ErrVerificationNotFound
+	}
+	if r.fetchStatus != domain.DocFetchInFlight || r.claimID != claimID {
+		return nil, errors.New("kyc: digilocker doc fetch claim mismatch or no longer in_flight")
+	}
+	r.verification.Status = domain.KYCStatusPendingManualReview
+	r.verification.MaskedUID = &maskedUID
+	r.verification.IdentityHash = &identityHash
+	r.verification.HashKeyVersion = hashKeyVersion
+	r.verification.OCRData = &ocrData
+	r.fetchStatus = domain.DocFetchFetched
+	r.failureCode = ""
+	return r.verification, nil
 }
 
 func newDurableFetchFakeRepo(v *domain.KYCVerification) *durableFetchFakeRepo {
@@ -380,4 +425,128 @@ type docErrCashfree struct {
 func (d *docErrCashfree) GetDigiLockerAadhaar(_ context.Context, _ string) (*cashfree.DigiLockerAadhaar, error) {
 	d.docCalls.Add(1)
 	return nil, d.docErr
+}
+
+// KYC-02-R1: Tenant name lookup failure spends ZERO claims and issues ZERO document requests.
+func TestKYC02R1_TenantNameFailure_ZeroClaimsZeroDocRequests(t *testing.T) {
+	verifID := uuid.New()
+	vendorRef := "cf_dgl_name_err"
+	cfRef := "cf_ref_name_err"
+	repo := newDurableFetchFakeRepo(&domain.KYCVerification{
+		ID:                verifID,
+		TenantID:          uuid.New(),
+		VendorReferenceID: vendorRef,
+		CFReferenceID:     &cfRef,
+		Status:            domain.KYCStatusPending,
+		Method:            domain.KYCMethodDigiLocker,
+	})
+	repo.tenantNameErr = errors.New("db down")
+	cf := &countingCashfree{
+		fakeCashfree: fakeCashfree{
+			digiLockerStatus: &cashfree.DigiLockerStatusResult{
+				VerificationID:  vendorRef,
+				ReferenceID:     cfRef,
+				Status:          cashfree.DigiLockerAuthenticated,
+				EAadhaar:        "Y",
+				DocumentConsent: []string{"AADHAAR"},
+			},
+		},
+	}
+	svc := newDurableTestService(repo, cf)
+	if _, err := svc.ProcessDigiLockerCallback(context.Background(), vendorRef, cfRef, domain.WebhookEventDigiLockerSuccess, "", "cashfree:webhook"); err == nil {
+		t.Fatal("expected error when tenant name lookup fails")
+	}
+	st, _, wins := repo.state()
+	if wins != 0 || st != domain.DocFetchNotStarted {
+		t.Fatalf("expected 0 claims and not_started, got wins=%d state=%s", wins, st)
+	}
+	if cf.docCalls.Load() != 0 {
+		t.Fatalf("expected 0 document requests, got %d", cf.docCalls.Load())
+	}
+}
+
+// KYC-02-R1: Persistent DB write failure never marks fetched; retries reuse original bytes without re-calling Cashfree.
+func TestKYC02R1_PersistenceFailure_NeverMarksFetched_NoExtraProviderCall(t *testing.T) {
+	verifID := uuid.New()
+	vendorRef := "cf_dgl_persist_fail"
+	cfRef := "cf_ref_persist_fail"
+	repo := newDurableFetchFakeRepo(&domain.KYCVerification{
+		ID:                verifID,
+		TenantID:          uuid.New(),
+		VendorReferenceID: vendorRef,
+		CFReferenceID:     &cfRef,
+		Status:            domain.KYCStatusPending,
+		Method:            domain.KYCMethodDigiLocker,
+	})
+	repo.failPersistCount = 5 // fail all 3 bounded attempts
+	cf := &countingCashfree{
+		fakeCashfree: fakeCashfree{
+			digiLockerStatus: &cashfree.DigiLockerStatusResult{
+				VerificationID:  vendorRef,
+				ReferenceID:     cfRef,
+				Status:          cashfree.DigiLockerAuthenticated,
+				EAadhaar:        "Y",
+				DocumentConsent: []string{"AADHAAR"},
+			},
+		},
+	}
+	svc := newDurableTestService(repo, cf)
+	if _, err := svc.ProcessDigiLockerCallback(context.Background(), vendorRef, cfRef, domain.WebhookEventDigiLockerSuccess, "", "cashfree:webhook"); err == nil {
+		t.Fatal("expected persistence error")
+	}
+	st, _, _ := repo.state()
+	if st == domain.DocFetchFetched {
+		t.Fatal("CRITICAL: doc fetch state MUST NOT be marked fetched when evidence persistence failed")
+	}
+	if cf.docCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 provider call across retries, got %d", cf.docCalls.Load())
+	}
+	if repo.persistAttempts != 3 {
+		t.Fatalf("expected 3 bounded persistence attempts, got %d", repo.persistAttempts)
+	}
+}
+
+// KYC-02-R1: Transient DB write failure succeeds on retry using original bytes with 1 provider call.
+func TestKYC02R1_TransientPersistenceFailure_SucceedsOnRetry(t *testing.T) {
+	verifID := uuid.New()
+	vendorRef := "cf_dgl_persist_retry"
+	cfRef := "cf_ref_persist_retry"
+	repo := newDurableFetchFakeRepo(&domain.KYCVerification{
+		ID:                verifID,
+		TenantID:          uuid.New(),
+		VendorReferenceID: vendorRef,
+		CFReferenceID:     &cfRef,
+		Status:            domain.KYCStatusPending,
+		Method:            domain.KYCMethodDigiLocker,
+	})
+	repo.failPersistCount = 1 // fail once, succeed on retry
+	cf := &countingCashfree{
+		fakeCashfree: fakeCashfree{
+			digiLockerStatus: &cashfree.DigiLockerStatusResult{
+				VerificationID:  vendorRef,
+				ReferenceID:     cfRef,
+				Status:          cashfree.DigiLockerAuthenticated,
+				EAadhaar:        "Y",
+				DocumentConsent: []string{"AADHAAR"},
+			},
+		},
+	}
+	svc := newDurableTestService(repo, cf)
+	v, err := svc.ProcessDigiLockerCallback(context.Background(), vendorRef, cfRef, domain.WebhookEventDigiLockerSuccess, "", "cashfree:webhook")
+	if err != nil {
+		t.Fatalf("expected retry to succeed, got %v", err)
+	}
+	if v.Status != domain.KYCStatusPendingManualReview {
+		t.Fatalf("expected pending_manual_review, got %s", v.Status)
+	}
+	st, _, _ := repo.state()
+	if st != domain.DocFetchFetched {
+		t.Fatalf("expected fetched after atomic commit, got %s", st)
+	}
+	if cf.docCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 provider call, got %d", cf.docCalls.Load())
+	}
+	if repo.persistAttempts != 2 {
+		t.Fatalf("expected 2 persistence attempts, got %d", repo.persistAttempts)
+	}
 }

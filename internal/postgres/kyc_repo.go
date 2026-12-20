@@ -817,7 +817,8 @@ func (r *KYCRepo) ListRequestUnknownVerifications(ctx context.Context, limit int
 }
 
 // ListStalePendingVerifications returns eligible DigiLocker verifications stuck in pending status
-// older than olderThan, respecting next_attempt_at and ordered fairly (C3-REC-01 / C3-REC-02).
+// older than olderThan AND strictly within the 10-minute Cashfree DigiLocker link validity window,
+// respecting next_attempt_at and ordered fairly (C3-REC-01 / C3-REC-02 / KYC-03-R1).
 func (r *KYCRepo) ListStalePendingVerifications(ctx context.Context, olderThan time.Time, limit int) ([]*domain.KYCVerification, error) {
 	if limit <= 0 {
 		limit = 50
@@ -828,6 +829,7 @@ func (r *KYCRepo) ListStalePendingVerifications(ctx context.Context, olderThan t
 		WHERE status = 'pending'
 		  AND method = 'digilocker'
 		  AND created_at <= $1
+		  AND created_at > NOW() - INTERVAL '10 minutes'
 		  AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
 		ORDER BY COALESCE(next_attempt_at, created_at) ASC, created_at ASC, id ASC
 		LIMIT $2
@@ -1177,6 +1179,7 @@ func (r *KYCRepo) ClaimDigiLockerDocFetchTx(ctx context.Context, verificationID,
 		  AND method = 'digilocker'
 		  AND status = 'pending'
 		  AND digilocker_doc_fetch_status = 'not_started'
+		  AND created_at > NOW() - INTERVAL '10 minutes'
 		RETURNING id
 	`, verificationID, claimID).Scan(&claimedID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -1526,6 +1529,52 @@ func (r *KYCRepo) SubmitManualReviewWithCandidatesTx(
 	documentType string,
 	leaseToken ...uuid.UUID,
 ) (*domain.KYCVerification, error) {
+	return r.submitManualReviewWithCandidatesInner(
+		ctx, verificationID, nil,
+		maskedUID, identityHash, hashKeyVersion, candidates,
+		ocrData, documentURL, documentBytes, documentContentType,
+		actor, documentType, leaseToken...,
+	)
+}
+
+// SubmitManualReviewAndMarkFetchedTx atomically persists encrypted DigiLocker evidence,
+// versioned identity hash candidates, manual-review status, audit log, AND marks
+// digilocker_doc_fetch_status = 'fetched' in a single PostgreSQL transaction (KYC-02-R1).
+// Fails and rolls back if the row is not currently 'in_flight' with the matching claimID.
+func (r *KYCRepo) SubmitManualReviewAndMarkFetchedTx(
+	ctx context.Context,
+	verificationID uuid.UUID,
+	claimID uuid.UUID,
+	maskedUID, identityHash string,
+	hashKeyVersion int16,
+	candidates []domain.IdentityHashCandidate,
+	ocrData string,
+	documentBytes []byte,
+	documentContentType string,
+	actor string,
+) (*domain.KYCVerification, error) {
+	return r.submitManualReviewWithCandidatesInner(
+		ctx, verificationID, &claimID,
+		maskedUID, identityHash, hashKeyVersion, candidates,
+		ocrData, "", documentBytes, documentContentType,
+		actor, "aadhaar",
+	)
+}
+
+func (r *KYCRepo) submitManualReviewWithCandidatesInner(
+	ctx context.Context,
+	verificationID uuid.UUID,
+	claimID *uuid.UUID,
+	maskedUID, identityHash string,
+	hashKeyVersion int16,
+	candidates []domain.IdentityHashCandidate,
+	ocrData, documentURL string,
+	documentBytes []byte,
+	documentContentType string,
+	actor string,
+	documentType string,
+	leaseToken ...uuid.UUID,
+) (*domain.KYCVerification, error) {
 	now := time.Now().UTC()
 	var updated *domain.KYCVerification
 	if hashKeyVersion <= 0 {
@@ -1593,24 +1642,54 @@ func (r *KYCRepo) SubmitManualReviewWithCandidatesTx(
 			}
 		}
 
-		updated, err = r.scanKYCVerification(tx.QueryRow(ctx, `
-			UPDATE kyc_verification
-			SET status = 'pending_manual_review',
-				masked_uid = $2,
-				identity_hash = $3,
-				hash_key_version = $12,
-				ocr_data = $4::jsonb,
-				document_url = $5,
-				document_bytes = $6,
-				document_content_type = $7,
-				is_dedupable = $8,
-				document_type = $9,
-				name_mismatch = $11,
-				updated_at = $10
-			WHERE id = $1 AND status IN ('pending', 'request_unknown')
-			RETURNING `+kycVerificationCols+`
-		`, verificationID, maskedUID, identityHash, ocrToStore, documentURL, encDocBytes, documentContentType, isDedupable, docTypeVal, now, nameMismatch, hashKeyVersion))
+		if claimID != nil {
+			updated, err = r.scanKYCVerification(tx.QueryRow(ctx, `
+				UPDATE kyc_verification
+				SET status = 'pending_manual_review',
+					masked_uid = $2,
+					identity_hash = $3,
+					hash_key_version = $12,
+					ocr_data = $4::jsonb,
+					document_url = $5,
+					document_bytes = $6,
+					document_content_type = $7,
+					is_dedupable = $8,
+					document_type = $9,
+					name_mismatch = $11,
+					updated_at = $10,
+					digilocker_doc_fetch_status = 'fetched',
+					digilocker_doc_fetch_completed_at = $10,
+					digilocker_doc_fetch_failure_code = NULL
+				WHERE id = $1
+				  AND status IN ('pending', 'request_unknown')
+				  AND method = 'digilocker'
+				  AND digilocker_doc_fetch_status = 'in_flight'
+				  AND digilocker_doc_fetch_claim_id = $13
+				RETURNING `+kycVerificationCols+`
+			`, verificationID, maskedUID, identityHash, ocrToStore, documentURL, encDocBytes, documentContentType, isDedupable, docTypeVal, now, nameMismatch, hashKeyVersion, *claimID))
+		} else {
+			updated, err = r.scanKYCVerification(tx.QueryRow(ctx, `
+				UPDATE kyc_verification
+				SET status = 'pending_manual_review',
+					masked_uid = $2,
+					identity_hash = $3,
+					hash_key_version = $12,
+					ocr_data = $4::jsonb,
+					document_url = $5,
+					document_bytes = $6,
+					document_content_type = $7,
+					is_dedupable = $8,
+					document_type = $9,
+					name_mismatch = $11,
+					updated_at = $10
+				WHERE id = $1 AND status IN ('pending', 'request_unknown')
+				RETURNING `+kycVerificationCols+`
+			`, verificationID, maskedUID, identityHash, ocrToStore, documentURL, encDocBytes, documentContentType, isDedupable, docTypeVal, now, nameMismatch, hashKeyVersion))
+		}
 		if err != nil {
+			if claimID != nil && errors.Is(err, pgx.ErrNoRows) {
+				return errors.New("kyc: digilocker doc fetch claim mismatch or no longer in_flight")
+			}
 			return fmt.Errorf("kyc: update verification to pending_manual_review: %w", err)
 		}
 

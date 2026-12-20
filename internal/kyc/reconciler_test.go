@@ -133,7 +133,7 @@ func TestKYCReconciler_DigiLocker_AuthenticatedResolves(t *testing.T) {
 			Method:            domain.KYCMethodDigiLocker,
 			Status:            domain.KYCStatusRequestUnknown,
 			VendorReferenceID: "cf_dgl_recon_1",
-			CreatedAt:         time.Now().Add(-10 * time.Minute),
+			CreatedAt:         time.Now().Add(-5 * time.Minute),
 		},
 	}
 
@@ -155,6 +155,87 @@ func TestKYCReconciler_DigiLocker_AuthenticatedResolves(t *testing.T) {
 	if proc.calledVID != "cf_dgl_recon_1" {
 		t.Errorf("expected processor called with cf_dgl_recon_1, got %q", proc.calledVID)
 	}
+}
+
+func TestKYCReconciler_DigiLocker_TenMinuteBoundary(t *testing.T) {
+	base := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name           string
+		age            time.Duration
+		wantExpired    bool
+		wantProcCalled bool
+	}{
+		{name: "age 9m59s eligible", age: 9*time.Minute + 59*time.Second, wantExpired: false, wantProcCalled: true},
+		{name: "age exactly 10m expired", age: 10 * time.Minute, wantExpired: true, wantProcCalled: false},
+		{name: "age 11m expired", age: 11 * time.Minute, wantExpired: true, wantProcCalled: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			verifID := uuid.New()
+			store := newMockReconcilerStore()
+			store.items = []*domain.KYCVerification{{
+				ID:                verifID,
+				Method:            domain.KYCMethodDigiLocker,
+				Status:            domain.KYCStatusPending,
+				VendorReferenceID: "cf_dgl_bnd",
+				CreatedAt:         base.Add(-tt.age),
+			}}
+			cf := &mockReconcilerCashfree{
+				statusResult: &cashfree.DigiLockerStatusResult{Status: cashfree.DigiLockerAuthenticated},
+			}
+			proc := &mockReconcilerProcessor{}
+			rec := NewKYCReconciler(store, cf, proc)
+			rec.nowFn = func() time.Time { return base }
+
+			if _, err := rec.ReconcileBatch(context.Background(), 10); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			_, expired := store.expiredVerifications[verifID]
+			if expired != tt.wantExpired {
+				t.Fatalf("expired = %v, want %v", expired, tt.wantExpired)
+			}
+			if (proc.calledVID != "") != tt.wantProcCalled {
+				t.Fatalf("procCalled = %v, want %v", proc.calledVID != "", tt.wantProcCalled)
+			}
+		})
+	}
+
+	t.Run("slow response arriving past 10m never invokes callback", func(t *testing.T) {
+		verifID := uuid.New()
+		store := newMockReconcilerStore()
+		store.items = []*domain.KYCVerification{{
+			ID:                verifID,
+			Method:            domain.KYCMethodDigiLocker,
+			Status:            domain.KYCStatusPending,
+			VendorReferenceID: "cf_dgl_slow",
+			CreatedAt:         base.Add(-(9*time.Minute + 58*time.Second)),
+		}}
+		cf := &mockReconcilerCashfree{
+			statusResult: &cashfree.DigiLockerStatusResult{Status: cashfree.DigiLockerAuthenticated},
+		}
+		proc := &mockReconcilerProcessor{}
+		rec := NewKYCReconciler(store, cf, proc)
+		calls := 0
+		rec.nowFn = func() time.Time {
+			calls++
+			if calls == 1 {
+				return base // 9m58s before provider call
+			}
+			return base.Add(5 * time.Second) // 10m03s after provider call returns
+		}
+
+		if _, err := rec.ReconcileBatch(context.Background(), 10); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if proc.calledVID != "" {
+			t.Fatalf("expected callback NOT invoked when response arrives past 10m, got %q", proc.calledVID)
+		}
+		if _, expired := store.expiredVerifications[verifID]; !expired {
+			t.Fatalf("expected session expired when response arrives past 10m")
+		}
+	})
 }
 
 func TestKYCReconciler_DigiLocker_ExpiredTransitionsToExpired(t *testing.T) {

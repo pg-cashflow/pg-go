@@ -159,10 +159,27 @@ type manualReviewCandidateSubmitter interface {
 }
 
 // digiLockerDocFetchRepo is implemented by *postgres.KYCRepo to enforce durable,
-// concurrency-safe, at-most-once DigiLocker document retrieval (KYC-02).
+// concurrency-safe, at-most-once DigiLocker document retrieval (KYC-02 / KYC-02-R1).
 type digiLockerDocFetchRepo interface {
 	ClaimDigiLockerDocFetchTx(ctx context.Context, verificationID, claimID uuid.UUID) (bool, error)
 	CompleteDigiLockerDocFetchTx(ctx context.Context, verificationID, claimID uuid.UUID, status domain.DigiLockerDocFetchStatus, failureCode string) error
+}
+
+// digiLockerAtomicEvidenceRepo commits encrypted DigiLocker evidence, manual-review status,
+// candidate identity hashes, audit log, AND digilocker_doc_fetch_status='fetched' atomically.
+type digiLockerAtomicEvidenceRepo interface {
+	SubmitManualReviewAndMarkFetchedTx(
+		ctx context.Context,
+		verificationID uuid.UUID,
+		claimID uuid.UUID,
+		maskedUID, identityHash string,
+		hashKeyVersion int16,
+		candidates []domain.IdentityHashCandidate,
+		ocrData string,
+		documentBytes []byte,
+		documentContentType string,
+		actor string,
+	) (*domain.KYCVerification, error)
 }
 
 // Service is the top-level KYC orchestrator.
@@ -1256,6 +1273,14 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 			return s.repo.GetVerificationByID(ctx, v.ID)
 		}
 
+		// KYC-02-R1: Load tenant name BEFORE acquiring the claim or issuing the billed
+		// Cashfree document request. If this lookup fails, no claim is spent and no
+		// provider call is made.
+		tenantName, err := s.repo.GetTenantName(ctx, v.TenantID)
+		if err != nil {
+			return nil, fmt.Errorf("kyc service: load tenant name for digilocker: %w", err)
+		}
+
 		// KYC-02: Acquire durable at-most-once retrieval claim BEFORE calling Cashfree.
 		claimID := uuid.New()
 		fetchRepo, hasDurableFetch := s.repo.(digiLockerDocFetchRepo)
@@ -1291,10 +1316,14 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 				return v, nil
 			}
 			var netErr net.Error
+			var apiErr *cashfree.APIError
 			if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
 				finalizeFetch(domain.DocFetchOutcomeUnknown, "provider_timeout")
-			} else {
+			} else if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 {
 				finalizeFetch(domain.DocFetchFailed, "provider_error")
+			} else {
+				// 5xx or ambiguous transport failure: outcome is uncertain; keep claim consumed.
+				finalizeFetch(domain.DocFetchOutcomeUnknown, "provider_error")
 			}
 			return nil, fmt.Errorf("kyc service: get digilocker aadhaar: %w", err)
 		}
@@ -1307,12 +1336,6 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 			return s.repo.GetVerificationByID(ctx, v.ID)
 		}
 
-		finalizeFetch(domain.DocFetchFetched, "")
-
-		tenantName, err := s.repo.GetTenantName(ctx, v.TenantID)
-		if err != nil {
-			return nil, fmt.Errorf("kyc service: load tenant name for digilocker: %w", err)
-		}
 		nameCmp := domain.CompareNames(tenantName, doc.Name)
 		nameMismatch := !nameCmp.Matched
 
@@ -1349,7 +1372,47 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 			ocrMap["majority_date"] = majorityDate.Format("2006-01-02")
 		}
 		ocrJSON, _ := json.Marshal(ocrMap)
-		return s.submitManualReview(ctx, v.ID, doc.MaskedUID, identityHash, hashKeyVersion, candidates, string(ocrJSON), "", doc.PhotoBytes, "image/jpeg", actor, "aadhaar")
+
+		// KYC-02-R1: Persist evidence, manual-review state, and digilocker_doc_fetch_status='fetched'
+		// atomically in ONE database transaction. Retry bounded DB persistence using the
+		// already-received bytes; NEVER call Cashfree again during retries.
+		const maxPersistAttempts = 3
+		atomicRepo, hasAtomic := s.repo.(digiLockerAtomicEvidenceRepo)
+		var lastErr error
+		for attempt := 1; attempt <= maxPersistAttempts; attempt++ {
+			var persisted *domain.KYCVerification
+			if hasAtomic {
+				persisted, lastErr = atomicRepo.SubmitManualReviewAndMarkFetchedTx(
+					ctx, v.ID, claimID, doc.MaskedUID, identityHash, hashKeyVersion,
+					candidates, string(ocrJSON), doc.PhotoBytes, "image/jpeg", actor,
+				)
+			} else {
+				persisted, lastErr = s.submitManualReview(
+					ctx, v.ID, doc.MaskedUID, identityHash, hashKeyVersion,
+					candidates, string(ocrJSON), "", doc.PhotoBytes, "image/jpeg", actor, "aadhaar",
+				)
+				if lastErr == nil {
+					finalizeFetch(domain.DocFetchFetched, "")
+				}
+			}
+			if lastErr == nil {
+				return persisted, nil
+			}
+			if attempt < maxPersistAttempts && ctx.Err() == nil {
+				timer := time.NewTimer(time.Duration(attempt*50) * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					lastErr = ctx.Err()
+				case <-timer.C:
+				}
+				if ctx.Err() != nil {
+					break
+				}
+			}
+		}
+		// Never mark fetched if persistence failed; leave claim in_flight so watchdog marks outcome_unknown.
+		return nil, fmt.Errorf("kyc service: persist digilocker evidence: %w", lastErr)
 	}
 
 	return v, nil
