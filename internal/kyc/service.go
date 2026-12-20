@@ -19,9 +19,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -156,12 +158,22 @@ type manualReviewCandidateSubmitter interface {
 	) (*domain.KYCVerification, error)
 }
 
+// digiLockerDocFetchRepo is implemented by *postgres.KYCRepo to enforce durable,
+// concurrency-safe, at-most-once DigiLocker document retrieval (KYC-02).
+type digiLockerDocFetchRepo interface {
+	ClaimDigiLockerDocFetchTx(ctx context.Context, verificationID, claimID uuid.UUID) (bool, error)
+	CompleteDigiLockerDocFetchTx(ctx context.Context, verificationID, claimID uuid.UUID, status domain.DigiLockerDocFetchStatus, failureCode string) error
+}
+
 // Service is the top-level KYC orchestrator.
 type Service struct {
 	repo                    KYCRepo
 	cashfree                CashfreeKYCClient
 	cfg                     Config
 	onVerificationCompleted func(ctx context.Context, propertyID, tenantID uuid.UUID)
+	// docFetchClaims provides an in-process at-most-once fallback only when the repo
+	// does not implement digiLockerDocFetchRepo (e.g. unit test stubs).
+	docFetchClaims sync.Map
 }
 
 // SetOnVerificationCompleted registers a post-verification hook (e.g. to recover held gamification rewards).
@@ -1203,25 +1215,99 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 		return s.repo.GetVerificationByID(ctx, v.ID)
 	}
 
-	// On SUCCESS / AUTHENTICATED: retrieve document from Cashfree
+	// On SUCCESS / AUTHENTICATED: enforce KYC-01 (consent + eAadhaar preflight) and
+	// KYC-02 (durable atomic one-shot claim) before retrieving the Aadhaar document.
 	if eventType == domain.WebhookEventDigiLockerSuccess || status == string(cashfree.DigiLockerAuthenticated) {
 		if s.cashfree == nil {
 			return nil, errors.New("kyc service: cashfree client unconfigured")
 		}
+
+		// KYC-01: Always verify Cashfree status, e-Aadhaar availability, and AADHAAR
+		// document consent before claiming or requesting the document.
+		statusRes, err := s.cashfree.GetDigiLockerStatus(ctx, v.VendorReferenceID)
+		if err != nil {
+			return nil, fmt.Errorf("kyc service: verify digilocker status before document fetch: %w", err)
+		}
+		if statusRes != nil && statusRes.ReferenceID != "" && (v.CFReferenceID == nil || *v.CFReferenceID != statusRes.ReferenceID) {
+			if refErr := s.repo.UpdateCFReferenceIDTx(ctx, v.ID, statusRes.ReferenceID); refErr != nil {
+				slog.Error("kyc service: failed persisting digilocker cf_reference_id",
+					"verification_id", v.ID, "cf_reference_id", statusRes.ReferenceID, "err", refErr)
+			} else {
+				v.CFReferenceID = &statusRes.ReferenceID
+			}
+		}
+		if statusRes != nil && statusRes.Status == cashfree.DigiLockerExpired {
+			return expireOrFail("LINK_EXPIRED")
+		}
+		if statusRes != nil && statusRes.Status == cashfree.DigiLockerConsentDenied {
+			if err := s.repo.FailVerificationTx(ctx, v.ID, "CONSENT_DENIED", actor); err != nil {
+				return nil, fmt.Errorf("kyc service: fail verification on consent denied status: %w", err)
+			}
+			return s.repo.GetVerificationByID(ctx, v.ID)
+		}
+		if reason := statusRes.CanRetrieveAadhaarReason(); reason != "" {
+			if statusRes == nil || statusRes.Status == cashfree.DigiLockerPending || reason == "not_authenticated" {
+				return v, nil
+			}
+			// eaadhaar_not_available or aadhaar_consent_missing: fail closed with ZERO document requests.
+			if err := s.repo.FailVerificationTx(ctx, v.ID, strings.ToUpper(reason), actor); err != nil {
+				return nil, fmt.Errorf("kyc service: fail verification on %s: %w", reason, err)
+			}
+			return s.repo.GetVerificationByID(ctx, v.ID)
+		}
+
+		// KYC-02: Acquire durable at-most-once retrieval claim BEFORE calling Cashfree.
+		claimID := uuid.New()
+		fetchRepo, hasDurableFetch := s.repo.(digiLockerDocFetchRepo)
+		if hasDurableFetch {
+			claimed, claimErr := fetchRepo.ClaimDigiLockerDocFetchTx(ctx, v.ID, claimID)
+			if claimErr != nil {
+				return nil, fmt.Errorf("kyc service: claim digilocker doc fetch: %w", claimErr)
+			}
+			if !claimed {
+				return v, nil
+			}
+		} else {
+			if _, loaded := s.docFetchClaims.LoadOrStore(v.ID, claimID); loaded {
+				return v, nil
+			}
+		}
+
+		finalizeFetch := func(st domain.DigiLockerDocFetchStatus, code string) {
+			if !hasDurableFetch {
+				return
+			}
+			if finErr := fetchRepo.CompleteDigiLockerDocFetchTx(ctx, v.ID, claimID, st, code); finErr != nil {
+				slog.Error("kyc service: failed finalizing digilocker doc fetch state",
+					"verification_id", v.ID, "state", st, "code", code, "err", finErr)
+			}
+		}
+
 		doc, err := s.cashfree.GetDigiLockerAadhaar(ctx, v.VendorReferenceID)
 		if err != nil {
 			if errors.Is(err, cashfree.ErrDigiLockerPending) {
+				// HTTP 202: keep claim consumed, record awaiting_provider, NEVER retry doc fetch.
+				finalizeFetch(domain.DocFetchAwaitingProvider, "provider_pending_202")
 				return v, nil
+			}
+			var netErr net.Error
+			if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+				finalizeFetch(domain.DocFetchOutcomeUnknown, "provider_timeout")
+			} else {
+				finalizeFetch(domain.DocFetchFailed, "provider_error")
 			}
 			return nil, fmt.Errorf("kyc service: get digilocker aadhaar: %w", err)
 		}
 
 		if doc.Status == cashfree.DigiLockerAadhaarNotLinked {
+			finalizeFetch(domain.DocFetchFailed, "aadhaar_not_linked")
 			if err := s.repo.FailVerificationTx(ctx, v.ID, "AADHAAR_NOT_LINKED", actor); err != nil {
 				return nil, fmt.Errorf("kyc service: fail verification on aadhaar not linked: %w", err)
 			}
 			return s.repo.GetVerificationByID(ctx, v.ID)
 		}
+
+		finalizeFetch(domain.DocFetchFetched, "")
 
 		tenantName, err := s.repo.GetTenantName(ctx, v.TenantID)
 		if err != nil {
@@ -1270,6 +1356,8 @@ func (s *Service) ProcessDigiLockerCallback(ctx context.Context, verificationIDS
 }
 
 // PollDigiLockerStatus checks the live status of an in-flight DigiLocker session.
+// KYC-02: This endpoint is strictly read-only with respect to Aadhaar documents.
+// It NEVER calls GetDigiLockerAadhaar or ProcessDigiLockerCallback.
 func (s *Service) PollDigiLockerStatus(ctx context.Context, tenantID uuid.UUID, actor string) (*domain.KYCVerification, error) {
 	v, err := s.repo.GetActiveVerificationByTenant(ctx, tenantID)
 	if errors.Is(err, domain.ErrVerificationNotFound) {
@@ -1299,10 +1387,42 @@ func (s *Service) PollDigiLockerStatus(ctx context.Context, tenantID uuid.UUID, 
 		}
 		v.CFReferenceID = &res.ReferenceID
 	}
-	if res.Status.IsTerminal() {
-		return s.ProcessDigiLockerCallback(ctx, v.VendorReferenceID, res.ReferenceID, "", string(res.Status), actor)
+
+	expireOrFail := func(reason string) (*domain.KYCVerification, error) {
+		if expRepo, ok := s.repo.(interface {
+			ExpireVerificationTx(ctx context.Context, verificationID uuid.UUID, reason, actor string, leaseToken ...uuid.UUID) error
+		}); ok {
+			if err := expRepo.ExpireVerificationTx(ctx, v.ID, reason, actor); err != nil {
+				return nil, fmt.Errorf("kyc service: expire verification on %s: %w", reason, err)
+			}
+			return s.repo.GetVerificationByID(ctx, v.ID)
+		}
+		if err := s.repo.FailVerificationTx(ctx, v.ID, reason, actor); err != nil {
+			return nil, fmt.Errorf("kyc service: fail verification on %s: %w", reason, err)
+		}
+		return s.repo.GetVerificationByID(ctx, v.ID)
 	}
-	return v, nil
+
+	switch res.Status {
+	case cashfree.DigiLockerExpired:
+		return expireOrFail("LINK_EXPIRED")
+	case cashfree.DigiLockerConsentDenied:
+		if err := s.repo.FailVerificationTx(ctx, v.ID, "CONSENT_DENIED", actor); err != nil {
+			return nil, fmt.Errorf("kyc service: fail verification on consent denied status: %w", err)
+		}
+		return s.repo.GetVerificationByID(ctx, v.ID)
+	case cashfree.DigiLockerAuthenticated:
+		if reason := res.CanRetrieveAadhaarReason(); reason != "" && reason != "not_authenticated" {
+			if err := s.repo.FailVerificationTx(ctx, v.ID, strings.ToUpper(reason), actor); err != nil {
+				return nil, fmt.Errorf("kyc service: fail verification on %s: %w", reason, err)
+			}
+			return s.repo.GetVerificationByID(ctx, v.ID)
+		}
+		// Never retrieve documents from browser polling; wait for durable webhook/backend processing.
+		return v, nil
+	default:
+		return v, nil
+	}
 }
 
 // CanTenantPay determines if the tenant can make rent payments under the current KYC state and property policy.

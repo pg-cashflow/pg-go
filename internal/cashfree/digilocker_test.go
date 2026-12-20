@@ -198,6 +198,29 @@ func TestGetDigiLockerStatus(t *testing.T) {
 	}
 }
 
+func TestGetDigiLockerStatus_ConsentAndEAadhaar(t *testing.T) {
+	c, _ := newDigiLockerServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"user_details":{"eaadhaar":"Y"},"document_consent":["AADHAAR"],"document_consent_validity":"2026-12-20T10:00:00Z","status":"AUTHENTICATED","verification_id":"v1","reference_id":99}`))
+	})
+	got, err := c.GetDigiLockerStatus(context.Background(), "v1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !got.CanRetrieveAadhaar() || got.EAadhaar != "Y" || len(got.DocumentConsent) != 1 || got.DocumentConsent[0] != "AADHAAR" {
+		t.Fatalf("expected CanRetrieveAadhaar=true, got %+v", got)
+	}
+
+	if r := (&DigiLockerStatusResult{Status: DigiLockerAuthenticated, EAadhaar: "N", DocumentConsent: []string{"AADHAAR"}}).CanRetrieveAadhaarReason(); r != "eaadhaar_not_available" {
+		t.Fatalf("expected eaadhaar_not_available, got %q", r)
+	}
+	if r := (&DigiLockerStatusResult{Status: DigiLockerAuthenticated, EAadhaar: "Y", DocumentConsent: []string{"PAN"}}).CanRetrieveAadhaarReason(); r != "aadhaar_consent_missing" {
+		t.Fatalf("expected aadhaar_consent_missing, got %q", r)
+	}
+	if r := (&DigiLockerStatusResult{Status: DigiLockerPending, EAadhaar: "Y", DocumentConsent: []string{"AADHAAR"}}).CanRetrieveAadhaarReason(); r != "not_authenticated" {
+		t.Fatalf("expected not_authenticated, got %q", r)
+	}
+}
+
 func TestGetDigiLockerStatus_MissingStatusIsCorrupt(t *testing.T) {
 	c, _ := newDigiLockerServer(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{}`)) })
 	_, err := c.GetDigiLockerStatus(context.Background(), "v1")

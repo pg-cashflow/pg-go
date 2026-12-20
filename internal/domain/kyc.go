@@ -45,6 +45,20 @@ const (
 	KYCMethodQR         KYCMethod = "qr"
 )
 
+// DigiLockerDocFetchStatus represents the durable at-most-once state machine for
+// GET /digilocker/document/AADHAAR (KYC-02). No transition returns to not_started
+// after a retrieval claim succeeds.
+type DigiLockerDocFetchStatus string
+
+const (
+	DocFetchNotStarted       DigiLockerDocFetchStatus = "not_started"
+	DocFetchInFlight         DigiLockerDocFetchStatus = "in_flight"
+	DocFetchFetched          DigiLockerDocFetchStatus = "fetched"
+	DocFetchAwaitingProvider DigiLockerDocFetchStatus = "awaiting_provider"
+	DocFetchFailed           DigiLockerDocFetchStatus = "failed"
+	DocFetchOutcomeUnknown   DigiLockerDocFetchStatus = "outcome_unknown"
+)
+
 // Cashfree DigiLocker Webhook Event Types
 const (
 	WebhookEventDigiLockerSuccess        = "DIGILOCKER_VERIFICATION_SUCCESS"

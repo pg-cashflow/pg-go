@@ -136,15 +136,15 @@ func TestKYCExpiryJob_DigiLockerReconciliation(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// 1. Consent window expired cutoff should be now - 15m
-	expectedConsentCutoff := now.Add(-15 * time.Minute)
+	// 1. Consent window expired cutoff should be now - 10m (Cashfree DigiLocker link validity)
+	expectedConsentCutoff := now.Add(-10 * time.Minute)
 	if !mockRepo.consentCutoffPassed.Equal(expectedConsentCutoff) {
 		t.Errorf("consentCutoff = %v, want %v", mockRepo.consentCutoffPassed, expectedConsentCutoff)
 	}
 
-	// 2. Reconciliation window should be now - 5m to now - 15m
-	expectedMinAge := now.Add(-5 * time.Minute)
-	expectedMaxAge := now.Add(-15 * time.Minute)
+	// 2. Reconciliation window should be now - 2m to now - 10m
+	expectedMinAge := now.Add(-2 * time.Minute)
+	expectedMaxAge := now.Add(-10 * time.Minute)
 	if !mockRepo.minAgePassed.Equal(expectedMinAge) {
 		t.Errorf("minAge = %v, want %v", mockRepo.minAgePassed, expectedMinAge)
 	}

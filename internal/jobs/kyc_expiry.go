@@ -32,11 +32,16 @@ type KYCInboxPurger interface {
 // KYCInboxRetention is the retention window for processed kyc_webhook_inbox rows (30 days).
 const KYCInboxRetention = 30 * 24 * time.Hour
 
-// DigiLockerConsentWindow is the Cashfree DigiLocker consent expiry boundary (15 minutes).
-const DigiLockerConsentWindow = 15 * time.Minute
+// DigiLockerConsentWindow is the Cashfree DigiLocker link/consent expiry boundary (10 minutes).
+const DigiLockerConsentWindow = 10 * time.Minute
 
-// DigiLockerReconcileMinAge is the minimum age before polling in-flight DigiLocker sessions.
-const DigiLockerReconcileMinAge = 5 * time.Minute
+// DigiLockerReconcileMinAge is the minimum age before polling in-flight DigiLocker sessions (2 minutes).
+// Combined with DigiLockerConsentWindow this yields a 2–10 minute read-only reconciliation window.
+const DigiLockerReconcileMinAge = 2 * time.Minute
+
+// DigiLockerDocFetchStaleAfter is the age after which an in_flight document fetch claim is
+// marked outcome_unknown by the watchdog without ever resetting back to not_started.
+const DigiLockerDocFetchStaleAfter = 5 * time.Minute
 
 // KYCExpiryJob sweeps and expires stale pending verifications and lapsed verified records,
 // clearing active profile PII (tenants.aadhaar_last4) to enforce the zero-stale-PII policy,
@@ -93,7 +98,19 @@ func (j *KYCExpiryJob) RunWithManualReviewTTL(ctx context.Context, now time.Time
 		return fmt.Errorf("kyc job: expire consent window pending digilocker: %w", err)
 	}
 
-	// 5. Active reconciliation sweep: poll in-flight DigiLocker sessions aged 5 to 15 minutes
+	// 5. Watchdog: transition stale in_flight document fetch claims to outcome_unknown (KYC-02).
+	if watchdog, ok := j.Repo.(interface {
+		MarkStaleDigiLockerDocFetchUnknown(ctx context.Context, cutoff time.Time) (int64, error)
+	}); ok {
+		if staleClaims, wErr := watchdog.MarkStaleDigiLockerDocFetchUnknown(ctx, now.Add(-DigiLockerDocFetchStaleAfter)); wErr != nil {
+			slog.Warn("kyc job: mark stale digilocker doc fetch unknown failed", "err", wErr)
+		} else if staleClaims > 0 {
+			slog.Warn("kyc job: marked stale in_flight digilocker doc fetch claims outcome_unknown", "count", staleClaims)
+		}
+	}
+
+	// 6. Active reconciliation sweep: poll in-flight DigiLocker sessions aged 2 to 10 minutes
+	// using read-only status checks (expiry already ran above).
 	var reconciledCount int
 	if j.Poller != nil {
 		minAgeCutoff := now.Add(-DigiLockerReconcileMinAge)

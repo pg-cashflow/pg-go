@@ -430,9 +430,11 @@ func (f *fakeCashfree) GetDigiLockerStatus(_ context.Context, verificationID str
 		return f.digiLockerStatus, nil
 	}
 	return &cashfree.DigiLockerStatusResult{
-		VerificationID: verificationID,
-		ReferenceID:    "12345",
-		Status:         cashfree.DigiLockerAuthenticated,
+		VerificationID:  verificationID,
+		ReferenceID:     "12345",
+		Status:          cashfree.DigiLockerAuthenticated,
+		EAadhaar:        "Y",
+		DocumentConsent: []string{"AADHAAR"},
 	}, nil
 }
 func (f *fakeCashfree) GetDigiLockerAadhaar(_ context.Context, verificationID string) (*cashfree.DigiLockerAadhaar, error) {
@@ -1247,6 +1249,13 @@ func TestProcessDigiLockerCallback_SuccessWithMatchingName_RoutesToManualReview(
 		},
 	}
 	cf := &fakeCashfree{
+		digiLockerStatus: &cashfree.DigiLockerStatusResult{
+			VerificationID:  vendorRef,
+			ReferenceID:     cfRef,
+			Status:          cashfree.DigiLockerAuthenticated,
+			EAadhaar:        "Y",
+			DocumentConsent: []string{"AADHAAR"},
+		},
 		digiLockerDoc: &cashfree.DigiLockerAadhaar{
 			VerificationID: vendorRef,
 			ReferenceID:    cfRef,
@@ -1299,6 +1308,13 @@ func TestProcessDigiLockerCallback_NameMismatch_EscalatesToManualReview(t *testi
 		},
 	}
 	cf := &fakeCashfree{
+		digiLockerStatus: &cashfree.DigiLockerStatusResult{
+			VerificationID:  vendorRef,
+			ReferenceID:     cfRef,
+			Status:          cashfree.DigiLockerAuthenticated,
+			EAadhaar:        "Y",
+			DocumentConsent: []string{"AADHAAR"},
+		},
 		digiLockerDoc: &cashfree.DigiLockerAadhaar{
 			VerificationID: vendorRef,
 			ReferenceID:    cfRef,
@@ -1341,6 +1357,13 @@ func TestProcessDigiLockerCallback_AadhaarNotLinked_FailsClosed(t *testing.T) {
 		},
 	}
 	cf := &fakeCashfree{
+		digiLockerStatus: &cashfree.DigiLockerStatusResult{
+			VerificationID:  vendorRef,
+			ReferenceID:     cfRef,
+			Status:          cashfree.DigiLockerAuthenticated,
+			EAadhaar:        "Y",
+			DocumentConsent: []string{"AADHAAR"},
+		},
 		digiLockerDoc: &cashfree.DigiLockerAadhaar{
 			VerificationID: vendorRef,
 			ReferenceID:    cfRef,

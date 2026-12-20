@@ -158,10 +158,45 @@ type DigiLockerSession struct {
 }
 
 // DigiLockerStatusResult is the result of GetDigiLockerStatus.
+// KYC-01: Includes the minimum consent and availability fields required by Cashfree
+// before retrieving the AADHAAR document.
 type DigiLockerStatusResult struct {
-	VerificationID string
-	ReferenceID    string
-	Status         DigiLockerStatus
+	VerificationID          string
+	ReferenceID             string
+	Status                  DigiLockerStatus
+	EAadhaar                string
+	DocumentConsent         []string
+	DocumentConsentValidity string
+}
+
+// CanRetrieveAadhaarReason returns "" when the status response satisfies all three
+// Cashfree preconditions for retrieving the AADHAAR document:
+//  1. status == AUTHENTICATED
+//  2. user_details.eaadhaar == Y
+//  3. document_consent includes AADHAAR
+//
+// Otherwise it returns a safe, PII-free reason code.
+func (r *DigiLockerStatusResult) CanRetrieveAadhaarReason() string {
+	if r == nil {
+		return "status_unavailable"
+	}
+	if r.Status != DigiLockerAuthenticated {
+		return "not_authenticated"
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.EAadhaar), "Y") {
+		return "eaadhaar_not_available"
+	}
+	for _, doc := range r.DocumentConsent {
+		if strings.EqualFold(strings.TrimSpace(doc), "AADHAAR") {
+			return ""
+		}
+	}
+	return "aadhaar_consent_missing"
+}
+
+// CanRetrieveAadhaar reports whether the session is eligible for a single AADHAAR fetch.
+func (r *DigiLockerStatusResult) CanRetrieveAadhaar() bool {
+	return r.CanRetrieveAadhaarReason() == ""
 }
 
 // DigiLockerAadhaar holds the minimum Aadhaar fields KYC needs.
@@ -264,6 +299,11 @@ func (c *Client) GetDigiLockerStatus(ctx context.Context, verificationID string)
 		VerificationID string     `json:"verification_id"`
 		ReferenceID    ProviderID `json:"reference_id"`
 		Status         string     `json:"status"`
+		UserDetails    *struct {
+			EAadhaar string `json:"eaadhaar"`
+		} `json:"user_details"`
+		DocumentConsent         []string `json:"document_consent"`
+		DocumentConsentValidity string   `json:"document_consent_validity"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, &CorruptDocumentError{Reason: "digilocker status: invalid json"}
@@ -271,11 +311,17 @@ func (c *Client) GetDigiLockerStatus(ctx context.Context, verificationID string)
 	if out.Status == "" {
 		return nil, &CorruptDocumentError{Reason: "digilocker status: missing status"}
 	}
-	return &DigiLockerStatusResult{
-		VerificationID: out.VerificationID,
-		ReferenceID:    string(out.ReferenceID),
-		Status:         DigiLockerStatus(out.Status),
-	}, nil
+	res := &DigiLockerStatusResult{
+		VerificationID:          out.VerificationID,
+		ReferenceID:             string(out.ReferenceID),
+		Status:                  DigiLockerStatus(out.Status),
+		DocumentConsent:         out.DocumentConsent,
+		DocumentConsentValidity: strings.TrimSpace(out.DocumentConsentValidity),
+	}
+	if out.UserDetails != nil {
+		res.EAadhaar = strings.TrimSpace(out.UserDetails.EAadhaar)
+	}
+	return res, nil
 }
 
 // isMaskedAadhaarBytes verifies that a JSON string token containing an Aadhaar number is

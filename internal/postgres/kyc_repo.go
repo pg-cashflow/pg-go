@@ -1133,7 +1133,7 @@ func (r *KYCRepo) ListPendingDigiLockerForReconciliation(ctx context.Context, mi
 }
 
 // ExpireConsentWindowPendingDigiLocker transitions pending DigiLocker sessions older than the
-// configured consent window (15 minutes by default; see jobs.DigiLockerConsentWindow) to failed
+// configured consent window (10 minutes by default; see jobs.DigiLockerConsentWindow) to failed
 // with reason 'consent_window_expired'.
 func (r *KYCRepo) ExpireConsentWindowPendingDigiLocker(ctx context.Context, cutoff time.Time) (int64, error) {
 	tag, err := r.pool.Exec(ctx, `
@@ -1155,6 +1155,80 @@ func (r *KYCRepo) ExpireConsentWindowPendingDigiLocker(ctx context.Context, cuto
 	`, cutoff)
 	if err != nil {
 		return 0, fmt.Errorf("kyc: expire consent window pending digilocker: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// ClaimDigiLockerDocFetchTx atomically transitions a pending DigiLocker verification
+// from 'not_started' to 'in_flight'. It must run in its own committed statement BEFORE
+// issuing any Cashfree document retrieval HTTP request.
+//
+// Returns (true, nil) exclusively to the single caller that won the claim.
+// Invariant: No transition returns to 'not_started' after a claim succeeds.
+func (r *KYCRepo) ClaimDigiLockerDocFetchTx(ctx context.Context, verificationID, claimID uuid.UUID) (bool, error) {
+	var claimedID uuid.UUID
+	err := r.pool.QueryRow(ctx, `
+		UPDATE kyc_verification
+		SET digilocker_doc_fetch_status = 'in_flight',
+		    digilocker_doc_fetch_claim_id = $2,
+		    digilocker_doc_fetch_claimed_at = NOW(),
+		    updated_at = NOW()
+		WHERE id = $1
+		  AND method = 'digilocker'
+		  AND status = 'pending'
+		  AND digilocker_doc_fetch_status = 'not_started'
+		RETURNING id
+	`, verificationID, claimID).Scan(&claimedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("kyc: claim digilocker doc fetch: %w", err)
+	}
+	return true, nil
+}
+
+// CompleteDigiLockerDocFetchTx records the outcome of the single claimed DigiLocker
+// document retrieval attempt. Only the claim owner (matching claimID) may finalize it.
+// For awaiting_provider (HTTP 202), failed, and outcome_unknown, the claim stays consumed
+// so no subsequent retry can trigger a second billed document request.
+func (r *KYCRepo) CompleteDigiLockerDocFetchTx(ctx context.Context, verificationID, claimID uuid.UUID, status domain.DigiLockerDocFetchStatus, failureCode string) error {
+	var codeArg *string
+	if strings.TrimSpace(failureCode) != "" {
+		c := strings.TrimSpace(failureCode)
+		codeArg = &c
+	}
+	_, err := r.pool.Exec(ctx, `
+		UPDATE kyc_verification
+		SET digilocker_doc_fetch_status = $3,
+		    digilocker_doc_fetch_completed_at = NOW(),
+		    digilocker_doc_fetch_failure_code = $4,
+		    updated_at = NOW()
+		WHERE id = $1
+		  AND digilocker_doc_fetch_claim_id = $2
+		  AND digilocker_doc_fetch_status = 'in_flight'
+	`, verificationID, claimID, string(status), codeArg)
+	if err != nil {
+		return fmt.Errorf("kyc: complete digilocker doc fetch: %w", err)
+	}
+	return nil
+}
+
+// MarkStaleDigiLockerDocFetchUnknown transitions in_flight document fetch claims older
+// than cutoff to 'outcome_unknown' without ever resetting them back to 'not_started'.
+func (r *KYCRepo) MarkStaleDigiLockerDocFetchUnknown(ctx context.Context, cutoff time.Time) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE kyc_verification
+		SET digilocker_doc_fetch_status = 'outcome_unknown',
+		    digilocker_doc_fetch_completed_at = NOW(),
+		    digilocker_doc_fetch_failure_code = 'stale_claim_timeout',
+		    updated_at = NOW()
+		WHERE method = 'digilocker'
+		  AND digilocker_doc_fetch_status = 'in_flight'
+		  AND digilocker_doc_fetch_claimed_at <= $1
+	`, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("kyc: mark stale digilocker doc fetch unknown: %w", err)
 	}
 	return tag.RowsAffected(), nil
 }
