@@ -350,6 +350,26 @@ func (r *MFARepo) ConsumeRecoveryCodeAndElevate(
 	}
 	var consumed bool
 	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		// Serialize concurrent recovery attempts against user_mfa_totp and enforce lockout
+		// atomically inside the transaction so parallel requests cannot bypass locked_until.
+		var lockedUntil *time.Time
+		var enabled bool
+		if err := tx.QueryRow(ctx, `
+			SELECT enabled, locked_until
+			FROM user_mfa_totp
+			WHERE user_id = $1
+			FOR UPDATE
+		`, userID).Scan(&enabled, &lockedUntil); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				consumed = false
+				return nil
+			}
+			return err
+		}
+		if !enabled || (lockedUntil != nil && lockedUntil.After(time.Now().UTC())) {
+			consumed = false
+			return nil
+		}
 		tag, err := tx.Exec(ctx, `
 			UPDATE user_mfa_recovery_codes
 			SET used_at = NOW()
@@ -363,6 +383,15 @@ func (r *MFARepo) ConsumeRecoveryCodeAndElevate(
 		if tag.RowsAffected() != 1 {
 			consumed = false
 			return nil
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE user_mfa_totp
+			SET failed_attempts = 0,
+			    locked_until = NULL,
+			    updated_at = NOW()
+			WHERE user_id = $1
+		`, userID); err != nil {
+			return err
 		}
 		if err := elevateSessionFamilyTx(ctx, tx, userID, familyID, method, expiresAt); err != nil {
 			return fmt.Errorf("elevate session family: %w", err)

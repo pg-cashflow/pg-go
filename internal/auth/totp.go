@@ -105,22 +105,24 @@ func VerifyTOTPCode(secret, code string, now time.Time) (int64, bool) {
 
 const recoveryAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
-// GenerateRecoveryCodes creates count single-use recovery codes (e.g. "ABCD-EFGH") and their hashes.
+// GenerateRecoveryCodes creates count single-use 16-character recovery codes
+// (e.g. "ABCD-EFGH-JKLM-NPQR", 80 bits of entropy) and their SHA-256 hashes.
 func GenerateRecoveryCodes(count int) (plain []string, hashes []string, err error) {
 	if count <= 0 {
 		return nil, nil, fmt.Errorf("totp: recovery code count must be positive")
 	}
 	plain = make([]string, 0, count)
 	hashes = make([]string, 0, count)
-	buf := make([]byte, 8)
+	const codeLen = 16
+	buf := make([]byte, codeLen)
 	for i := 0; i < count; i++ {
 		if _, err := rand.Read(buf); err != nil {
 			return nil, nil, fmt.Errorf("totp: generate recovery code: %w", err)
 		}
 		var b strings.Builder
-		b.Grow(9)
-		for j := 0; j < 8; j++ {
-			if j == 4 {
+		b.Grow(codeLen + 3)
+		for j := 0; j < codeLen; j++ {
+			if j > 0 && j%4 == 0 {
 				b.WriteByte('-')
 			}
 			b.WriteByte(recoveryAlphabet[int(buf[j])%len(recoveryAlphabet)])

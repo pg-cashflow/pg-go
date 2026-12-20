@@ -587,7 +587,7 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 			code = apierr.CodeAuthEmailNotVerified
 		case errors.Is(err, auth.ErrNoAccount):
 			status = http.StatusNotFound
-			msg = "account not found — if you are an owner, verify your registered phone/email; if you are a tenant, get the invite code from your owner"
+			msg = "unable to complete sign-in with this account — try your existing sign-in method or contact your owner"
 			code = apierr.CodeAuthNoAccount
 		case errors.Is(err, auth.ErrInvalidInvite):
 			status = http.StatusNotFound
@@ -607,7 +607,7 @@ func (h *Handlers) FirebaseAuth(c *gin.Context) {
 			code = apierr.CodeAuthForbidden
 		case errors.Is(err, auth.ErrIdentityMergeRequired):
 			status = http.StatusConflict
-			msg = "an account already exists for this email — sign in with your existing method and link Google from Profile → Security"
+			msg = "unable to complete sign-in with this account — try your existing sign-in method or contact your owner"
 			code = apierr.CodeAuthIdentityMergeRequired
 		}
 		respondErr(c, clientErrWithCode(status, msg, code))

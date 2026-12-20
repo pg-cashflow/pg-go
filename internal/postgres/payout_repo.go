@@ -730,7 +730,7 @@ func (r *PayoutRepo) CreateBatchFromUnbatchedItems(
 		       pi.failure_reason, pi.cf_transfer_id, pi.retry_of, pi.created_at, pi.updated_at
 		FROM payout_items pi
 		JOIN payout_payees pp ON pp.id = pi.payee_id
-		WHERE pp.property_id=$1 AND pi.batch_id IS NULL AND pi.status='pending' AND pp.is_verified = TRUE
+		WHERE pp.property_id=$1 AND pi.batch_id IS NULL AND pi.status='pending' AND pp.is_verified = TRUE AND pp.verification_status = 'provider_verified'
 		ORDER BY pi.created_at ASC, pi.id ASC
 		LIMIT $2
 		FOR UPDATE OF pi SKIP LOCKED`, propertyID, domain.MaxPayoutBatchItems,

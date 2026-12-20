@@ -79,6 +79,18 @@ func TestRequireSameOrigin(t *testing.T) {
 		}
 	})
 
+	t.Run("Sec-Fetch-Site: same-site with allow-listed Origin → 403 (A-01 locked policy)", func(t *testing.T) {
+		r := newRouter([]string{"https://app.example.com"})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/firebase", nil)
+		req.Header.Set("Sec-Fetch-Site", "same-site")
+		req.Header.Set("Origin", "https://app.example.com")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for same-site even with allow-listed origin, got %d", w.Code)
+		}
+	})
+
 	t.Run("Origin matches Host header (no allowed-list) → pass", func(t *testing.T) {
 		r := newRouter(nil)
 		req := httptest.NewRequest(http.MethodPost, "/api/auth/firebase", nil)

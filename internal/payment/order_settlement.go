@@ -567,7 +567,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 						return err
 					}
 				}
-				outcome = OutcomeQuarantined
+				outcome = OutcomeSettled
 				return nil
 			}(); err != nil {
 				return err

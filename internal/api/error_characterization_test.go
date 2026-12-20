@@ -390,8 +390,16 @@ func TestFirebaseAuthCharacterization(t *testing.T) {
 			body:       map[string]string{"id_token": "mock-fb-token"},
 			stubErr:    auth.ErrNoAccount,
 			wantStatus: http.StatusNotFound,
-			wantMsg:    "account not found — if you are an owner, verify your registered phone/email; if you are a tenant, get the invite code from your owner",
+			wantMsg:    "unable to complete sign-in with this account — try your existing sign-in method or contact your owner",
 			wantCode:   apierr.CodeAuthNoAccount,
+		},
+		{
+			name:       "identity merge required",
+			body:       map[string]string{"id_token": "mock-fb-token"},
+			stubErr:    auth.ErrIdentityMergeRequired,
+			wantStatus: http.StatusConflict,
+			wantMsg:    "unable to complete sign-in with this account — try your existing sign-in method or contact your owner",
+			wantCode:   apierr.CodeAuthIdentityMergeRequired,
 		},
 		{
 			name:       "invalid invite",

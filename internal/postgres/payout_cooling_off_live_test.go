@@ -61,8 +61,8 @@ func insertCoolingPayee(t *testing.T, ctx context.Context, pool *pgxpool.Pool, p
 	hash := domain.ComputeAccountHash([]byte("test_salt"), payeeID.String())
 	upi := payeeID.String()[:8] + "@upi"
 	query := fmt.Sprintf(`
-		INSERT INTO payout_payees (id, property_id, payee_type, name, account_number_hash, upi_vpa, is_verified, created_at, updated_at)
-		VALUES ($1, $2, 'vendor', 'Cooling Payee', $3, $4, true, %s, NOW())`, createdAtSQL)
+		INSERT INTO payout_payees (id, property_id, payee_type, name, account_number_hash, upi_vpa, is_verified, verification_status, created_at, updated_at)
+		VALUES ($1, $2, 'vendor', 'Cooling Payee', $3, $4, true, 'provider_verified', %s, NOW())`, createdAtSQL)
 	if _, err := pool.Exec(ctx, query, payeeID, propID, hash, upi); err != nil {
 		t.Fatalf("insert payee (created_at=%s): %v", createdAtSQL, err)
 	}
