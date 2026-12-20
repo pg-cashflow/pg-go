@@ -184,4 +184,41 @@ func TestLivePayoutCoolingOff(t *testing.T) {
 			t.Fatalf("item must be attached to the new batch")
 		}
 	})
+
+	t.Run("PAYO-01 owner_attested payee is excluded even when is_verified is true", func(t *testing.T) {
+		propID, ownerID := coolingFixture(t, ctx, pool)
+		providerPayee := insertCoolingPayee(t, ctx, pool, propID, "NOW() - INTERVAL '25 hours'")
+
+		// Insert an owner-attested payee past cooling-off with is_verified=true.
+		attestedPayee := uuid.New()
+		attestedHash := domain.ComputeAccountHash([]byte("test_salt"), attestedPayee.String())
+		attestedUPI := attestedPayee.String()[:8] + "@upi"
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO payout_payees (id, property_id, payee_type, name, account_number_hash, upi_vpa, is_verified, verification_status, created_at, updated_at)
+			VALUES ($1, $2, 'vendor', 'Attested Payee', $3, $4, true, 'owner_attested', NOW() - INTERVAL '25 hours', NOW())`,
+			attestedPayee, propID, attestedHash, attestedUPI,
+		); err != nil {
+			t.Fatalf("insert owner_attested payee: %v", err)
+		}
+
+		providerItem := createPendingItem(t, ctx, repo, providerPayee)
+		attestedItem := createPendingItem(t, ctx, repo, attestedPayee)
+
+		batchNum := "BATCH-" + uuid.New().String()
+		batch, items, err := repo.CreateBatchFromUnbatchedItems(ctx, propID, ownerID, batchNum, secret, nil)
+		if err != nil {
+			t.Fatalf("expected batch containing only provider_verified payee, got err=%v", err)
+		}
+		if batch == nil || len(items) != 1 || items[0].ID != providerItem.ID {
+			t.Fatalf("expected only provider_verified item %s in batch, got items=%+v", providerItem.ID, items)
+		}
+
+		gotAttested, err := repo.GetPayoutItemByID(ctx, attestedItem.ID)
+		if err != nil {
+			t.Fatalf("reload owner_attested item: %v", err)
+		}
+		if gotAttested.BatchID != nil {
+			t.Fatalf("PAYO-01 regression: owner_attested item %s entered batch %s", attestedItem.ID, *gotAttested.BatchID)
+		}
+	})
 }

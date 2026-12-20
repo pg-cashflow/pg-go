@@ -617,3 +617,110 @@ func TestLiveMFA_InitialOwnerStateMachine(t *testing.T) {
 		t.Fatalf("expected initial-owner bootstrap to be permanently rejected after completion")
 	}
 }
+
+// TestLiveMFA_RecoveryCodeAtomicFailureLockout_Concurrent verifies A-05 against a real
+// PostgreSQL 17 database using two independent connection pools. Because failure accounting
+// runs inside the same FOR UPDATE transaction on user_mfa_totp, 20 parallel invalid recovery
+// attempts lock out strictly at maxAttempts (5) and even a valid recovery code is rejected
+// while locked.
+func TestLiveMFA_RecoveryCodeAtomicFailureLockout_Concurrent(t *testing.T) {
+	poolA, _ := setupLiveTestPool(t, 30*time.Second)
+	testDBURL := testutil.RequireDB(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	poolB, err := NewPool(ctx, testDBURL)
+	if err != nil {
+		t.Fatalf("second replica pool connect: %v", err)
+	}
+	defer poolB.Close()
+
+	propID := uuid.New()
+	userID := uuid.New()
+	familyID := uuid.New()
+	validHash := "a05-valid-recovery-" + uuid.NewString()
+
+	if _, err := poolA.Exec(ctx, `
+		INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+		VALUES ($1, 'A05 MFA Prop', '1 Lockout St', $2, 'a05@upi', 'A05 Owner', $3, $4)
+	`, propID, "+919900055566", "a05-"+userID.String()[:8]+"@example.com", "A05"+userID.String()[:6]); err != nil {
+		t.Fatalf("seed property: %v", err)
+	}
+	defer func() {
+		_, _ = poolA.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, userID)
+		_, _ = poolA.Exec(context.Background(), `DELETE FROM properties WHERE id = $1`, propID)
+	}()
+
+	if _, err := poolA.Exec(ctx, `
+		INSERT INTO users (id, phone, email, role, property_id, firebase_uid)
+		VALUES ($1, $2, $3, 'owner', $4, $5)
+	`, userID, "+919900055566", "a05-"+userID.String()[:8]+"@example.com", propID, "uid-a05-"+userID.String()[:8]); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+
+	repoA := NewMFARepo(poolA)
+	repoB := NewMFARepo(poolB)
+	if err := repoA.UpsertPendingTOTP(ctx, userID, []byte("enc-secret")); err != nil {
+		t.Fatalf("upsert pending totp: %v", err)
+	}
+	if err := repoA.EnableTOTPAndReplaceRecoveryCodes(ctx, userID, 1, []string{validHash}); err != nil {
+		t.Fatalf("enable totp: %v", err)
+	}
+
+	const (
+		attempts     = 20
+		maxAttempts  = 5
+		lockDuration = 15 * time.Minute
+	)
+	noopAudit := func(_ context.Context, _ pgx.Tx) (func(), error) { return func() {}, nil }
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < attempts; i++ {
+		repo := repoA
+		if i%2 == 1 {
+			repo = repoB
+		}
+		wg.Add(1)
+		go func(r *MFARepo, idx int) {
+			defer wg.Done()
+			<-start
+			consumed, _, cerr := r.ConsumeRecoveryCodeAndElevateOrRecordFailure(
+				ctx, userID, familyID, "wrong-hash-"+uuid.NewString(), "recovery_code",
+				time.Now().UTC().Add(time.Hour), maxAttempts, lockDuration, noopAudit,
+			)
+			if cerr != nil {
+				t.Errorf("attempt %d unexpected error: %v", idx, cerr)
+			}
+			if consumed {
+				t.Errorf("attempt %d unexpectedly consumed an invalid recovery code", idx)
+			}
+		}(repo, i)
+	}
+	close(start)
+	wg.Wait()
+
+	state, err := repoA.GetTOTP(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetTOTP after concurrent invalid attempts: %v", err)
+	}
+	if state.FailedAttempts != maxAttempts {
+		t.Fatalf("A-05 regression: expected failed_attempts capped strictly at %d, got %d", maxAttempts, state.FailedAttempts)
+	}
+	if state.LockedUntil == nil || !state.LockedUntil.After(time.Now().UTC()) {
+		t.Fatalf("A-05 regression: expected active locked_until after %d invalid attempts, got %v", maxAttempts, state.LockedUntil)
+	}
+
+	// Even a valid recovery code must be rejected while locked.
+	consumed, lockedUntil, err := repoB.ConsumeRecoveryCodeAndElevateOrRecordFailure(
+		ctx, userID, familyID, validHash, "recovery_code",
+		time.Now().UTC().Add(time.Hour), maxAttempts, lockDuration, noopAudit,
+	)
+	if err != nil {
+		t.Fatalf("valid code while locked returned error: %v", err)
+	}
+	if consumed || lockedUntil == nil || !lockedUntil.After(time.Now().UTC()) {
+		t.Fatalf("expected valid recovery code to be rejected while locked, got consumed=%v lockedUntil=%v", consumed, lockedUntil)
+	}
+}

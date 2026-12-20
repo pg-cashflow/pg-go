@@ -58,6 +58,20 @@ type AtomicMFARepository interface {
 	ConsumeRecoveryCodeAndElevate(ctx context.Context, userID, familyID uuid.UUID, codeHash, method string, expiresAt time.Time, auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error)) (bool, error)
 }
 
+// AtomicMFARecoveryRepository consumes a recovery code and records failed/locked
+// attempts in the same PostgreSQL transaction while holding the user_mfa_totp row lock.
+type AtomicMFARecoveryRepository interface {
+	ConsumeRecoveryCodeAndElevateOrRecordFailure(
+		ctx context.Context,
+		userID, familyID uuid.UUID,
+		codeHash, method string,
+		expiresAt time.Time,
+		maxAttempts int,
+		lockDuration time.Duration,
+		auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
+	) (consumed bool, lockedUntil *time.Time, err error)
+}
+
 // MFAElevationLookup is an optional extension of UserLookup for authoritative DB checks in middleware.
 type MFAElevationLookup interface {
 	IsFamilyMFAElevated(ctx context.Context, userID, familyID uuid.UUID) (bool, error)
@@ -364,6 +378,31 @@ func (s *Service) VerifyRecoveryCodeAndElevate(ctx context.Context, user *domain
 		return "", ErrAtomicAuditUnavailable
 	}
 	ev := s.mfaSuccessAuditEvent(user, familyID, "auth.mfa.recovery")
+	if atomicRecRepo, ok := s.mfaRepo.(AtomicMFARecoveryRepository); ok {
+		consumed, lockedUntil, err := atomicRecRepo.ConsumeRecoveryCodeAndElevateOrRecordFailure(
+			ctx,
+			user.ID,
+			*familyID,
+			HashRecoveryCode(recoveryCode),
+			mfaElevationMethodCode,
+			time.Now().UTC().Add(RefreshTokenTTL),
+			mfaMaxFailedAttempts,
+			mfaLockDuration,
+			func(txCtx context.Context, tx pgx.Tx) (func(), error) {
+				return s.atomicAudit.RecordInTx(txCtx, tx, ev)
+			},
+		)
+		if err != nil {
+			return "", fmt.Errorf("consume recovery code: %w", err)
+		}
+		if !consumed {
+			if lockedUntil != nil && lockedUntil.After(time.Now().UTC()) {
+				return "", ErrMFALocked
+			}
+			return "", ErrMFACodeInvalid
+		}
+		return IssuePrivilegedAccessToken(s.jwtSecret, user, familyID)
+	}
 	consumed, err := atomicRepo.ConsumeRecoveryCodeAndElevate(
 		ctx,
 		user.ID,

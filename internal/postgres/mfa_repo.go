@@ -412,6 +412,109 @@ func (r *MFARepo) ConsumeRecoveryCodeAndElevate(
 	return consumed, nil
 }
 
+// ConsumeRecoveryCodeAndElevateOrRecordFailure atomically checks lockout under FOR UPDATE
+// on user_mfa_totp, consumes a single-use recovery code and elevates the session family on
+// match, or increments failed_attempts (applying lockout at maxAttempts) inside the same
+// transaction on mismatch. This prevents concurrent invalid guesses from passing the lockout
+// check before earlier failures are recorded.
+func (r *MFARepo) ConsumeRecoveryCodeAndElevateOrRecordFailure(
+	ctx context.Context,
+	userID, familyID uuid.UUID,
+	codeHash string,
+	method string,
+	expiresAt time.Time,
+	maxAttempts int,
+	lockDuration time.Duration,
+	auditTxFn func(ctx context.Context, tx pgx.Tx) (func(), error),
+) (bool, *time.Time, error) {
+	if auditTxFn == nil {
+		return false, nil, fmt.Errorf("mfa: atomic audit hook is required")
+	}
+	var consumed bool
+	var lockedUntilOut *time.Time
+	err := WithinTx(mfaCtx(ctx, userID), r.pool, func(tx pgx.Tx) error {
+		var lockedUntil *time.Time
+		var enabled bool
+		if err := tx.QueryRow(ctx, `
+			SELECT enabled, locked_until
+			FROM user_mfa_totp
+			WHERE user_id = $1
+			FOR UPDATE
+		`, userID).Scan(&enabled, &lockedUntil); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				consumed = false
+				return nil
+			}
+			return err
+		}
+		if !enabled {
+			consumed = false
+			return nil
+		}
+		if lockedUntil != nil && lockedUntil.After(time.Now().UTC()) {
+			consumed = false
+			lockedUntilOut = lockedUntil
+			return nil
+		}
+		tag, err := tx.Exec(ctx, `
+			UPDATE user_mfa_recovery_codes
+			SET used_at = NOW()
+			WHERE user_id = $1
+			  AND code_hash = $2
+			  AND used_at IS NULL
+		`, userID, codeHash)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			if err := tx.QueryRow(ctx, `
+				UPDATE user_mfa_totp
+				SET failed_attempts = CASE
+				        WHEN locked_until IS NOT NULL AND locked_until <= NOW() THEN 1
+				        ELSE failed_attempts + 1
+				    END,
+				    locked_until = CASE
+				        WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= NOW() THEN 1 ELSE failed_attempts + 1 END) >= $2
+				        THEN NOW() + ($3 * INTERVAL '1 second')
+				        ELSE locked_until
+				    END,
+				    updated_at = NOW()
+				WHERE user_id = $1
+				RETURNING locked_until
+			`, userID, maxAttempts, int64(lockDuration.Seconds())).Scan(&lockedUntilOut); err != nil {
+				return err
+			}
+			consumed = false
+			return nil
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE user_mfa_totp
+			SET failed_attempts = 0,
+			    locked_until = NULL,
+			    updated_at = NOW()
+			WHERE user_id = $1
+		`, userID); err != nil {
+			return err
+		}
+		if err := elevateSessionFamilyTx(ctx, tx, userID, familyID, method, expiresAt); err != nil {
+			return fmt.Errorf("elevate session family: %w", err)
+		}
+		onCommit, aerr := auditTxFn(ctx, tx)
+		if aerr != nil {
+			return aerr
+		}
+		if !AddPostCommit(ctx, tx, onCommit) {
+			return fmt.Errorf("mfa: cannot defer post-commit callback without PostCommitQueue")
+		}
+		consumed = true
+		return nil
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	return consumed, lockedUntilOut, nil
+}
+
 // IsFamilyMFAElevated returns true if familyID has an active, non-expired MFA elevation for userID.
 func (r *MFARepo) IsFamilyMFAElevated(ctx context.Context, userID, familyID uuid.UUID) (bool, error) {
 	var elevated bool

@@ -324,6 +324,8 @@ func TestCashfreeWebhook_LiveRLS_SuccessRefundAndBlankOptionalIDs(t *testing.T) 
 		Pool:               maintPool,
 		GatewayPaymentRepo: maintPayRepo,
 		IntentStore:        maintIntentRepo,
+		LedgerOutboxRepo:   postgres.NewLedgerOutboxRepo(maintPool),
+		FinanceEnabled:     true,
 		Payments:           paySvc,
 	})
 
@@ -356,6 +358,47 @@ func TestCashfreeWebhook_LiveRLS_SuccessRefundAndBlankOptionalIDs(t *testing.T) 
 	updatedIntent, err := maintIntentRepo.GetByOrderID(ctx, orderID)
 	if err != nil || updatedIntent.Status != domain.IntentPaid {
 		t.Fatalf("expected intent to be paid via WebhookIntentLookup under RLS, got status=%v err=%v", updatedIntent, err)
+	}
+
+	// PAY-01 assertions: webhook event must be classified as 'processed' (not 'unmatched'),
+	// replay must not create a second payment, and ledger_outbox_events must have exactly 1 row.
+	var processingStatus string
+	if err := maintPool.QueryRow(ctx, `
+		SELECT processing_status FROM webhook_events
+		WHERE provider = 'cashfree' AND payload::text LIKE '%' || $1 || '%'
+		ORDER BY received_at DESC LIMIT 1`, cfPayID).Scan(&processingStatus); err != nil {
+		t.Fatalf("load webhook_events row for %s: %v", cfPayID, err)
+	}
+	if processingStatus != "processed" {
+		t.Fatalf("PAY-01 regression: expected webhook processing_status='processed', got %q", processingStatus)
+	}
+
+	// Replay identical PAYMENT_SUCCESS_WEBHOOK with a fresh timestamp.
+	tsReplay := fmt.Sprintf("%d", time.Now().Unix())
+	reqReplay := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree", bytes.NewBufferString(payBody))
+	reqReplay.Header.Set("x-webhook-timestamp", tsReplay)
+	reqReplay.Header.Set("x-webhook-signature", sign(whSecret, tsReplay+payBody))
+	wReplay := httptest.NewRecorder()
+	router.ServeHTTP(wReplay, reqReplay)
+	if wReplay.Code != http.StatusOK {
+		t.Fatalf("replay payment webhook status=%d body=%s", wReplay.Code, wReplay.Body.String())
+	}
+
+	var paymentCount int
+	var paymentID uuid.UUID
+	if err := maintPool.QueryRow(ctx, `SELECT COUNT(*), MIN(id) FROM payments WHERE cf_payment_id = $1`, cfPayID).Scan(&paymentCount, &paymentID); err != nil {
+		t.Fatalf("count payments for %s: %v", cfPayID, err)
+	}
+	if paymentCount != 1 {
+		t.Fatalf("expected exactly 1 payment after webhook replay, got %d", paymentCount)
+	}
+
+	var outboxCount int
+	if err := maintPool.QueryRow(ctx, `SELECT COUNT(*) FROM ledger_outbox_events WHERE event_type = 'payment_mirror' AND source_id = $1`, paymentID).Scan(&outboxCount); err != nil {
+		t.Fatalf("count ledger_outbox_events for payment %s: %v", paymentID, err)
+	}
+	if outboxCount != 1 {
+		t.Fatalf("expected exactly 1 ledger outbox event for payment %s, got %d", paymentID, outboxCount)
 	}
 
 	// 2. Two distinct REFUND_STATUS_WEBHOOK events with missing optional refund_id.
