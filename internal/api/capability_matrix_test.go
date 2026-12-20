@@ -196,7 +196,7 @@ func newManagerCapTestRouter(f *matrixFixture, caps ManagerCapabilityStore) *gin
 		PropertyStore:   propertyStore,
 		UserStore:       userStore,
 		AuthTenantRepo:  matrixTenantRepo{tenantID: f.tenantID, propertyID: f.propA},
-		AuthUserRepo:    userStore,
+		AuthUserRepo:    &elevatedManagerSessionStore{SessionStore: userStore, elevated: map[uuid.UUID]bool{f.managerFam: true}},
 		KYCSvc:          verifiedKYCSvc(),
 		CapabilityStore: caps,
 	})

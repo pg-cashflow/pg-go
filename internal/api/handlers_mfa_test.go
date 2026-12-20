@@ -430,7 +430,9 @@ func TestPrivilegedTOTP_Enforcement_ReplayProtection_Recovery_And_Lockout(t *tes
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
 
-	// 1. Pre-MFA tokens for owner, manager, platform_ops are blocked from privileged & shared routes.
+	// 1. Pre-MFA tokens for globally privileged roles (owner, platform_ops) are blocked.
+	// Per A2-04 (internal/auth/jwt.go:50-55), managers are excluded from global MFA and
+	// instead require route-level step-up elevation on sensitive capabilities.
 	preOwnerTok, err := auth.IssueRestrictedPreMFAAccessToken(secret, users.users[ownerID], &famOwner)
 	if err != nil {
 		t.Fatalf("issue pre-MFA owner token: %v", err)
@@ -439,20 +441,21 @@ func TestPrivilegedTOTP_Enforcement_ReplayProtection_Recovery_And_Lockout(t *tes
 	preOpsTok, _ := auth.IssueRestrictedPreMFAAccessToken(secret, users.users[opsID], &famOps)
 
 	for _, tc := range []struct {
-		path string
-		tok  string
+		path     string
+		tok      string
+		wantCode int
 	}{
-		{"/api/owner/ping", preOwnerTok},
-		{"/api/manager/ping", preMgrTok},
-		{"/api/platform/ping", preOpsTok},
-		{"/api/search", preOwnerTok},
+		{"/api/owner/ping", preOwnerTok, http.StatusForbidden},
+		{"/api/manager/ping", preMgrTok, http.StatusOK},
+		{"/api/platform/ping", preOpsTok, http.StatusForbidden},
+		{"/api/search", preOwnerTok, http.StatusForbidden},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
 		req.Header.Set("Authorization", "Bearer "+tc.tok)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("expected 403 for pre-MFA token on %s, got %d (%s)", tc.path, w.Code, w.Body.String())
+		if w.Code != tc.wantCode {
+			t.Fatalf("expected %d for pre-MFA token on %s, got %d (%s)", tc.wantCode, tc.path, w.Code, w.Body.String())
 		}
 	}
 

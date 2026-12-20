@@ -198,8 +198,7 @@ func TestLivePayoutsAndDeparturesHTTPFlow(t *testing.T) {
 		owner.GET("/payouts/payees", h.OwnerListPayees)
 		owner.GET("/payouts/items/unbatched", h.OwnerListUnbatchedPayoutItems)
 		owner.POST("/payouts/batches", h.OwnerCreatePayoutBatch)
-		owner.POST("/payouts/batches/:id/approve", h.OwnerApprovePayoutBatch)
-		owner.POST("/payouts/batches/:id/approve/request-otp", h.OwnerRequestPayoutBatchOTP)
+		// Obsolete owner approval routes removed under amended ADR-009 (PAYOUT-02).
 		owner.GET("/payouts/batches/:id/export", h.OwnerExportPayoutBatch)
 	}
 
@@ -696,14 +695,14 @@ func TestLivePayoutsAndDeparturesHTTPFlow(t *testing.T) {
 
 		// 2. Second owner (owner2ID) approves -> must succeed 200 OK
 		owner2Router := gin.New()
-		owner2Group := owner2Router.Group("/owner", func(c *gin.Context) {
+		owner2Router.Use(func(c *gin.Context) {
 			c.Set(auth.ContextClaimsKey, &auth.Claims{
 				UserID:     owner2ID,
 				PropertyID: &propID,
 				Role:       domain.RoleOwner,
 			})
 		})
-		owner2Group.POST("/payouts/batches/:id/approve", h.OwnerApprovePayoutBatch)
+		// Obsolete owner approval route removed under amended ADR-009 (PAYOUT-02).
 
 		w = httptest.NewRecorder()
 		req, _ = http.NewRequest(http.MethodPost, fmt.Sprintf("/owner/payouts/batches/%s/approve", dualBatchID), strings.NewReader(approvePayload))
@@ -1267,7 +1266,7 @@ func TestPayoutAutoDispatchOnApproval(t *testing.T) {
 		})
 	})
 	ownerGroup.POST("/payouts/batches", h.OwnerCreatePayoutBatch)
-	ownerGroup.POST("/payouts/batches/:id/approve", h.OwnerApprovePayoutBatch)
+	// Obsolete owner approval route removed under amended ADR-009 (PAYOUT-02).
 	ownerGroup.POST("/payouts/batches/:id/dispatch", h.OwnerDispatchPayoutBatch)
 
 	// Subtest 1: With PayoutAutoDispatch DISABLED (default in PropertySettings),

@@ -114,8 +114,6 @@ func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 		"POST /api/owner/payouts/payees/:id/verify":                          true,
 		"POST /api/owner/payouts/payees/:id/verify-provider":                 true,
 		"GET /api/owner/payouts/batches/:id":                                 true,
-		"POST /api/owner/payouts/batches/:id/approve":                        true,
-		"POST /api/owner/payouts/batches/:id/approve/request-otp":            true,
 		"GET /api/owner/payouts/batches/:id/export":                          true,
 		"POST /api/owner/payouts/batches/:id/dispatch":                       true,
 		"GET /api/owner/settlements/:id":                                     true,

@@ -170,7 +170,6 @@ func (stubPayoutSettingsAllow) GetByPropertyID(context.Context, uuid.UUID) (*dom
 func TestPlatformPayoutBatchMakerChecker_RegressionSuite(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	propID := uuid.New()
-	ownerID := uuid.New()
 	makerID := uuid.New()
 	checkerID := uuid.New()
 	batchID := uuid.New()
@@ -212,10 +211,6 @@ func TestPlatformPayoutBatchMakerChecker_RegressionSuite(t *testing.T) {
 		c.Next()
 	}, h.PlatformApprovePayoutBatchApprovalCase)
 	r.POST("/platform/payouts/approval-cases/:id/reject", makeCtx(checkerID, domain.RolePlatformOps), h.PlatformRejectPayoutBatchApprovalCase)
-	r.POST("/owner/payouts/batches/:id/approve", makeCtx(ownerID, domain.RoleOwner), func(c *gin.Context) {
-		// Bypass property settings lookup by checking handler's direct ADR-009 rejection guard
-		h.OwnerApprovePayoutBatch(c)
-	})
 
 	// 1. Maker creates approval case with missing evidence -> 400
 	wMissing := httptest.NewRecorder()

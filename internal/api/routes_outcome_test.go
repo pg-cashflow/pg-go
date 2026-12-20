@@ -169,7 +169,8 @@ func TestUnreferencedRoutesOutcome(t *testing.T) {
 	}
 
 	ownerToken, _ := issueTestToken(jwtSecret, ownerUser)
-	managerToken, _ := issueTestToken(jwtSecret, managerUser)
+	mgrFam := uuid.New()
+	managerToken, _ := issueTestToken(jwtSecret, managerUser, &mgrFam)
 	tenantToken, _ := issueTestToken(jwtSecret, tenantUser)
 	pendingTenantToken, _ := issueTestToken(jwtSecret, pendingTenantUser)
 
@@ -208,7 +209,7 @@ func TestUnreferencedRoutesOutcome(t *testing.T) {
 		DueStore:          dueStore,
 		PaymentStore:      &isolationPaymentStore{},
 		AuthTenantRepo:    tStore,
-		AuthUserRepo:      uStore,
+		AuthUserRepo:      &elevatedManagerSessionStore{SessionStore: uStore, elevated: map[uuid.UUID]bool{mgrFam: true}},
 		Billing:           outcomeBillingStub{},
 		Tenants:           outcomeTenantStub{},
 		KYCSvc:            outcomeKYCStub{},

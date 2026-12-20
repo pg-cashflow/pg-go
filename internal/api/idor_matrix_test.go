@@ -66,10 +66,18 @@ func TestIDORMatrix_CrossPropertyAndCrossTenant(t *testing.T) {
 		}
 		return tok
 	}
+	mgrAFam := uuid.MustParse("aaaa0002-1111-0000-0000-000000000002")
+	mgrBFam := uuid.MustParse("bbbb0002-1111-0000-0000-000000000002")
 	tokOwnerA := issue(ownerA)
 	tokOwnerB := issue(ownerB)
-	tokMgrA := issue(mgrA)
-	tokMgrB := issue(mgrB)
+	tokMgrA, err := issueTestToken(jwtSecret, mgrA, &mgrAFam)
+	if err != nil {
+		t.Fatalf("issue manager A token: %v", err)
+	}
+	tokMgrB, err := issueTestToken(jwtSecret, mgrB, &mgrBFam)
+	if err != nil {
+		t.Fatalf("issue manager B token: %v", err)
+	}
 	tokTenantA1 := issue(userA1)
 	tokTenantA2 := issue(userA2)
 	tokTenantB := issue(userB)
@@ -143,10 +151,15 @@ func TestIDORMatrix_CrossPropertyAndCrossTenant(t *testing.T) {
 		},
 	}
 
+	authRepo := &elevatedManagerSessionStore{
+		SessionStore: userStore,
+		elevated:     map[uuid.UUID]bool{mgrAFam: true, mgrBFam: true},
+	}
+
 	router := NewRouter(Deps{
 		JWTSecret:       jwtSecret,
 		PropertyStore:   propStore,
-		AuthUserRepo:    userStore,
+		AuthUserRepo:    authRepo,
 		AuthTenantRepo:  tenantStore,
 		UserStore:       userStore,
 		TenantStore:     tenantStore,

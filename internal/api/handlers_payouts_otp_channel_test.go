@@ -3,7 +3,6 @@ package api
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -98,112 +97,39 @@ func (s *stubPayoutUserStore) Create(context.Context, *domain.User) error       
 func (s *stubPayoutUserStore) SetPropertyID(context.Context, uuid.UUID, uuid.UUID) error { return nil }
 func (s *stubPayoutUserStore) IncrementTokenVersion(context.Context, uuid.UUID) error    { return nil }
 
-func TestOwnerRequestPayoutBatchOTP_ChannelAwareAndMasked(t *testing.T) {
+func TestOwnerPayoutBatchApprovalRoutesRemoved(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	secret := "test-secret-key-with-sufficient-length-32"
 	pid := uuid.New()
 	uid := uuid.New()
 	batchID := uuid.New()
-
-	testUser := &domain.User{
-		ID:         uid,
-		Phone:      "+919876543210",
-		Email:      "owner@pgcashflow.com",
-		Role:       domain.RoleOwner,
-		PropertyID: &pid,
+	owner := &domain.User{ID: uid, Role: domain.RoleOwner, PropertyID: &pid, Phone: "+919876543210", TokenVersion: 1}
+	tok, err := issueTestToken(secret, owner)
+	if err != nil {
+		t.Fatalf("issue owner token: %v", err)
 	}
-
-	testBatch := &domain.PayoutBatch{
-		ID:         batchID,
-		PropertyID: pid,
-		Status:     domain.BatchDraft,
+	userStore := &scopeTestUserStore{users: map[uuid.UUID]*domain.User{uid: owner}}
+	propStore := &scopeTestPropertyStore{
+		props:  map[uuid.UUID]*domain.Property{pid: {ID: pid, OwnerPhone: owner.Phone}},
+		owners: map[uuid.UUID]map[uuid.UUID]bool{pid: {uid: true}},
 	}
-
-	cases := []struct {
-		name            string
-		authChannel     string
-		authDest        string
-		authErr         error
-		wantStatus      int
-		wantMessage     string
-		wantChannel     string
-		wantDestination string
-	}{
-		{
-			name:            "Email delivery returns masked email and dynamic message",
-			authChannel:     "email",
-			authDest:        "o***r@pgcashflow.com",
-			wantStatus:      http.StatusOK,
-			wantMessage:     "payout approval code sent via email",
-			wantChannel:     "email",
-			wantDestination: "o***r@pgcashflow.com",
-		},
-		{
-			name:            "SMS delivery returns masked phone and dynamic message",
-			authChannel:     "sms",
-			authDest:        "+919876543210",
-			wantStatus:      http.StatusOK,
-			wantMessage:     "payout approval code sent via sms",
-			wantChannel:     "sms",
-			wantDestination: "*********3210",
-		},
-		{
-			name:        "No delivery channel returns 422 Unprocessable Entity",
-			authErr:     auth.ErrNoDeliveryChannel,
-			wantStatus:  http.StatusUnprocessableEntity,
-			wantMessage: "no delivery channel available for payout approval",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			authStub := &stubPayoutAuthService{
-				channel:     tc.authChannel,
-				destination: tc.authDest,
-				err:         tc.authErr,
-			}
-			userStore := &stubPayoutUserStore{user: testUser}
-			payoutRepo := &stubPayoutBatchRepo{batch: testBatch}
-
-			h := &Handlers{
-				Deps: Deps{
-					Auth:            authStub,
-					UserStore:       userStore,
-					PayoutBatchRepo: payoutRepo,
-				},
-			}
-
-			router := gin.New()
-			router.POST("/owner/payouts/batches/:id/approve/request-otp", func(c *gin.Context) {
-				c.Set(auth.ContextClaimsKey, &auth.Claims{
-					UserID:     uid,
-					PropertyID: &pid,
-					Role:       domain.RoleOwner,
-				})
-				c.Next()
-			}, h.OwnerRequestPayoutBatchOTP)
-
-			w := httptest.NewRecorder()
-			req, _ := http.NewRequest(http.MethodPost, "/owner/payouts/batches/"+batchID.String()+"/approve/request-otp", bytes.NewReader([]byte("{}")))
-			router.ServeHTTP(w, req)
-
-			if w.Code != tc.wantStatus {
-				t.Fatalf("expected status %d, got %d body=%s", tc.wantStatus, w.Code, w.Body.String())
-			}
-
-			var resp map[string]any
-			_ = json.Unmarshal(w.Body.Bytes(), &resp)
-
-			if tc.wantStatus == http.StatusOK {
-				if resp["message"] != tc.wantMessage {
-					t.Errorf("expected message %q, got %q", tc.wantMessage, resp["message"])
-				}
-				if resp["channel"] != tc.wantChannel {
-					t.Errorf("expected channel %q, got %q", tc.wantChannel, resp["channel"])
-				}
-				if resp["destination"] != tc.wantDestination {
-					t.Errorf("expected destination %q, got %q", tc.wantDestination, resp["destination"])
-				}
-			}
-		})
+	router := NewRouter(Deps{
+		JWTSecret:     secret,
+		PropertyStore: propStore,
+		UserStore:     userStore,
+		AuthUserRepo:  userStore,
+	})
+	for _, path := range []string{
+		"/api/owner/payouts/batches/" + batchID.String() + "/approve",
+		"/api/owner/payouts/batches/" + batchID.String() + "/approve/request-otp",
+	} {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte("{}")))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for removed route %s (PAYOUT-02), got %d body=%s", path, w.Code, w.Body.String())
+		}
 	}
 }

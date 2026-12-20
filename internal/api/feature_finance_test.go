@@ -59,11 +59,31 @@ func newFinanceFixture(t *testing.T) *financeFixture {
 	pa, pb := f.propA, f.propB
 	ownerAID := uuid.New()
 	ownerBID := uuid.New()
-	f.ownerA = issue(&domain.User{ID: ownerAID, Role: domain.RoleOwner, PropertyID: &pa})
-	f.managerA = issue(&domain.User{ID: uuid.New(), Role: domain.RoleManager, PropertyID: &pa})
-	f.ownerB = issue(&domain.User{ID: ownerBID, Role: domain.RoleOwner, PropertyID: &pb})
+	mgrAID := uuid.New()
+	mgrAFam := uuid.New()
+	ownerAUser := &domain.User{ID: ownerAID, Role: domain.RoleOwner, PropertyID: &pa, TokenVersion: 1}
+	mgrAUser := &domain.User{ID: mgrAID, Role: domain.RoleManager, PropertyID: &pa, TokenVersion: 1}
+	ownerBUser := &domain.User{ID: ownerBID, Role: domain.RoleOwner, PropertyID: &pb, TokenVersion: 1}
+	f.ownerA = issue(ownerAUser)
+	var err error
+	f.managerA, err = issueTestToken(f.secret, mgrAUser, &mgrAFam)
+	if err != nil {
+		t.Fatalf("issue manager token: %v", err)
+	}
+	f.ownerB = issue(ownerBUser)
+	userStore := &scopeTestUserStore{users: map[uuid.UUID]*domain.User{
+		ownerAID: ownerAUser,
+		mgrAID:   mgrAUser,
+		ownerBID: ownerBUser,
+	}}
+	authRepo := &elevatedManagerSessionStore{
+		SessionStore: userStore,
+		elevated:     map[uuid.UUID]bool{mgrAFam: true},
+	}
 	f.router = NewRouter(Deps{
 		JWTSecret:       f.secret,
+		AuthUserRepo:    authRepo,
+		UserStore:       userStore,
 		Finance:         finance.NewService(f.store, nil),
 		FinanceEnabled:  true,
 		Payments:        tieOutPayments{},

@@ -178,8 +178,8 @@ func registerOwnerRoutes(owner, ownerAuth *gin.RouterGroup, h *Handlers) {
 	owner.GET("/payouts/batches", h.OwnerListPayoutBatches)
 	owner.GET("/payouts/batches/:id", h.OwnerGetPayoutBatch)
 	ownerAuth.POST("/payouts/batches", h.OwnerCreatePayoutBatch)
-	ownerAuth.POST("/payouts/batches/:id/approve", h.OwnerApprovePayoutBatch)
-	ownerAuth.POST("/payouts/batches/:id/approve/request-otp", h.UserOrIPRateLimit(3.0/60, 3), h.OwnerRequestPayoutBatchOTP)
+	// Obsolete owner approval routes removed under amended ADR-009 (PAYOUT-02):
+	// payout batch release requires independent platform_ops maker-checker approval.
 	ownerAuth.GET("/payouts/batches/:id/export", h.OwnerExportPayoutBatch)
 	ownerAuth.POST("/payouts/batches/:id/dispatch", h.OwnerDispatchPayoutBatch)
 

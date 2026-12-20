@@ -248,8 +248,6 @@ func TestIDORMatrix_AllRemainingParameterizedRoutes(t *testing.T) {
 		{http.MethodPost, "/api/owner/payouts/payees/" + foreignID + "/verify", `{}`},
 		{http.MethodPost, "/api/owner/payouts/payees/" + foreignID + "/verify-provider", `{}`},
 		{http.MethodGet, "/api/owner/payouts/batches/" + foreignID, ""},
-		{http.MethodPost, "/api/owner/payouts/batches/" + foreignID + "/approve", `{}`},
-		{http.MethodPost, "/api/owner/payouts/batches/" + foreignID + "/approve/request-otp", `{}`},
 		{http.MethodGet, "/api/owner/payouts/batches/" + foreignID + "/export", ""},
 		{http.MethodPost, "/api/owner/payouts/batches/" + foreignID + "/dispatch", `{}`},
 		{http.MethodGet, "/api/owner/settlements/" + foreignID, ""},

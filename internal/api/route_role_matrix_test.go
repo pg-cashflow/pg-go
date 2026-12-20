@@ -130,6 +130,7 @@ type matrixFixture struct {
 	propB           uuid.UUID // belongs to someone else
 	ownerUser       *domain.User
 	managerUser     *domain.User
+	managerFam      uuid.UUID
 	tenantUser      *domain.User
 	pendingUser     *domain.User
 	platformOpsUser *domain.User
@@ -152,6 +153,8 @@ func newMatrixFixture(t *testing.T) *matrixFixture {
 	f.pendingUser = &domain.User{ID: uuid.New(), Role: domain.RoleTenant, Phone: "+919000000104", PropertyID: &propA}
 	f.platformOpsUser = &domain.User{ID: uuid.New(), Role: domain.RolePlatformOps, Phone: "+919000000105"}
 	f.tokens = map[matrixCaller]string{}
+	mgrFam := uuid.New()
+	f.managerFam = mgrFam
 	for caller, u := range map[matrixCaller]*domain.User{
 		callerOwner:       f.ownerUser,
 		callerManager:     f.managerUser,
@@ -163,6 +166,8 @@ func newMatrixFixture(t *testing.T) *matrixFixture {
 		var err error
 		if auth.IsPrivilegedRole(u.Role) {
 			tok, err = auth.IssuePrivilegedAccessToken(f.secret, u, nil)
+		} else if caller == callerManager {
+			tok, err = auth.IssueAccessTokenWithFamily(f.secret, u, &mgrFam)
 		} else {
 			tok, err = auth.IssueToken(f.secret, u)
 		}
@@ -199,7 +204,7 @@ func (f *matrixFixture) newRouter() *gin.Engine {
 		PropertyStore:   propertyStore,
 		UserStore:       userStore,
 		AuthTenantRepo:  matrixTenantRepo{tenantID: f.tenantID, propertyID: f.propA},
-		AuthUserRepo:    userStore,
+		AuthUserRepo:    &elevatedManagerSessionStore{SessionStore: userStore, elevated: map[uuid.UUID]bool{f.managerFam: true}},
 		KYCSvc:          verifiedKYCSvc(),
 		CapabilityStore: &stubCapabilityStore{allActive: true},
 	})

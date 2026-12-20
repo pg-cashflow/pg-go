@@ -36,10 +36,13 @@ import (
 // XML file link are never read, so they cannot be stored or logged by mistake.
 //
 // Contract Verification Gate (KYC-01):
-// Public Cashfree Secure ID overview docs do not publish the exact /digilocker
-// request/response schemas used below. These shapes are preserved from the existing
-// integration and covered by mocked contract tests; live Cashfree sandbox verification
-// against the authoritative merchant guide is a mandatory pre-deployment gate.
+// Cashfree publishes official Secure ID DigiLocker API schemas for
+// Create DigiLocker URL (POST /digilocker) and Verify DigiLocker Account
+// (POST /digilocker/verify-account) at:
+//   - https://www.cashfree.com/docs/api-reference/vrs/v2/digilocker/create-digilocker-url
+//   - https://www.cashfree.com/docs/api-reference/vrs/v2/digilocker/verify-digilocker-account
+// These request/response shapes are covered by mocked contract tests; live Cashfree
+// sandbox verification against the merchant account remains a pre-deployment gate.
 
 const maxDigiLockerResponseBytes = 1 << 20 // 1 MiB
 
