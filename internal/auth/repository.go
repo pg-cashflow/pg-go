@@ -34,8 +34,8 @@ type SessionStore interface {
 }
 
 // ValidateAuthDependencies verifies that a production SessionStore implements
-// the mandatory SessionFamilyChecker and MFAElevationLookup extensions before
-// starting the HTTP server (returns an error instead of panicking).
+// the mandatory SessionFamilyChecker, MFAElevationLookup, and MFAFreshElevationLookup
+// extensions before starting the HTTP server (returns an error instead of panicking).
 func ValidateAuthDependencies(store SessionStore) error {
 	if store == nil {
 		return errors.New("auth: missing SessionStore")
@@ -46,15 +46,19 @@ func ValidateAuthDependencies(store SessionStore) error {
 	if _, ok := store.(MFAElevationLookup); !ok {
 		return errors.New("auth: SessionStore missing MFAElevationLookup")
 	}
+	if _, ok := store.(MFAFreshElevationLookup); !ok {
+		return errors.New("auth: SessionStore missing MFAFreshElevationLookup")
+	}
 	return nil
 }
 
 // Compile-time assertions that production AuthIdentityRepo satisfies all
 // mandatory session-revocation and MFA-elevation contracts.
 var (
-	_ SessionStore         = (*postgres.AuthIdentityRepo)(nil)
-	_ SessionFamilyChecker = (*postgres.AuthIdentityRepo)(nil)
-	_ MFAElevationLookup   = (*postgres.AuthIdentityRepo)(nil)
+	_ SessionStore            = (*postgres.AuthIdentityRepo)(nil)
+	_ SessionFamilyChecker    = (*postgres.AuthIdentityRepo)(nil)
+	_ MFAElevationLookup      = (*postgres.AuthIdentityRepo)(nil)
+	_ MFAFreshElevationLookup = (*postgres.AuthIdentityRepo)(nil)
 )
 
 // UserRepository is the subset of postgres.UserRepo used by auth.

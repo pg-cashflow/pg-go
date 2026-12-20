@@ -1020,7 +1020,23 @@ func (h *Handlers) OwnerRequestPayoutBatchOTP(c *gin.Context) {
 }
 
 // OwnerApprovePayoutBatch handles POST /owner/payouts/batches/:id/approve.
+// Under the amended ADR-009 policy, property owners cannot directly approve or release
+// payout batches. Release requires independent Platform Operations two-person
+// maker-checker approval.
 func (h *Handlers) OwnerApprovePayoutBatch(c *gin.Context) {
+	pid, ok := propertyIDFromClaims(c)
+	if !ok {
+		return
+	}
+	if !h.requirePropertyActiveModule(c, pid, "payouts") {
+		return
+	}
+	apierr.Abort(c, http.StatusForbidden, "owners cannot directly approve or release payout batches; platform_ops maker-checker approval is required", apierr.CodeAuthForbidden)
+	return
+}
+
+// legacyOwnerApprovePayoutBatchBody retained only for reference during migration.
+func (h *Handlers) _unusedOwnerApprovePayoutBatchLegacy(c *gin.Context) {
 	pid, ok := propertyIDFromClaims(c)
 	if !ok {
 		return
@@ -1377,6 +1393,20 @@ func (h *Handlers) OwnerDispatchPayoutBatch(c *gin.Context) {
 
 	if batch.Status != domain.BatchApproved {
 		respondErr(c, clientErr(http.StatusConflict, fmt.Sprintf("payout batch is in status '%s'; only approved batches can be dispatched", batch.Status)))
+		return
+	}
+	approvalStore, ok := h.getPayoutPlatformStore().(PayoutBatchApprovalStore)
+	if !ok || approvalStore == nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "payout batch approval store unavailable", apierr.Code("service.unavailable"))
+		return
+	}
+	approved, err := approvalStore.HasApprovedBatchApprovalCase(c.Request.Context(), batchID)
+	if err != nil {
+		respondErr(c, err)
+		return
+	}
+	if !approved {
+		apierr.Abort(c, http.StatusForbidden, "dispatch requires an independently approved platform_ops batch approval case", apierr.CodeAuthForbidden)
 		return
 	}
 

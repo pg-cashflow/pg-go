@@ -473,3 +473,197 @@ func (h *Handlers) PlatformRejectPayoutReconciliationCase(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{"case": reconCase})
 }
+
+func (h *Handlers) getPayoutBatchApprovalStore() PayoutBatchApprovalStore {
+	if s, ok := h.getPayoutPlatformStore().(PayoutBatchApprovalStore); ok && s != nil {
+		return s
+	}
+	return nil
+}
+
+type createBatchApprovalCaseReq struct {
+	Notes        string `json:"notes" binding:"required"`
+	EvidenceRef  string `json:"evidence_ref" binding:"required"`
+	EvidenceHash string `json:"evidence_hash" binding:"required"`
+}
+
+// PlatformCreatePayoutBatchApprovalCase handles POST /api/platform/payouts/batches/:id/approval-cases.
+func (h *Handlers) PlatformCreatePayoutBatchApprovalCase(c *gin.Context) {
+	makerID, ok := userIDFromClaims(c)
+	if !ok {
+		return
+	}
+	batchID, ok := ParseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var req createBatchApprovalCaseReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		apierr.Abort(c, http.StatusBadRequest, "notes, evidence_ref, and evidence_hash are required", apierr.Code("validation.invalidRequest"))
+		return
+	}
+	store := h.getPayoutBatchApprovalStore()
+	if store == nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "payout batch approval store unavailable", apierr.Code("service.unavailable"))
+		return
+	}
+	approvalCase, err := store.CreatePayoutBatchApprovalCase(c.Request.Context(), domain.CreatePayoutBatchApprovalCaseParams{
+		PayoutBatchID: batchID,
+		MakerID:       makerID,
+		Notes:         strings.TrimSpace(req.Notes),
+		EvidenceRef:   strings.TrimSpace(req.EvidenceRef),
+		EvidenceHash:  strings.TrimSpace(req.EvidenceHash),
+	})
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "payout batch not found"})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusCreated, gin.H{"case": approvalCase})
+}
+
+// PlatformListPayoutBatchApprovalCases handles GET /api/platform/payouts/approval-cases.
+func (h *Handlers) PlatformListPayoutBatchApprovalCases(c *gin.Context) {
+	limit := 50
+	offset := 0
+	if l := c.Query("limit"); l != "" {
+		if val, err := strconv.Atoi(l); err == nil && val > 0 {
+			limit = val
+		}
+	}
+	if o := c.Query("offset"); o != "" {
+		if val, err := strconv.Atoi(o); err == nil && val >= 0 {
+			offset = val
+		}
+	}
+	var statusPtr *domain.PayoutBatchApprovalCaseStatus
+	if st := strings.TrimSpace(c.Query("status")); st != "" {
+		s := domain.PayoutBatchApprovalCaseStatus(st)
+		statusPtr = &s
+	}
+	store := h.getPayoutBatchApprovalStore()
+	if store == nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "payout batch approval store unavailable", apierr.Code("service.unavailable"))
+		return
+	}
+	cases, err := store.ListPayoutBatchApprovalCases(c.Request.Context(), statusPtr, limit, offset)
+	if err != nil {
+		respondErr(c, err)
+		return
+	}
+	if cases == nil {
+		cases = []domain.PlatformPayoutBatchApprovalCase{}
+	}
+	c.JSON(http.StatusOK, gin.H{"cases": cases})
+}
+
+// PlatformGetPayoutBatchApprovalCase handles GET /api/platform/payouts/approval-cases/:id.
+func (h *Handlers) PlatformGetPayoutBatchApprovalCase(c *gin.Context) {
+	caseID, ok := ParseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	store := h.getPayoutBatchApprovalStore()
+	if store == nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "payout batch approval store unavailable", apierr.Code("service.unavailable"))
+		return
+	}
+	approvalCase, err := store.GetPayoutBatchApprovalCase(c.Request.Context(), caseID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "batch approval case not found"})
+			return
+		}
+		respondErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"case": approvalCase})
+}
+
+type approveBatchApprovalCaseReq struct {
+	Notes string `json:"notes"`
+}
+
+// PlatformApprovePayoutBatchApprovalCase handles POST /api/platform/payouts/approval-cases/:id/approve.
+func (h *Handlers) PlatformApprovePayoutBatchApprovalCase(c *gin.Context) {
+	checkerID, ok := userIDFromClaims(c)
+	if !ok {
+		return
+	}
+	caseID, ok := ParseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var req approveBatchApprovalCaseReq
+	_ = c.ShouldBindJSON(&req)
+	store := h.getPayoutBatchApprovalStore()
+	if store == nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "payout batch approval store unavailable", apierr.Code("service.unavailable"))
+		return
+	}
+	batch, err := store.ApprovePayoutBatchApprovalCase(c.Request.Context(), caseID, checkerID, strings.TrimSpace(req.Notes))
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "batch approval case not found"})
+			return
+		}
+		if strings.Contains(err.Error(), "maker cannot approve own") {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+		if strings.Contains(err.Error(), "snapshot tampered") || strings.Contains(err.Error(), "cannot approve") {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
+		respondErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"batch": batch})
+}
+
+type rejectBatchApprovalCaseReq struct {
+	RejectionReason string `json:"rejection_reason" binding:"required"`
+}
+
+// PlatformRejectPayoutBatchApprovalCase handles POST /api/platform/payouts/approval-cases/:id/reject.
+func (h *Handlers) PlatformRejectPayoutBatchApprovalCase(c *gin.Context) {
+	checkerID, ok := userIDFromClaims(c)
+	if !ok {
+		return
+	}
+	caseID, ok := ParseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var req rejectBatchApprovalCaseReq
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.RejectionReason) == "" {
+		apierr.Abort(c, http.StatusBadRequest, "rejection_reason is required", apierr.Code("validation.invalidRequest"))
+		return
+	}
+	store := h.getPayoutBatchApprovalStore()
+	if store == nil {
+		apierr.Abort(c, http.StatusServiceUnavailable, "payout batch approval store unavailable", apierr.Code("service.unavailable"))
+		return
+	}
+	approvalCase, err := store.RejectPayoutBatchApprovalCase(c.Request.Context(), caseID, checkerID, strings.TrimSpace(req.RejectionReason))
+	if err != nil {
+		if errors.Is(err, domain.ErrNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "batch approval case not found"})
+			return
+		}
+		if strings.Contains(err.Error(), "maker cannot reject own") {
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			return
+		}
+		if strings.Contains(err.Error(), "cannot reject") {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
+		respondErr(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"case": approvalCase})
+}

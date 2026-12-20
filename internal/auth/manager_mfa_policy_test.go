@@ -165,6 +165,12 @@ func TestManagerSensitiveMFA_TenCaseRegressionSuite(t *testing.T) {
 		t.Fatalf("case 7 (nil MFA repo): expected 503, got %d", code)
 	}
 
+	// 7b. Legacy-only repo implementing MFAElevationLookup without MFAFreshElevationLookup -> 503
+	rLegacyOnly := makeRouter(&stubManagerMFAUserLookup{user: mgrUser, elevated: true}, finCaps)
+	if code := req(rLegacyOnly, http.MethodPost, "/expenses"); code != http.StatusServiceUnavailable {
+		t.Fatalf("case 7b (legacy-only MFA repo without fresh check): expected 503, got %d", code)
+	}
+
 	// 8. Capability revoked during active elevated session -> 403 immediately
 	finCaps.grants["expenses.post"] = false
 	if code := req(rFresh, http.MethodPost, "/expenses"); code != http.StatusForbidden {

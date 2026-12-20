@@ -110,27 +110,13 @@ func RequireManagerSensitiveMFA(users UserLookup) gin.HandlerFunc {
 			apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
 			return
 		}
-		if freshChecker, ok := users.(MFAFreshElevationLookup); ok && freshChecker != nil {
-			elevated, err := freshChecker.IsFamilyMFAElevatedWithin(c.Request.Context(), claims.UserID, *claims.FamilyID, ManagerSensitiveMFAElevationTTL)
-			if err != nil {
-				c.Header("Retry-After", "3")
-				apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
-				return
-			}
-			if !elevated {
-				apierr.Abort(c, http.StatusForbidden, "mfa verification required", apierr.CodeAuthMFARequired)
-				return
-			}
-			c.Next()
-			return
-		}
-		mfaChecker, ok := users.(MFAElevationLookup)
-		if !ok || mfaChecker == nil {
+		freshChecker, ok := users.(MFAFreshElevationLookup)
+		if !ok || freshChecker == nil {
 			c.Header("Retry-After", "3")
 			apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
 			return
 		}
-		elevated, err := mfaChecker.IsFamilyMFAElevated(c.Request.Context(), claims.UserID, *claims.FamilyID)
+		elevated, err := freshChecker.IsFamilyMFAElevatedWithin(c.Request.Context(), claims.UserID, *claims.FamilyID, ManagerSensitiveMFAElevationTTL)
 		if err != nil {
 			c.Header("Retry-After", "3")
 			apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))

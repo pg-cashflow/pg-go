@@ -452,6 +452,17 @@ type PayoutPlatformStore interface {
 	ListPayoutReconciliationCaseEvents(ctx context.Context, caseID uuid.UUID) ([]domain.PayoutReconciliationCaseEvent, error)
 }
 
+// PayoutBatchApprovalStore is the optional extension implemented by platform payout
+// stores to enforce two-person maker-checker batch release approval (ADR-009 amendment).
+type PayoutBatchApprovalStore interface {
+	CreatePayoutBatchApprovalCase(ctx context.Context, params domain.CreatePayoutBatchApprovalCaseParams) (*domain.PlatformPayoutBatchApprovalCase, error)
+	ListPayoutBatchApprovalCases(ctx context.Context, status *domain.PayoutBatchApprovalCaseStatus, limit, offset int) ([]domain.PlatformPayoutBatchApprovalCase, error)
+	GetPayoutBatchApprovalCase(ctx context.Context, caseID uuid.UUID) (*domain.PlatformPayoutBatchApprovalCase, error)
+	ApprovePayoutBatchApprovalCase(ctx context.Context, caseID uuid.UUID, checkerID uuid.UUID, checkerNotes string) (*domain.PayoutBatch, error)
+	RejectPayoutBatchApprovalCase(ctx context.Context, caseID uuid.UUID, checkerID uuid.UUID, rejectionReason string) (*domain.PlatformPayoutBatchApprovalCase, error)
+	HasApprovedBatchApprovalCase(ctx context.Context, batchID uuid.UUID) (bool, error)
+}
+
 // PaymentIntentQuarantineStore defines store operations for reading quarantined payment orders.
 type PaymentIntentQuarantineStore interface {
 	CountNeedsReviewByProperty(ctx context.Context, propertyID uuid.UUID) (int, error)

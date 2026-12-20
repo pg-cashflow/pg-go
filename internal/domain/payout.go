@@ -125,6 +125,7 @@ type PayoutBatchStatus string
 
 const (
 	BatchDraft           PayoutBatchStatus = "draft"
+	BatchPendingApproval PayoutBatchStatus = "pending_approval"
 	BatchApproved        PayoutBatchStatus = "approved"
 	BatchProcessing      PayoutBatchStatus = "processing"
 	BatchDispatchUnknown PayoutBatchStatus = "dispatch_unknown"
@@ -133,6 +134,47 @@ const (
 	BatchFailed          PayoutBatchStatus = "failed"
 	BatchCancelled       PayoutBatchStatus = "cancelled"
 )
+
+// PayoutBatchApprovalCaseStatus represents the lifecycle state of a Platform Operations
+// two-person payout batch release approval case.
+type PayoutBatchApprovalCaseStatus string
+
+const (
+	BatchApprovalPending  PayoutBatchApprovalCaseStatus = "pending"
+	BatchApprovalApproved PayoutBatchApprovalCaseStatus = "approved"
+	BatchApprovalRejected PayoutBatchApprovalCaseStatus = "rejected"
+)
+
+// PlatformPayoutBatchApprovalCase records a maker-checker release approval attempt
+// for a payout batch. Rejected cases are preserved permanently.
+type PlatformPayoutBatchApprovalCase struct {
+	ID              uuid.UUID                     `json:"id"`
+	PayoutBatchID   uuid.UUID                     `json:"payout_batch_id"`
+	PropertyID      uuid.UUID                     `json:"property_id"`
+	MakerID         uuid.UUID                     `json:"maker_id"`
+	CheckerID       *uuid.UUID                    `json:"checker_id,omitempty"`
+	Status          PayoutBatchApprovalCaseStatus `json:"status"`
+	BatchSnapshot   []byte                        `json:"batch_snapshot"`
+	SnapshotHash    string                        `json:"snapshot_hash"`
+	SchemaVersion   int                           `json:"schema_version"`
+	Notes           string                        `json:"notes"`
+	EvidenceRef     string                        `json:"evidence_ref"`
+	EvidenceHash    string                        `json:"evidence_hash"`
+	RejectionReason *string                       `json:"rejection_reason,omitempty"`
+	CreatedAt       time.Time                     `json:"created_at"`
+	ReviewedAt      *time.Time                    `json:"reviewed_at,omitempty"`
+	UpdatedAt       time.Time                     `json:"updated_at"`
+}
+
+// CreatePayoutBatchApprovalCaseParams contains validated maker inputs for proposing
+// a payout batch approval case.
+type CreatePayoutBatchApprovalCaseParams struct {
+	PayoutBatchID uuid.UUID
+	MakerID       uuid.UUID
+	Notes         string
+	EvidenceRef   string
+	EvidenceHash  string
+}
 
 // MaxPayoutBatchItems is the maximum number of items permitted in a single payout batch
 // across creation, approval, and dispatch.

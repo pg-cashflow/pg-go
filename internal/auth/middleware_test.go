@@ -667,6 +667,16 @@ func (validAuthDepStore) IncrementTokenVersion(context.Context, uuid.UUID) error
 func (validAuthDepStore) IsFamilyMFAElevated(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
 	return true, nil
 }
+func (validAuthDepStore) IsFamilyMFAElevatedWithin(context.Context, uuid.UUID, uuid.UUID, time.Duration) (bool, error) {
+	return true, nil
+}
+
+type legacyOnlyMFADepStore struct{ *mockFamilyUserLookup }
+
+func (legacyOnlyMFADepStore) IncrementTokenVersion(context.Context, uuid.UUID) error { return nil }
+func (legacyOnlyMFADepStore) IsFamilyMFAElevated(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
+	return true, nil
+}
 
 type missingFamilyDepStore struct{ *mockUserLookup }
 
@@ -688,6 +698,9 @@ func TestValidateAuthDependencies(t *testing.T) {
 	}
 	if err := ValidateAuthDependencies(missingMFADepStore{}); err == nil {
 		t.Fatal("expected error for missing MFAElevationLookup")
+	}
+	if err := ValidateAuthDependencies(legacyOnlyMFADepStore{}); err == nil {
+		t.Fatal("expected error for missing MFAFreshElevationLookup")
 	}
 	if err := ValidateAuthDependencies(validAuthDepStore{}); err != nil {
 		t.Fatalf("expected nil error for valid store, got %v", err)
