@@ -127,8 +127,9 @@ func TestLiveUsers_ForceRLSAndAuthLookupIsolation(t *testing.T) {
 	propB := uuid.New()
 	userA := uuid.New()
 	userB := uuid.New()
-	phoneA := "+919777700001"
-	phoneB := "+919777700002"
+	suffix := time.Now().UnixNano() % 10000000
+	phoneA := fmt.Sprintf("+91971%07d", suffix)
+	phoneB := fmt.Sprintf("+91972%07d", suffix)
 	emailA := fmt.Sprintf("usera-%s@example.com", propA.String()[:8])
 	emailB := fmt.Sprintf("userb-%s@example.com", propB.String()[:8])
 	fbA := "fb-uid-a-" + propA.String()[:8]
