@@ -166,6 +166,8 @@ func (r *MFARepo) RecordFailedTOTPAttempt(ctx context.Context, userID uuid.UUID,
 			    locked_until = CASE
 			        WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= NOW() THEN 1 ELSE failed_attempts + 1 END) >= $2
 			        THEN NOW() + ($3 * INTERVAL '1 second')
+			        WHEN locked_until IS NOT NULL AND locked_until <= NOW()
+			        THEN NULL
 			        ELSE locked_until
 			    END,
 			    updated_at = NOW()
@@ -476,6 +478,8 @@ func (r *MFARepo) ConsumeRecoveryCodeAndElevateOrRecordFailure(
 				    locked_until = CASE
 				        WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= NOW() THEN 1 ELSE failed_attempts + 1 END) >= $2
 				        THEN NOW() + ($3 * INTERVAL '1 second')
+				        WHEN locked_until IS NOT NULL AND locked_until <= NOW()
+				        THEN NULL
 				        ELSE locked_until
 				    END,
 				    updated_at = NOW()

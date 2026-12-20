@@ -385,12 +385,16 @@ func TestCashfreeWebhook_LiveRLS_SuccessRefundAndBlankOptionalIDs(t *testing.T) 
 	}
 
 	var paymentCount int
-	var paymentID uuid.UUID
-	if err := maintPool.QueryRow(ctx, `SELECT COUNT(*), MIN(id) FROM payments WHERE cf_payment_id = $1`, cfPayID).Scan(&paymentCount, &paymentID); err != nil {
+	if err := maintPool.QueryRow(ctx, `SELECT COUNT(*) FROM payments WHERE cf_payment_id = $1`, cfPayID).Scan(&paymentCount); err != nil {
 		t.Fatalf("count payments for %s: %v", cfPayID, err)
 	}
 	if paymentCount != 1 {
 		t.Fatalf("expected exactly 1 payment after webhook replay, got %d", paymentCount)
+	}
+
+	var paymentID uuid.UUID
+	if err := maintPool.QueryRow(ctx, `SELECT id FROM payments WHERE cf_payment_id = $1 LIMIT 1`, cfPayID).Scan(&paymentID); err != nil {
+		t.Fatalf("load payment id for %s: %v", cfPayID, err)
 	}
 
 	var outboxCount int

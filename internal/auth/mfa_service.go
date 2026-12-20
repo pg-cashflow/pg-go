@@ -373,43 +373,20 @@ func (s *Service) VerifyRecoveryCodeAndElevate(ctx context.Context, user *domain
 	if s.atomicAudit == nil {
 		return "", ErrAtomicAuditUnavailable
 	}
-	atomicRepo, ok := s.mfaRepo.(AtomicMFARepository)
+	atomicRecRepo, ok := s.mfaRepo.(AtomicMFARecoveryRepository)
 	if !ok {
 		return "", ErrAtomicAuditUnavailable
 	}
 	ev := s.mfaSuccessAuditEvent(user, familyID, "auth.mfa.recovery")
-	if atomicRecRepo, ok := s.mfaRepo.(AtomicMFARecoveryRepository); ok {
-		consumed, lockedUntil, err := atomicRecRepo.ConsumeRecoveryCodeAndElevateOrRecordFailure(
-			ctx,
-			user.ID,
-			*familyID,
-			HashRecoveryCode(recoveryCode),
-			mfaElevationMethodCode,
-			time.Now().UTC().Add(RefreshTokenTTL),
-			mfaMaxFailedAttempts,
-			mfaLockDuration,
-			func(txCtx context.Context, tx pgx.Tx) (func(), error) {
-				return s.atomicAudit.RecordInTx(txCtx, tx, ev)
-			},
-		)
-		if err != nil {
-			return "", fmt.Errorf("consume recovery code: %w", err)
-		}
-		if !consumed {
-			if lockedUntil != nil && lockedUntil.After(time.Now().UTC()) {
-				return "", ErrMFALocked
-			}
-			return "", ErrMFACodeInvalid
-		}
-		return IssuePrivilegedAccessToken(s.jwtSecret, user, familyID)
-	}
-	consumed, err := atomicRepo.ConsumeRecoveryCodeAndElevate(
+	consumed, lockedUntil, err := atomicRecRepo.ConsumeRecoveryCodeAndElevateOrRecordFailure(
 		ctx,
 		user.ID,
 		*familyID,
 		HashRecoveryCode(recoveryCode),
 		mfaElevationMethodCode,
 		time.Now().UTC().Add(RefreshTokenTTL),
+		mfaMaxFailedAttempts,
+		mfaLockDuration,
 		func(txCtx context.Context, tx pgx.Tx) (func(), error) {
 			return s.atomicAudit.RecordInTx(txCtx, tx, ev)
 		},
@@ -418,7 +395,10 @@ func (s *Service) VerifyRecoveryCodeAndElevate(ctx context.Context, user *domain
 		return "", fmt.Errorf("consume recovery code: %w", err)
 	}
 	if !consumed {
-		return "", s.recordMFAFailure(ctx, user.ID)
+		if lockedUntil != nil && lockedUntil.After(time.Now().UTC()) {
+			return "", ErrMFALocked
+		}
+		return "", ErrMFACodeInvalid
 	}
 	return IssuePrivilegedAccessToken(s.jwtSecret, user, familyID)
 }

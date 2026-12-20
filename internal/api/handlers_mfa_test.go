@@ -237,6 +237,53 @@ func (m *memMFARepo) ConsumeRecoveryCodeAndElevate(ctx context.Context, userID, 
 	return true, nil
 }
 
+func (m *memMFARepo) ConsumeRecoveryCodeAndElevateOrRecordFailure(
+	ctx context.Context,
+	userID, familyID uuid.UUID,
+	codeHash, method string,
+	expiresAt time.Time,
+	maxAttempts int,
+	lockDuration time.Duration,
+	auditTxFn func(context.Context, pgx.Tx) (func(), error),
+) (bool, *time.Time, error) {
+	m.mu.Lock()
+	st := m.totp[userID]
+	if st == nil || !st.Enabled {
+		m.mu.Unlock()
+		return false, nil, nil
+	}
+	if st.LockedUntil != nil && st.LockedUntil.After(time.Now().UTC()) {
+		lu := *st.LockedUntil
+		m.mu.Unlock()
+		return false, &lu, nil
+	}
+	codes := m.recovery[userID]
+	used, ok := codes[codeHash]
+	if !ok || used {
+		m.mu.Unlock()
+		lu, err := m.RecordFailedTOTPAttempt(ctx, userID, maxAttempts, lockDuration)
+		return false, lu, err
+	}
+	m.mu.Unlock()
+
+	onCommit, err := auditTxFn(ctx, nil)
+	if err != nil {
+		return false, nil, err
+	}
+	m.mu.Lock()
+	codes[codeHash] = true
+	st.FailedAttempts = 0
+	st.LockedUntil = nil
+	m.mu.Unlock()
+	if err := m.ElevateSessionFamily(ctx, userID, familyID, method, expiresAt); err != nil {
+		return false, nil, err
+	}
+	if onCommit != nil {
+		onCommit()
+	}
+	return true, nil, nil
+}
+
 type noopAtomicAudit struct{}
 
 func (noopAtomicAudit) RecordInTx(context.Context, pgx.Tx, postgres.AuthAuditEvent) (func(), error) {

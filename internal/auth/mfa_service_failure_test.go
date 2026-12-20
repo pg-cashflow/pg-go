@@ -76,6 +76,9 @@ func (s *stubMFARepo) ConsumeTOTPStepAndElevate(ctx context.Context, _ uuid.UUID
 func (s *stubMFARepo) ConsumeRecoveryCodeAndElevate(_ context.Context, _ uuid.UUID, _ uuid.UUID, _, _ string, _ time.Time, _ func(context.Context, pgx.Tx) (func(), error)) (bool, error) {
 	return false, nil
 }
+func (s *stubMFARepo) ConsumeRecoveryCodeAndElevateOrRecordFailure(_ context.Context, _ uuid.UUID, _ uuid.UUID, _, _ string, _ time.Time, _ int, _ time.Duration, _ func(context.Context, pgx.Tx) (func(), error)) (bool, *time.Time, error) {
+	return false, s.lockedUntil, s.recordErr
+}
 
 type stubAtomicAudit struct {
 	err error

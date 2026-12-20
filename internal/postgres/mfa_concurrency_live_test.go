@@ -724,3 +724,99 @@ func TestLiveMFA_RecoveryCodeAtomicFailureLockout_Concurrent(t *testing.T) {
 		t.Fatalf("expected valid recovery code to be rejected while locked, got consumed=%v lockedUntil=%v", consumed, lockedUntil)
 	}
 }
+
+// TestLiveMFA_ExpiredLockoutRearmsAfterMaxAttempts verifies A05-02 against PostgreSQL:
+// once a previous lockout expires, the first invalid attempt resets failed_attempts to 1
+// AND clears the expired locked_until to NULL, so subsequent invalid attempts increment
+// normally (2, 3, 4, 5) and re-trigger a new future lockout at maxAttempts.
+func TestLiveMFA_ExpiredLockoutRearmsAfterMaxAttempts(t *testing.T) {
+	pool, _ := setupLiveTestPool(t, 30*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	propID := uuid.New()
+	userID := uuid.New()
+	familyID := uuid.New()
+	validHash := "a05-02-valid-recovery-" + uuid.NewString()
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+		VALUES ($1, 'A05-02 MFA Prop', '2 Lockout St', $2, 'a0502@upi', 'A05-02 Owner', $3, $4)
+	`, propID, "+919900055577", "a0502-"+userID.String()[:8]+"@example.com", "A052"+userID.String()[:5]); err != nil {
+		t.Fatalf("seed property: %v", err)
+	}
+	defer func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, userID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM properties WHERE id = $1`, propID)
+	}()
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO users (id, phone, email, role, property_id, firebase_uid)
+		VALUES ($1, $2, $3, 'owner', $4, $5)
+	`, userID, "+919900055577", "a0502-"+userID.String()[:8]+"@example.com", propID, "uid-a0502-"+userID.String()[:8]); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+
+	repo := NewMFARepo(pool)
+	if err := repo.UpsertPendingTOTP(ctx, userID, []byte("enc-secret")); err != nil {
+		t.Fatalf("upsert pending totp: %v", err)
+	}
+	if err := repo.EnableTOTPAndReplaceRecoveryCodes(ctx, userID, 1, []string{validHash}); err != nil {
+		t.Fatalf("enable totp: %v", err)
+	}
+
+	// Seed 5 failed attempts and an expired lockout.
+	if _, err := pool.Exec(ctx, `
+		UPDATE user_mfa_totp
+		SET failed_attempts = 5, locked_until = NOW() - INTERVAL '1 minute'
+		WHERE user_id = $1
+	`, userID); err != nil {
+		t.Fatalf("seed expired lockout: %v", err)
+	}
+
+	const (
+		maxAttempts  = 5
+		lockDuration = 15 * time.Minute
+	)
+	noopAudit := func(_ context.Context, _ pgx.Tx) (func(), error) { return func() {}, nil }
+
+	for i := 1; i <= maxAttempts; i++ {
+		consumed, lu, err := repo.ConsumeRecoveryCodeAndElevateOrRecordFailure(
+			ctx, userID, familyID, "wrong-hash-"+uuid.NewString(), "recovery_code",
+			time.Now().UTC().Add(time.Hour), maxAttempts, lockDuration, noopAudit,
+		)
+		if err != nil {
+			t.Fatalf("attempt %d unexpected error: %v", i, err)
+		}
+		if consumed {
+			t.Fatalf("attempt %d unexpectedly consumed an invalid recovery code", i)
+		}
+		if i < maxAttempts && lu != nil {
+			t.Fatalf("A05-02 regression: attempt %d must clear expired locked_until to NULL, got %v", i, lu)
+		}
+	}
+
+	state, err := repo.GetTOTP(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetTOTP after 5 post-expiry attempts: %v", err)
+	}
+	if state.FailedAttempts != maxAttempts {
+		t.Fatalf("A05-02 regression: expected failed_attempts=%d after expired lockout, got %d", maxAttempts, state.FailedAttempts)
+	}
+	if state.LockedUntil == nil || !state.LockedUntil.After(time.Now().UTC()) {
+		t.Fatalf("A05-02 regression: expected new future locked_until, got %v", state.LockedUntil)
+	}
+
+	// Verify a valid recovery code remains blocked under the fresh lockout.
+	consumed, lockedUntil, err := repo.ConsumeRecoveryCodeAndElevateOrRecordFailure(
+		ctx, userID, familyID, validHash, "recovery_code",
+		time.Now().UTC().Add(time.Hour), maxAttempts, lockDuration, noopAudit,
+	)
+	if err != nil {
+		t.Fatalf("valid code while re-locked returned error: %v", err)
+	}
+	if consumed || lockedUntil == nil || !lockedUntil.After(time.Now().UTC()) {
+		t.Fatalf("expected valid recovery code to stay blocked under fresh lockout, got consumed=%v lockedUntil=%v", consumed, lockedUntil)
+	}
+}

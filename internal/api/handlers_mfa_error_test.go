@@ -37,6 +37,36 @@ func (e *errCounterMFARepo) RecordFailedTOTPAttempt(_ context.Context, _ uuid.UU
 	return nil, nil
 }
 
+func (e *errCounterMFARepo) ConsumeRecoveryCodeAndElevateOrRecordFailure(
+	ctx context.Context,
+	userID, familyID uuid.UUID,
+	codeHash, method string,
+	expiresAt time.Time,
+	maxAttempts int,
+	lockDuration time.Duration,
+	auditTxFn func(context.Context, pgx.Tx) (func(), error),
+) (bool, *time.Time, error) {
+	e.mu.Lock()
+	st := e.totp[userID]
+	if st == nil || !st.Enabled {
+		e.mu.Unlock()
+		return false, nil, nil
+	}
+	if st.LockedUntil != nil && st.LockedUntil.After(time.Now().UTC()) {
+		lu := *st.LockedUntil
+		e.mu.Unlock()
+		return false, &lu, nil
+	}
+	codes := e.recovery[userID]
+	used, ok := codes[codeHash]
+	e.mu.Unlock()
+	if !ok || used {
+		lu, err := e.RecordFailedTOTPAttempt(ctx, userID, maxAttempts, lockDuration)
+		return false, lu, err
+	}
+	return e.memMFARepo.ConsumeRecoveryCodeAndElevateOrRecordFailure(ctx, userID, familyID, codeHash, method, expiresAt, maxAttempts, lockDuration, auditTxFn)
+}
+
 type failingAtomicAudit struct {
 	err error
 }

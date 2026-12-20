@@ -1,8 +1,14 @@
 package auth
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
+	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
 func TestGenerateRecoveryCodes_LengthAndEntropy(t *testing.T) {
@@ -47,5 +53,30 @@ func TestGenerateRecoveryCodes_LengthAndEntropy(t *testing.T) {
 	legacy := "ABCD-EFGH"
 	if got, want := HashRecoveryCode("abcd efgh"), HashRecoveryCode(legacy); got != want {
 		t.Fatalf("legacy 8-char code hash mismatch: %s vs %s", got, want)
+	}
+}
+
+// Compile-time check: embed MFARepository without AtomicMFARecoveryRepository.
+type onlyBaseMFARepo struct {
+	MFARepository
+}
+
+func TestVerifyRecoveryCodeAndElevate_FailsClosedWithoutAtomicRecoveryRepo(t *testing.T) {
+	user := &domain.User{
+		ID:   uuid.New(),
+		Role: domain.RoleOwner,
+	}
+	familyID := uuid.New()
+	svc := NewService(nil, nil, nil, nil, nil, "test-jwt-secret-32-bytes-minimum!!", "")
+	svc.SetMFARepo(&onlyBaseMFARepo{
+		MFARepository: &stubMFARepo{
+			totpState: &postgres.TOTPState{Enabled: true},
+		},
+	}, "test-mfa-encryption-key-32-bytes!!")
+	svc.SetAtomicAudit(&stubAtomicAudit{})
+
+	_, err := svc.VerifyRecoveryCodeAndElevate(context.Background(), user, &familyID, "ABCD-EFGH-JKLM-NPQR")
+	if !errors.Is(err, ErrAtomicAuditUnavailable) {
+		t.Fatalf("A05-03: expected fail-closed ErrAtomicAuditUnavailable without AtomicMFARecoveryRepository, got %v", err)
 	}
 }
