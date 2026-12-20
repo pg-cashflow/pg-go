@@ -381,6 +381,12 @@ func (s *Service) CompleteOnboarding(ctx context.Context, userID uuid.UUID, in P
 	}
 	activate := resolveAutoActivateTerms(slot, settings, roomNumber)
 
+	// C3-MINOR-02: Enforce adult-only launch gate before mutating join record
+	// or persisting any onboarding PII / ID photo.
+	if in.DateOfBirth != nil && ageYears(*in.DateOfBirth, s.now()) < 18 {
+		return nil, nil, ErrMinorOnboardingDisabled
+	}
+
 	parentName := strings.TrimSpace(in.ParentName)
 	if parentName == "" {
 		parentName = in.EmergencyContactName

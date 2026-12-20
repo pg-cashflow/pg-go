@@ -375,6 +375,9 @@ func tenantResponse(t *domain.Tenant) gin.H {
 }
 
 // TenantIDPhoto handles GET /owner/tenants/:id/id-photo.
+// C3-RET-03: Never serve ID photos for vacated tenants. Prefer a single scoped
+// query (GetIDPhotoForProperty) when supported by the store so status, property,
+// and bytes are checked atomically.
 func (h *Handlers) TenantIDPhoto(c *gin.Context) {
 	pid, ok := propertyIDFromClaims(c)
 	if !ok {
@@ -384,8 +387,20 @@ func (h *Handlers) TenantIDPhoto(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if scoped, ok := h.TenantStore.(interface {
+		GetIDPhotoForProperty(ctx context.Context, propertyID, id uuid.UUID) ([]byte, error)
+	}); ok {
+		b, err := scoped.GetIDPhotoForProperty(c.Request.Context(), pid, id)
+		if err != nil || len(b) == 0 {
+			c.JSON(http.StatusNotFound, gin.H{"error": "no id photo"})
+			return
+		}
+		ct := http.DetectContentType(b)
+		c.Data(http.StatusOK, ct, b)
+		return
+	}
 	t, err := h.TenantStore.GetByID(c.Request.Context(), id)
-	if err != nil || t.PropertyID != pid {
+	if err != nil || t.PropertyID != pid || t.Status == domain.TenantStatusVacated {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		return
 	}

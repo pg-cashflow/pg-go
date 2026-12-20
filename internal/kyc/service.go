@@ -588,10 +588,17 @@ func (s *Service) VerifyDocument(
 		if err != nil {
 			if retryAfter, rateLimited := isProviderRateLimitError(err); rateLimited {
 				reason := "provider_rate_limited"
+				var retryAfterAt *time.Time
+				nextAt := computeNextReconcileAt(time.Now().UTC(), 1, retryAfter)
 				if retryAfter > 0 {
+					t := time.Now().UTC().Add(retryAfter)
+					retryAfterAt = &t
 					reason = fmt.Sprintf("provider_rate_limited:retry_after=%s", retryAfter.Round(time.Second))
 				}
 				_ = s.repo.MarkRequestUnknownTx(ctx, pending.ID, reason, actor, leaseToken)
+				if schedRepo, ok := s.repo.(reconcileScheduleRepo); ok {
+					_ = schedRepo.RecordReconcileAttemptTx(ctx, pending.ID, nextAt, "HTTP_429", "provider_rate_limited", retryAfterAt, leaseToken)
+				}
 				pending.Status = domain.KYCStatusRequestUnknown
 				return pending, fmt.Errorf("%w: rate limited (%v)", ErrProviderUnavailable, err)
 			}
@@ -994,14 +1001,21 @@ func (s *Service) InitiateDigiLockerVerification(ctx context.Context, tenantID u
 	})
 	if err != nil {
 		if retryAfter, rateLimited := isProviderRateLimitError(err); rateLimited {
-			// C3-RETRY-01: HTTP 429 is a transient provider throttle, NOT an expired
-			// KYC attempt. Mark request_unknown so reconciliation/retry can handle it
-			// safely without consuming the tenant's verification as expired.
+			// C3-RETRY-01 / C3-RETRY-02: HTTP 429 is a transient provider throttle, NOT an
+			// expired KYC attempt. Persist structured retry schedule (next_attempt_at,
+			// last_failure_code, last_retry_after) without burning the verification.
 			reason := "provider_rate_limited"
+			var retryAfterAt *time.Time
+			nextAt := computeNextReconcileAt(time.Now().UTC(), 1, retryAfter)
 			if retryAfter > 0 {
+				t := time.Now().UTC().Add(retryAfter)
+				retryAfterAt = &t
 				reason = fmt.Sprintf("provider_rate_limited:retry_after=%s", retryAfter.Round(time.Second))
 			}
 			_ = s.repo.MarkRequestUnknownTx(ctx, pending.ID, reason, actor, leaseToken)
+			if schedRepo, ok := s.repo.(reconcileScheduleRepo); ok {
+				_ = schedRepo.RecordReconcileAttemptTx(ctx, pending.ID, nextAt, "HTTP_429", "provider_rate_limited", retryAfterAt, leaseToken)
+			}
 			pending.Status = domain.KYCStatusRequestUnknown
 			return pending, "", fmt.Errorf("%w: rate limited (%v)", ErrProviderUnavailable, err)
 		}

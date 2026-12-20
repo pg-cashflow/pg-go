@@ -223,6 +223,16 @@ func Load() (*Config, error) {
 		}
 		cfg.PayoutApprovalKeys = parsed
 	}
+	if kycSecStr := strings.TrimSpace(os.Getenv("CASHFREE_KYC_WEBHOOK_SECRETS")); kycSecStr != "" {
+		if strings.TrimSpace(cfg.CashfreeKYCWebhookSecret) != "" {
+			return nil, fmt.Errorf("CASHFREE_KYC_WEBHOOK_SECRET and CASHFREE_KYC_WEBHOOK_SECRETS cannot both be set; choose single or versioned mode")
+		}
+		parsed, err := parseKYCWebhookSecretsStrict(kycSecStr, 2)
+		if err != nil {
+			return nil, fmt.Errorf("CASHFREE_KYC_WEBHOOK_SECRETS: %w", err)
+		}
+		cfg.CashfreeKYCWebhookSecrets = parsed
+	}
 	if cfg.PayoutApprovalActiveKID == "" {
 		cfg.PayoutApprovalActiveKID = "v1"
 	}
@@ -536,6 +546,33 @@ func parseVersionedApprovalKeysStrict(s string) (map[string]string, error) {
 			return nil, fmt.Errorf("duplicate key_id %q in versioned keys", k)
 		}
 		out[k] = v
+	}
+	return out, nil
+}
+
+func parseKYCWebhookSecretsStrict(s string, maxKeys int) (map[string]string, error) {
+	out := make(map[string]string)
+	for idx, p := range strings.Split(s, ",") {
+		entry := strings.TrimSpace(p)
+		if entry == "" {
+			return nil, fmt.Errorf("malformed entry at position %d: empty segment", idx+1)
+		}
+		parts := strings.SplitN(entry, ":", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("malformed entry at position %d (expected key_id:secret)", idx+1)
+		}
+		k := strings.TrimSpace(parts[0])
+		v := strings.TrimSpace(parts[1])
+		if k == "" || v == "" {
+			return nil, fmt.Errorf("malformed entry at position %d (empty key_id or secret)", idx+1)
+		}
+		if _, dup := out[k]; dup {
+			return nil, fmt.Errorf("duplicate key_id %q in versioned kyc webhook secrets", k)
+		}
+		out[k] = v
+		if maxKeys > 0 && len(out) > maxKeys {
+			return nil, fmt.Errorf("too many active kyc webhook secrets (max %d)", maxKeys)
+		}
 	}
 	return out, nil
 }

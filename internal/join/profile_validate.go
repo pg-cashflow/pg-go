@@ -1,6 +1,7 @@
 package join
 
 import (
+	"errors"
 	"strings"
 	"time"
 
@@ -8,9 +9,10 @@ import (
 )
 
 var (
-	ErrInvalidOccupationType = ErrProfileIncomplete // mapped at HTTP layer if needed
-	ErrEmergencySameAsLogin  = ErrProfileIncomplete
-	ErrMinorGuardianRequired = ErrProfileIncomplete
+	ErrInvalidOccupationType   = ErrProfileIncomplete // mapped at HTTP layer if needed
+	ErrEmergencySameAsLogin    = ErrProfileIncomplete
+	ErrMinorGuardianRequired   = ErrProfileIncomplete
+	ErrMinorOnboardingDisabled = errors.New("minor tenant onboarding is disabled")
 )
 
 // ValidateProfileV1 checks mandatory fields for profile_schema_version 1.
@@ -45,9 +47,9 @@ func ValidateProfileV1(in ProfileInput, loginPhone string, schemaVersion int) er
 	if in.DateOfBirth != nil {
 		age := ageYears(*in.DateOfBirth, time.Now().UTC())
 		if age < 18 {
-			if strings.TrimSpace(in.GuardianName) == "" || strings.TrimSpace(in.GuardianPhone) == "" {
-				return ErrMinorGuardianRequired
-			}
+			// C3-MINOR-02: Adult-only launch gate — reject minor DOB before any
+			// onboarding PII (DOB, guardian info, ID photo) is persisted.
+			return ErrMinorOnboardingDisabled
 		}
 	}
 	return nil

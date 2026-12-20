@@ -86,8 +86,27 @@ func (c *Config) ValidateForRealDeployment() error {
 		errs = append(errs, "KYC_IDENTITY_SECRET (or KYC_IDENTITY_SECRETS) is required when Cashfree KYC credentials are set")
 	}
 
-	// C3-WH-01: Dedicated KYC webhook secret required when Cashfree KYC is configured
-	// (no fallback to general payment gateway CashfreeWebhookSecret).
+	// C3-MINOR-02: Prevent enabling minor onboarding until DPDP Rule 10 verifiable
+	// guardian identity and adulthood checks are implemented and approved.
+	if c.FeatureMinorOnboarding {
+		errs = append(errs, "FEATURE_MINOR_ONBOARDING cannot be enabled until verifiable adult guardian identity verification (DPDP Rule 10) is implemented")
+	}
+
+	// C3-WH-01 / C3-WH-03: Dedicated KYC webhook secret required when Cashfree KYC is configured
+	// (no fallback to general payment gateway CashfreeWebhookSecret). Reject ambiguous
+	// simultaneous configuration of single and versioned secrets.
+	if strings.TrimSpace(c.CashfreeKYCWebhookSecret) != "" && len(c.CashfreeKYCWebhookSecrets) > 0 {
+		errs = append(errs, "CASHFREE_KYC_WEBHOOK_SECRET and CASHFREE_KYC_WEBHOOK_SECRETS cannot both be set; choose single or versioned mode")
+	}
+	if len(c.CashfreeKYCWebhookSecrets) > 2 {
+		errs = append(errs, fmt.Sprintf("CASHFREE_KYC_WEBHOOK_SECRETS supports at most 2 active keys during rotation (got %d)", len(c.CashfreeKYCWebhookSecrets)))
+	}
+	for k, v := range c.CashfreeKYCWebhookSecrets {
+		if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+			errs = append(errs, "CASHFREE_KYC_WEBHOOK_SECRETS contains an empty key_id or secret")
+			break
+		}
+	}
 	if (strings.TrimSpace(c.CashfreeKYCAppID) != "" || strings.TrimSpace(c.CashfreeKYCSecretKey) != "") &&
 		strings.TrimSpace(c.CashfreeKYCWebhookSecret) == "" && len(c.CashfreeKYCWebhookSecrets) == 0 {
 		errs = append(errs, "CASHFREE_KYC_WEBHOOK_SECRET (or CASHFREE_KYC_WEBHOOK_SECRETS) is required when Cashfree KYC credentials are set")

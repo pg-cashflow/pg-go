@@ -440,7 +440,31 @@ func (r *TenantRepo) DeductCredit(ctx context.Context, tenantID uuid.UUID, amoun
 
 func (r *TenantRepo) GetIDPhoto(ctx context.Context, id uuid.UUID) ([]byte, error) {
 	var b []byte
-	err := r.db.QueryRow(ctx, `SELECT id_photo_bytes FROM tenants WHERE id=$1`, id).Scan(&b)
+	err := r.db.QueryRow(ctx, `
+		SELECT id_photo_bytes
+		FROM tenants
+		WHERE id = $1
+		  AND status <> 'vacated'
+		  AND has_id_photo = TRUE
+		  AND id_photo_bytes IS NOT NULL`, id).Scan(&b)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// GetIDPhotoForProperty fetches the legacy ID photo in a single scoped query that
+// enforces property ownership, non-vacated status, and photo existence atomically (C3-RET-03).
+func (r *TenantRepo) GetIDPhotoForProperty(ctx context.Context, propertyID, id uuid.UUID) ([]byte, error) {
+	var b []byte
+	err := r.db.QueryRow(ctx, `
+		SELECT id_photo_bytes
+		FROM tenants
+		WHERE id = $1
+		  AND property_id = $2
+		  AND status <> 'vacated'
+		  AND has_id_photo = TRUE
+		  AND id_photo_bytes IS NOT NULL`, id, propertyID).Scan(&b)
 	if err != nil {
 		return nil, err
 	}

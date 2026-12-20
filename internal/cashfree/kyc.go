@@ -163,13 +163,17 @@ func (c *Client) UploadDocument(ctx context.Context, fileReader io.Reader, filen
 		return nil, fmt.Errorf("cashfree ocr: read response body: %w", readErr)
 	}
 	if len(b) > maxKYCResponseBytes {
+		zeroBytes(b)
 		return nil, &CorruptDocumentError{Reason: "kyc response exceeds maximum size of 1 MiB"}
 	}
 	if resp.StatusCode >= 300 {
+		bodyStr := string(b)
+		zeroBytes(b)
 		return nil, &APIError{
 			StatusCode: resp.StatusCode,
 			Status:     resp.Status,
-			Body:       string(b),
+			Body:       bodyStr,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 		}
 	}
 

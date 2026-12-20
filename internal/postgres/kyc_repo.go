@@ -786,7 +786,8 @@ func (r *KYCRepo) ExpireVerificationTx(ctx context.Context, verificationID uuid.
 	})
 }
 
-// ListRequestUnknownVerifications returns verifications in request_unknown status.
+// ListRequestUnknownVerifications returns eligible verifications in request_unknown status,
+// respecting next_attempt_at so backed-off / rate-limited rows are not polled early (C3-RETRY-02).
 func (r *KYCRepo) ListRequestUnknownVerifications(ctx context.Context, limit int) ([]*domain.KYCVerification, error) {
 	if limit <= 0 {
 		limit = 50
@@ -795,7 +796,8 @@ func (r *KYCRepo) ListRequestUnknownVerifications(ctx context.Context, limit int
 		SELECT `+kycVerificationCols+`
 		FROM kyc_verification
 		WHERE status = 'request_unknown'
-		ORDER BY created_at ASC
+		  AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
+		ORDER BY COALESCE(next_attempt_at, created_at) ASC, created_at ASC, id ASC
 		LIMIT $1
 	`, limit)
 	if err != nil {
@@ -814,8 +816,8 @@ func (r *KYCRepo) ListRequestUnknownVerifications(ctx context.Context, limit int
 	return results, rows.Err()
 }
 
-// ListStalePendingVerifications returns DigiLocker verifications stuck in pending status
-// older than olderThan so background reconciliation can recover missed webhooks (C3-REC-01).
+// ListStalePendingVerifications returns eligible DigiLocker verifications stuck in pending status
+// older than olderThan, respecting next_attempt_at and ordered fairly (C3-REC-01 / C3-REC-02).
 func (r *KYCRepo) ListStalePendingVerifications(ctx context.Context, olderThan time.Time, limit int) ([]*domain.KYCVerification, error) {
 	if limit <= 0 {
 		limit = 50
@@ -823,8 +825,11 @@ func (r *KYCRepo) ListStalePendingVerifications(ctx context.Context, olderThan t
 	rows, err := r.db.Query(ctx, `
 		SELECT `+kycVerificationCols+`
 		FROM kyc_verification
-		WHERE status = 'pending' AND method = 'digilocker' AND created_at <= $1
-		ORDER BY created_at ASC
+		WHERE status = 'pending'
+		  AND method = 'digilocker'
+		  AND created_at <= $1
+		  AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
+		ORDER BY COALESCE(next_attempt_at, created_at) ASC, created_at ASC, id ASC
 		LIMIT $2
 	`, olderThan.UTC(), limit)
 	if err != nil {
@@ -841,6 +846,35 @@ func (r *KYCRepo) ListStalePendingVerifications(ctx context.Context, olderThan t
 		results = append(results, v)
 	}
 	return results, rows.Err()
+}
+
+// RecordReconcileAttemptTx persists durable retry/reconciliation scheduling metadata
+// for an active verification (C3-RETRY-02 / C3-REC-02).
+func (r *KYCRepo) RecordReconcileAttemptTx(ctx context.Context, verificationID uuid.UUID, nextAttemptAt time.Time, providerStatus, failureCode string, retryAfter *time.Time, leaseToken ...uuid.UUID) error {
+	now := time.Now().UTC()
+	var fc *string
+	if failureCode != "" {
+		fc = &failureCode
+	}
+	var ps *string
+	if providerStatus != "" {
+		ps = &providerStatus
+	}
+	_, err := r.db.Exec(ctx, `
+		UPDATE kyc_verification
+		SET attempt_count = attempt_count + 1,
+		    next_attempt_at = $2,
+		    last_provider_status = $3,
+		    last_failure_code = $4,
+		    last_retry_after = $5,
+		    updated_at = $6
+		WHERE id = $1
+		  AND status IN ('pending', 'request_unknown')
+	`, verificationID, nextAttemptAt.UTC(), ps, fc, retryAfter, now)
+	if err != nil {
+		return fmt.Errorf("kyc: record reconcile attempt: %w", err)
+	}
+	return nil
 }
 
 // GetActiveVerificationByTenant retrieves any currently pending, under-review, or verified verification for a tenant.

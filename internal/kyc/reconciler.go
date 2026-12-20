@@ -51,6 +51,34 @@ func NewKYCReconciler(repo KYCReconcilerStore, cashfree CashfreeKYCClient, proce
 	}
 }
 
+// reconcileScheduleRepo is implemented by KYCRepo to persist durable retry and
+// reconciliation scheduling metadata (C3-RETRY-02 / C3-REC-02).
+type reconcileScheduleRepo interface {
+	RecordReconcileAttemptTx(ctx context.Context, verificationID uuid.UUID, nextAttemptAt time.Time, providerStatus, failureCode string, retryAfter *time.Time, leaseToken ...uuid.UUID) error
+}
+
+const maxReconcileAttempts = 12
+
+// computeNextReconcileAt returns max(exponentialBackoff, providerRetryAfter).
+// Backoff starts at 1 minute and caps at 30 minutes.
+func computeNextReconcileAt(now time.Time, attempt int, retryAfter time.Duration) time.Time {
+	if attempt < 1 {
+		attempt = 1
+	}
+	shift := attempt - 1
+	if shift > 5 {
+		shift = 5
+	}
+	backoff := time.Minute * time.Duration(1<<shift)
+	if backoff > 30*time.Minute {
+		backoff = 30 * time.Minute
+	}
+	if retryAfter > backoff {
+		backoff = retryAfter
+	}
+	return now.UTC().Add(backoff)
+}
+
 // ErrInFlightLockContention indicates a verification is currently leased by another worker or active tenant session.
 var ErrInFlightLockContention = errors.New("kyc reconciler: verification locked by active lease")
 
@@ -175,8 +203,24 @@ func (r *KYCReconciler) reconcileDigiLocker(ctx context.Context, v *domain.KYCVe
 		if errors.As(err, &apiErr) && apiErr.StatusCode == 404 {
 			return r.repo.FailVerificationTx(ctx, v.ID, "DIGILOCKER_SESSION_NOT_FOUND", actor, leaseToken)
 		}
+		if errors.As(err, &apiErr) && apiErr.StatusCode == 429 {
+			if schedRepo, ok := r.repo.(reconcileScheduleRepo); ok {
+				var retryAfterAt *time.Time
+				if apiErr.RetryAfter > 0 {
+					t := now.Add(apiErr.RetryAfter)
+					retryAfterAt = &t
+				}
+				nextAt := computeNextReconcileAt(now, 1, apiErr.RetryAfter)
+				_ = schedRepo.RecordReconcileAttemptTx(ctx, v.ID, nextAt, "HTTP_429", "provider_rate_limited", retryAfterAt, leaseToken)
+			}
+			return fmt.Errorf("query digilocker status rate limited: %w", err)
+		}
 		if now.Sub(v.CreatedAt) > 24*time.Hour {
 			return r.repo.ExpireVerificationTx(ctx, v.ID, "digilocker session query timed out after 24 hours", actor, leaseToken)
+		}
+		if schedRepo, ok := r.repo.(reconcileScheduleRepo); ok {
+			nextAt := computeNextReconcileAt(now, 2, 0)
+			_ = schedRepo.RecordReconcileAttemptTx(ctx, v.ID, nextAt, "ERROR", "reconcile_error", nil, leaseToken)
 		}
 		return fmt.Errorf("query digilocker status: %w", err)
 	}
@@ -205,9 +249,14 @@ func (r *KYCReconciler) reconcileDigiLocker(ctx context.Context, v *domain.KYCVe
 		return r.repo.FailVerificationTx(ctx, v.ID, "DIGILOCKER_VERIFICATION_FAILED", actor, leaseToken)
 
 	default:
-		// Still in progress at provider. If past 24h, expire.
+		// Still in progress at provider. If past 24h, expire. Otherwise schedule
+		// next check with exponential backoff so stale sessions are not polled every minute.
 		if now.Sub(v.CreatedAt) > 24*time.Hour {
 			return r.repo.ExpireVerificationTx(ctx, v.ID, "digilocker pending timeout exceeded 24 hours", actor, leaseToken)
+		}
+		if schedRepo, ok := r.repo.(reconcileScheduleRepo); ok {
+			nextAt := computeNextReconcileAt(now, 2, 0)
+			_ = schedRepo.RecordReconcileAttemptTx(ctx, v.ID, nextAt, st, "provider_pending", nil, leaseToken)
 		}
 		return nil
 	}

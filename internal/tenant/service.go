@@ -282,10 +282,18 @@ func (s *Service) GetByID(ctx context.Context, id uuid.UUID) (*domain.Tenant, er
 	return s.tenants.GetByID(ctx, id)
 }
 
+// ErrMinorOnboardingDisabled is returned when a minor DOB is supplied while adult-only launch mode is active.
+var ErrMinorOnboardingDisabled = errors.New("tenant: minor onboarding is disabled")
+
 // CreatePendingFromOnboardingTx creates pending_allocation tenant on an open transaction.
 func (s *Service) CreatePendingFromOnboardingTx(ctx context.Context, tx pgx.Tx, in domain.NewTenantInput) (*domain.Tenant, error) {
 	if strings.TrimSpace(in.Name) == "" {
 		return nil, fmt.Errorf("tenant: name is required")
+	}
+	// C3-MINOR-02: Defense-in-depth adult-only launch gate before persisting DOB,
+	// guardian info, or ID-photo bytes.
+	if in.DateOfBirth != nil && in.DateOfBirth.AddDate(18, 0, 0).After(s.now()) {
+		return nil, ErrMinorOnboardingDisabled
 	}
 	if in.NoticePeriodDays <= 0 {
 		in.NoticePeriodDays = 30
@@ -713,11 +721,14 @@ func (s *Service) Vacate(ctx context.Context, tenantID uuid.UUID) error {
 				return fmt.Errorf("reconcile kyc inbox on vacate: %w", err)
 			}
 
-			// 5. Update tenant status to vacated and clear profile identity/guardian PII.
+			// 5. Update tenant status to vacated and clear profile identity/guardian PII
+			//    plus legacy ID-photo bytes (C3-RET-03).
 			_, err = tx.Exec(ctx, `
 				UPDATE tenants
 				SET status = $2,
 					aadhaar_last4 = NULL,
+					id_photo_bytes = NULL,
+					has_id_photo = FALSE,
 					guardian_name = NULL,
 					guardian_phone = NULL,
 					guardian_relation = NULL,
