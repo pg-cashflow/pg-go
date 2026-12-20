@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -58,31 +59,71 @@ func TestLiveKYCRepo_DigiLockerDocFetchAtomicityAndBoundaries(t *testing.T) {
 		_, _ = pool.Exec(bg, `DELETE FROM properties WHERE id = $1`, propID)
 	}()
 
+	testPhone := fmt.Sprintf("+9199%08d", time.Now().UnixNano()%100000000)
 	_, err = pool.Exec(ctx, `
-		INSERT INTO tenants (id, property_id, name, phone, status, rent_amount, deposit_amount)
-		VALUES ($1, $2, 'DocFetch Tenant', '+919999900098', 'active', 10000, 20000)
-	`, tenantID, propID)
+		INSERT INTO tenants (id, property_id, name, phone, status, rent_amount, due_day)
+		VALUES ($1, $2, 'DocFetch Tenant', $3, 'active', 10000, 5)
+	`, tenantID, propID, testPhone)
 	if err != nil {
 		t.Fatalf("seed tenant: %v", err)
 	}
 
-	_, err = pool.Exec(ctx, `
-		INSERT INTO kyc_consent (id, tenant_id, purpose, consent_text, consent_version, locale, granted_at)
-		VALUES ($1, $2, 'residency_verification_and_kyc', 'test consent', 'v1.0', 'en-IN', NOW())
-	`, consentID, tenantID)
-	if err != nil {
+	ip := "127.0.0.1"
+	ua := "Go-Test"
+	consent := &domain.KYCConsent{
+		ID:             consentID,
+		TenantID:       tenantID,
+		Purpose:        "tenant_verification",
+		ConsentVersion: "v1.0",
+		ConsentText:    "Test DPDP consent",
+		IPAddress:      &ip,
+		UserAgent:      &ua,
+		ConsentGivenAt: time.Now().UTC(),
+	}
+	if err := repo.RecordConsent(ctx, consent, "test"); err != nil {
 		t.Fatalf("seed consent: %v", err)
+	}
+	consentID = consent.ID
+
+	seedTenantWithConsent := func() (uuid.UUID, uuid.UUID) {
+		t.Helper()
+		tid := uuid.New()
+		phone := fmt.Sprintf("+9199%08d", time.Now().UnixNano()%100000000)
+		_, tErr := pool.Exec(ctx, `
+			INSERT INTO tenants (id, property_id, name, phone, status, rent_amount, due_day)
+			VALUES ($1, $2, 'DocFetch Tenant', $3, 'active', 10000, 5)
+		`, tid, propID, phone)
+		if tErr != nil {
+			t.Fatalf("seed tenant: %v", tErr)
+		}
+		ip := "127.0.0.1"
+		ua := "Go-Test"
+		consent := &domain.KYCConsent{
+			ID:             uuid.New(),
+			TenantID:       tid,
+			Purpose:        "tenant_verification",
+			ConsentVersion: "v1.0",
+			ConsentText:    "Test DPDP consent",
+			IPAddress:      &ip,
+			UserAgent:      &ua,
+			ConsentGivenAt: time.Now().UTC(),
+		}
+		if cErr := repo.RecordConsent(ctx, consent, "test"); cErr != nil {
+			t.Fatalf("seed consent: %v", cErr)
+		}
+		return tid, consent.ID
 	}
 
 	insertDGL := func(id uuid.UUID, createdAgo time.Duration, ref string) {
 		t.Helper()
+		tid, cid := seedTenantWithConsent()
 		_, iErr := pool.Exec(ctx, `
 			INSERT INTO kyc_verification (
 				id, tenant_id, consent_id, method, status, vendor_name, vendor_reference_id,
 				created_at, updated_at, digilocker_doc_fetch_status
 			)
 			VALUES ($1, $2, $3, 'digilocker', 'pending', 'cashfree', $4, NOW() - $5::interval, NOW() - $5::interval, 'not_started')
-		`, id, tenantID, consentID, ref, fmt.Sprintf("%d seconds", int(createdAgo.Seconds())))
+		`, id, tid, cid, ref, fmt.Sprintf("%d seconds", int(createdAgo.Seconds())))
 		if iErr != nil {
 			t.Fatalf("insert verification %s: %v", ref, iErr)
 		}
@@ -128,8 +169,8 @@ func TestLiveKYCRepo_DigiLockerDocFetchAtomicityAndBoundaries(t *testing.T) {
 		[]domain.IdentityHashCandidate{{HashKeyVersion: 1, IdentityHash: "hash_wrong"}},
 		`{"source":"digilocker"}`, []byte("jpeg-bytes"), "image/jpeg", "test:mismatch",
 	)
-	if err == nil {
-		t.Fatal("expected claim mismatch error, got nil")
+	if err == nil || !strings.Contains(err.Error(), "claim mismatch") {
+		t.Fatalf("expected claim mismatch error, got %v", err)
 	}
 
 	var curStatus, curFetch string
@@ -141,10 +182,11 @@ func TestLiveKYCRepo_DigiLockerDocFetchAtomicityAndBoundaries(t *testing.T) {
 	}
 
 	// 3. Matching claimID commits evidence, pending_manual_review, and fetched atomically.
+	validHash := strings.Repeat("a", 64)
 	updated, err := repo.SubmitManualReviewAndMarkFetchedTx(
 		ctx, verifFresh, winCID,
-		"xxxxxxxx1234", "hash_ok_live", 1,
-		[]domain.IdentityHashCandidate{{HashKeyVersion: 1, IdentityHash: "hash_ok_live"}},
+		"xxxxxxxx1234", validHash, 1,
+		[]domain.IdentityHashCandidate{{HashKeyVersion: 1, IdentityHash: validHash}},
 		`{"source":"digilocker","masked_uid":"xxxxxxxx1234"}`, []byte("jpeg-bytes"), "image/jpeg", "test:ok",
 	)
 	if err != nil {

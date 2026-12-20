@@ -1642,6 +1642,14 @@ func (r *KYCRepo) submitManualReviewWithCandidatesInner(
 			}
 		}
 
+		// kyc_verification.masked_uid is CHAR(4). Normalize longer provider values
+		// (e.g. Cashfree DigiLocker "xxxxxxxx5647") to the trailing 4 characters so
+		// PostgreSQL never rejects the transaction with SQLSTATE 22001.
+		dbMaskedUID := strings.TrimSpace(maskedUID)
+		if len(dbMaskedUID) > 4 {
+			dbMaskedUID = dbMaskedUID[len(dbMaskedUID)-4:]
+		}
+
 		if claimID != nil {
 			updated, err = r.scanKYCVerification(tx.QueryRow(ctx, `
 				UPDATE kyc_verification
@@ -1666,7 +1674,7 @@ func (r *KYCRepo) submitManualReviewWithCandidatesInner(
 				  AND digilocker_doc_fetch_status = 'in_flight'
 				  AND digilocker_doc_fetch_claim_id = $13
 				RETURNING `+kycVerificationCols+`
-			`, verificationID, maskedUID, identityHash, ocrToStore, documentURL, encDocBytes, documentContentType, isDedupable, docTypeVal, now, nameMismatch, hashKeyVersion, *claimID))
+			`, verificationID, dbMaskedUID, identityHash, ocrToStore, documentURL, encDocBytes, documentContentType, isDedupable, docTypeVal, now, nameMismatch, hashKeyVersion, *claimID))
 		} else {
 			updated, err = r.scanKYCVerification(tx.QueryRow(ctx, `
 				UPDATE kyc_verification
@@ -1684,10 +1692,10 @@ func (r *KYCRepo) submitManualReviewWithCandidatesInner(
 					updated_at = $10
 				WHERE id = $1 AND status IN ('pending', 'request_unknown')
 				RETURNING `+kycVerificationCols+`
-			`, verificationID, maskedUID, identityHash, ocrToStore, documentURL, encDocBytes, documentContentType, isDedupable, docTypeVal, now, nameMismatch, hashKeyVersion))
+			`, verificationID, dbMaskedUID, identityHash, ocrToStore, documentURL, encDocBytes, documentContentType, isDedupable, docTypeVal, now, nameMismatch, hashKeyVersion))
 		}
 		if err != nil {
-			if claimID != nil && errors.Is(err, pgx.ErrNoRows) {
+			if claimID != nil && (errors.Is(err, pgx.ErrNoRows) || errors.Is(err, domain.ErrVerificationNotFound)) {
 				return errors.New("kyc: digilocker doc fetch claim mismatch or no longer in_flight")
 			}
 			return fmt.Errorf("kyc: update verification to pending_manual_review: %w", err)
