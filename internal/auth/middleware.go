@@ -734,37 +734,22 @@ func sweepExpiredCaches(now time.Time) {
 
 // safeAuthCacheReadPaths lists the exact, low-risk, read-only GET endpoints permitted
 // to use process-local positive auth caches (when positive caches are enabled).
-// Every non-GET request, every unknown method, and every GET path not listed here
-// defaults to authoritative database validation.
+// Every non-GET request (including HEAD), every unknown method, and every GET path
+// not listed here defaults to authoritative database validation.
 var safeAuthCacheReadPaths = map[string]bool{
-	"/api/me/preferences":        true,
-	"/api/me/onboarding":         true,
-	"/api/notifications":         true,
-	"/api/search":                true,
-	"/api/tenant/me":             true,
-	"/api/tenant/lifecycle":      true,
-	"/api/tenant/dues":           true,
-	"/api/tenant/dues/options":   true,
-	"/api/tenant/points":         true,
-	"/api/tenant/rewards":        true,
-	"/api/tenant/inspections":    true,
-	"/api/tenant/meal-rsvp":      true,
-	"/api/tenant/menu-poll":      true,
-	"/api/tenant/violations":     true,
-	"/api/tenant/leaderboard":    true,
-	"/api/tenant/referrals":      true,
+	"/api/me/preferences": true,
+	"/api/notifications":  true,
 }
 
 // isSafeAuthCacheRead reports whether the incoming HTTP request is explicitly allowlisted
-// to use process-local positive auth caches. It fails closed: mutations, unknown methods,
-// /owner/*, /tenants, finance, sessions, identities, KYC, and any unlisted GET route
-// return false and require authoritative database validation.
+// to use process-local positive auth caches. It fails closed: only exact GET requests
+// to safeAuthCacheReadPaths return true; HEAD, mutations, unknown methods, trailing-slash
+// variants, and every other route require authoritative database validation.
 func isSafeAuthCacheRead(c *gin.Context) bool {
 	if c == nil || c.Request == nil {
 		return false
 	}
-	m := c.Request.Method
-	if m != http.MethodGet && m != http.MethodHead {
+	if c.Request.Method != http.MethodGet {
 		return false
 	}
 	// Prefer the registered route pattern when available; fall back to exact URL path.

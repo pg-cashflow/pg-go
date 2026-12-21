@@ -1,13 +1,18 @@
 package api
 
-// AUTH-01 supplementary authorization matrix & A2-02 rate-limit isolation tests.
+// AUTH-01 supplementary cross-property / cross-boundary tests & A2-02 rate-limit isolation.
 //
-// Complements internal/api/route_role_matrix_test.go by adding:
-//   - Two-property / two-tenant cross-property negative checks across every
-//     registered API route (anonymous, wrong role, owner foreign X-Property-ID,
-//     tenant foreign X-Property-ID, platform_ops cross-boundary).
-//   - A2-02 regression test verifying that two tenants sharing one IP receive
-//     independent rate-limit buckets on the Aadhaar OTP routes.
+// Complements:
+//   - internal/api/route_role_matrix_test.go (all registered routes × 6 caller classes)
+//   - internal/api/idor_matrix_test.go (seeded cross-property & cross-tenant object IDOR)
+//
+// Specifically tests:
+//   - Owner of propA sending X-Property-ID: propB on /api/owner/* and /api/manager/* -> 403 auth.forbidden
+//   - Tenant of propA sending X-Property-ID: propB on /api/owner/* and /api/manager/* -> 403 auth.*
+//   - Tenant of propB sending X-Property-ID: propA on non-tenant-allowed routes -> 403
+//   - platform_ops token on /api/owner/*, /api/manager/*, and /api/tenant/* -> 403 auth.*
+//   - A2-02: two tenants sharing one IP receive independent rate-limit buckets on
+//     /api/tenant/kyc/aadhaar/otp/request and /api/tenant/kyc/aadhaar/otp/verify.
 
 import (
 	"bytes"
@@ -98,6 +103,15 @@ func TestAuthzMatrix_TwoPropertyCrossTenantNegative(t *testing.T) {
 			checks++
 			if resT.status != http.StatusForbidden || !strings.HasPrefix(resT.errCode, "auth.") {
 				t.Errorf("%s tenantA->propB: got %d/%q, want 403 auth.*", name, resT.status, resT.errCode)
+			}
+		}
+
+		// platform_ops must not cross into /api/owner/*, /api/manager/*, or /api/tenant/*.
+		if strings.HasPrefix(rt.Path, "/api/owner/") || strings.HasPrefix(rt.Path, "/api/manager/") || strings.HasPrefix(rt.Path, "/api/tenant/") {
+			resPO := f.do(t, f.newRouter(), rt.Method, path, callerPlatformOps, nil)
+			checks++
+			if resPO.status != http.StatusForbidden || !strings.HasPrefix(resPO.errCode, "auth.") {
+				t.Errorf("%s platform_ops cross-boundary: got %d/%q, want 403 auth.*", name, resPO.status, resPO.errCode)
 			}
 		}
 

@@ -20,21 +20,40 @@ func TestIsSafeAuthCacheRead_FailClosedAllowlist(t *testing.T) {
 		path   string
 		want   bool
 	}{
-		// Non-GET mutations and unknown methods MUST be authoritative.
+		// Non-GET requests (including HEAD) and unknown methods MUST be authoritative.
 		{name: "POST notifications", method: http.MethodPost, path: "/api/notifications", want: false},
+		{name: "POST preferences", method: http.MethodPost, path: "/api/me/preferences", want: false},
 		{name: "PUT preferences", method: http.MethodPut, path: "/api/me/preferences", want: false},
 		{name: "PATCH preferences", method: http.MethodPatch, path: "/api/me/preferences", want: false},
 		{name: "DELETE session", method: http.MethodDelete, path: "/api/auth/sessions/:id", want: false},
+		{name: "HEAD notifications", method: http.MethodHead, path: "/api/notifications", want: false},
+		{name: "HEAD preferences", method: http.MethodHead, path: "/api/me/preferences", want: false},
 		{name: "unknown method", method: "PROPFIND", path: "/api/notifications", want: false},
 
-		// Explicitly allowlisted low-risk read-only GET routes.
+		// Explicitly allowlisted low-risk read-only GET routes (exact match only).
 		{name: "GET notifications", method: http.MethodGet, path: "/api/notifications", want: true},
 		{name: "GET preferences", method: http.MethodGet, path: "/api/me/preferences", want: true},
-		{name: "GET search", method: http.MethodGet, path: "/api/search", want: true},
-		{name: "GET tenant dues", method: http.MethodGet, path: "/api/tenant/dues", want: true},
-		{name: "HEAD notifications", method: http.MethodHead, path: "/api/notifications", want: true},
 
-		// Sensitive and unlisted GET routes MUST be authoritative.
+		// Trailing-slash variants and prefix extensions MUST be authoritative.
+		{name: "GET notifications trailing slash", method: http.MethodGet, path: "/api/notifications/", want: false},
+		{name: "GET preferences trailing slash", method: http.MethodGet, path: "/api/me/preferences/", want: false},
+		{name: "GET prefix extension not matched", method: http.MethodGet, path: "/api/notifications/extra", want: false},
+
+		// Removed sensitive / financial / personal / unlisted GET routes MUST be authoritative.
+		{name: "GET search", method: http.MethodGet, path: "/api/search", want: false},
+		{name: "GET me onboarding", method: http.MethodGet, path: "/api/me/onboarding", want: false},
+		{name: "GET tenant me", method: http.MethodGet, path: "/api/tenant/me", want: false},
+		{name: "GET tenant lifecycle", method: http.MethodGet, path: "/api/tenant/lifecycle", want: false},
+		{name: "GET tenant dues", method: http.MethodGet, path: "/api/tenant/dues", want: false},
+		{name: "GET tenant dues options", method: http.MethodGet, path: "/api/tenant/dues/options", want: false},
+		{name: "GET tenant points", method: http.MethodGet, path: "/api/tenant/points", want: false},
+		{name: "GET tenant rewards", method: http.MethodGet, path: "/api/tenant/rewards", want: false},
+		{name: "GET tenant inspections", method: http.MethodGet, path: "/api/tenant/inspections", want: false},
+		{name: "GET tenant meal-rsvp", method: http.MethodGet, path: "/api/tenant/meal-rsvp", want: false},
+		{name: "GET tenant menu-poll", method: http.MethodGet, path: "/api/tenant/menu-poll", want: false},
+		{name: "GET tenant violations", method: http.MethodGet, path: "/api/tenant/violations", want: false},
+		{name: "GET tenant leaderboard", method: http.MethodGet, path: "/api/tenant/leaderboard", want: false},
+		{name: "GET tenant referrals", method: http.MethodGet, path: "/api/tenant/referrals", want: false},
 		{name: "GET owner tenants", method: http.MethodGet, path: "/api/owner/tenants", want: false},
 		{name: "GET owner dashboard", method: http.MethodGet, path: "/api/owner/dashboard/summary", want: false},
 		{name: "GET tenants", method: http.MethodGet, path: "/api/tenants", want: false},
@@ -43,7 +62,6 @@ func TestIsSafeAuthCacheRead_FailClosedAllowlist(t *testing.T) {
 		{name: "GET auth identities", method: http.MethodGet, path: "/api/auth/identities", want: false},
 		{name: "GET tenant kyc status", method: http.MethodGet, path: "/api/tenant/kyc/status", want: false},
 		{name: "GET new unlisted route", method: http.MethodGet, path: "/api/new-feature/read", want: false},
-		{name: "GET prefix extension not matched", method: http.MethodGet, path: "/api/notifications/extra", want: false},
 	}
 
 	for _, tc := range cases {
