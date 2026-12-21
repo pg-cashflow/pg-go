@@ -127,8 +127,10 @@ func CloudflareRealIP(trustedProxies []string) gin.HandlerFunc {
 		}
 		cfIP := strings.TrimSpace(c.GetHeader("CF-Connecting-IP"))
 		if cfIP != "" && trusted {
-			// Preserve the existing port so that net.SplitHostPort works on RemoteAddr.
-			c.Request.RemoteAddr = cfIP + ":0"
+			if ip := net.ParseIP(cfIP); ip != nil {
+				// Use net.JoinHostPort so IPv6 addresses are properly bracketed for net.SplitHostPort.
+				c.Request.RemoteAddr = net.JoinHostPort(ip.String(), "0")
+			}
 		}
 		c.Next()
 	}

@@ -324,6 +324,11 @@ func verifyActiveTenant(c *gin.Context, tenantRepo TenantRepository, claims *Cla
 		tenant, cacheHit = getCachedTenant(tenantID)
 	}
 	if !cacheHit {
+		if tenantRepo == nil {
+			c.Header("Retry-After", "3")
+			apierr.Abort(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
+			return nil, false
+		}
 		var err error
 		tenant, err = tenantRepo.GetByID(c.Request.Context(), tenantID)
 		if err != nil {

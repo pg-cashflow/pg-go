@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -233,11 +234,15 @@ func (h *Handlers) revokeVacatedTenantUserSessions(ctx context.Context, tenantID
 		return
 	}
 	if h.AuthUserRepo != nil {
-		_ = h.AuthUserRepo.IncrementTokenVersion(ctx, user.ID)
+		if err := h.AuthUserRepo.IncrementTokenVersion(ctx, user.ID); err != nil {
+			slog.Error("vacate tenant: failed to increment token version", "user_id", user.ID, "tenant_id", tenantID, "err", err)
+		}
 	}
 	auth.InvalidateTokenVersionCache(user.ID)
 	if revoker, ok := h.Auth.(userSessionRevoker); ok && revoker != nil {
-		_ = revoker.RevokeUserSessions(ctx, user.ID)
+		if err := revoker.RevokeUserSessions(ctx, user.ID); err != nil {
+			slog.Error("vacate tenant: failed to revoke user sessions", "user_id", user.ID, "tenant_id", tenantID, "err", err)
+		}
 	}
 }
 

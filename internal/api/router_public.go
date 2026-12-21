@@ -23,7 +23,7 @@ type WorkerHealthReporter interface {
 func registerPublicRoutes(r *gin.Engine, d Deps, h *Handlers, healthHandler gin.HandlerFunc) {
 	r.GET("/healthz", healthHandler)
 	r.GET("/metrics", metricsAuthForEnv(d.AppEnv, d.MetricsSecret), h.Metrics)
-	r.GET("/p/:token", h.PaymentPage)
+	r.GET("/p/:token", h.IPRateLimit(60.0/60, 30), h.PaymentPage)
 	r.POST("/webhooks/cashfree", h.CashfreeWebhook)
 	r.POST("/webhooks/cashfree/payouts", h.CashfreePayoutWebhook)
 	r.POST("/webhooks/cashfree/settlements", h.CashfreeSettlementWebhook)
