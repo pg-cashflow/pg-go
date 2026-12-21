@@ -499,7 +499,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 
 	payoutRepo := postgres.NewPayoutRepo(appPool, scopedDB, financeSvc).WithPlatformOpsPool(platformOpsPool)
-	attendanceRepo := postgres.NewAttendanceRepo(appPool)
+	attendanceRepo := postgres.NewAttendanceRepo(scopedDB)
 	attendanceSvc := attendance.NewService(appPool, attendanceRepo, payoutRepo)
 	bankTxnRepo := postgres.NewBankTransactionRepo(scopedDB)
 	bankAccountRepo := postgres.NewBankAccountRepo(scopedDB)

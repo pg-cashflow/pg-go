@@ -122,14 +122,14 @@ func ValidateMaintBootstrapRole(ctx context.Context, pool *pgxpool.Pool) error {
 
 // ValidateRolesConfig validates inspected roles against security requirements.
 func ValidateRolesConfig(maintInfo, appInfo RoleInfo, maintURL, appURL, appEnv string) error {
-	if appEnv == "production" {
+	if appEnv == "production" || appEnv == "staging" {
 		if maintURL == appURL {
-			return errors.New("DATABASE_URL and DATABASE_MAINT_URL must differ in production")
+			return fmt.Errorf("DATABASE_URL and DATABASE_MAINT_URL must differ in %s", appEnv)
 		}
 
 		// Maintenance pool checks
 		if maintInfo.RoleName != "pgapp_maint" {
-			return fmt.Errorf("maintPool connected as '%s'; production maintenance pool requires 'pgapp_maint'", maintInfo.RoleName)
+			return fmt.Errorf("maintPool connected as '%s'; %s maintenance pool requires 'pgapp_maint'", maintInfo.RoleName, appEnv)
 		}
 		if !maintInfo.HasAppRoleMember {
 			return errors.New("maintPool role must have membership in 'pgapp_app' (pg_has_role(session_user, 'pgapp_app', 'MEMBER')) for scoped transactions")
@@ -146,7 +146,7 @@ func ValidateRolesConfig(maintInfo, appInfo RoleInfo, maintURL, appURL, appEnv s
 
 		// Application pool checks
 		if appInfo.RoleName != "pgapp_app" {
-			return fmt.Errorf("appPool connected as '%s'; production app pool requires 'pgapp_app'", appInfo.RoleName)
+			return fmt.Errorf("appPool connected as '%s'; %s app pool requires 'pgapp_app'", appInfo.RoleName, appEnv)
 		}
 		if !appInfo.HasAppRoleMember {
 			return errors.New("appPool role must have membership in 'pgapp_app' (pg_has_role(session_user, 'pgapp_app', 'MEMBER'))")

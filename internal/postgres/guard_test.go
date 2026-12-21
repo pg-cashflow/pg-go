@@ -128,6 +128,65 @@ func TestValidateRolesConfig_Production(t *testing.T) {
 	})
 }
 
+func TestValidateRolesConfig_Staging(t *testing.T) {
+	validMaint := RoleInfo{
+		RoleName:         "pgapp_maint",
+		IsSuperuser:      false,
+		BypassRLS:        false,
+		IsTableOwner:     false,
+		HasAppRoleMember: true,
+	}
+	validApp := RoleInfo{
+		RoleName:         "pgapp_app",
+		IsSuperuser:      false,
+		BypassRLS:        false,
+		IsTableOwner:     false,
+		HasAppRoleMember: true,
+	}
+	maintURL := "postgres://pgapp_maint:secret@localhost:5432/pgapp_staging"
+	appURL := "postgres://pgapp_app:secret@localhost:5432/pgapp_staging"
+
+	t.Run("valid staging config passes", func(t *testing.T) {
+		if err := ValidateRolesConfig(validMaint, validApp, maintURL, appURL, "staging"); err != nil {
+			t.Fatalf("expected valid staging config to pass, got: %v", err)
+		}
+	})
+
+	t.Run("fails when URLs match in staging", func(t *testing.T) {
+		err := ValidateRolesConfig(validMaint, validApp, appURL, appURL, "staging")
+		if err == nil || !strings.Contains(err.Error(), "must differ in staging") {
+			t.Fatalf("expected staging URL mismatch error, got: %v", err)
+		}
+	})
+
+	t.Run("fails when maintPool is wrong role in staging", func(t *testing.T) {
+		badMaint := validMaint
+		badMaint.RoleName = "postgres"
+		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "staging")
+		if err == nil || !strings.Contains(err.Error(), "staging maintenance pool requires 'pgapp_maint'") {
+			t.Fatalf("expected staging maintPool role error, got: %v", err)
+		}
+	})
+
+	t.Run("fails when appPool is wrong role in staging", func(t *testing.T) {
+		badApp := validApp
+		badApp.RoleName = "pgapp_maint"
+		err := ValidateRolesConfig(validMaint, badApp, maintURL, appURL, "staging")
+		if err == nil || !strings.Contains(err.Error(), "staging app pool requires 'pgapp_app'") {
+			t.Fatalf("expected staging appPool role error, got: %v", err)
+		}
+	})
+
+	t.Run("fails when appPool has BYPASSRLS in staging", func(t *testing.T) {
+		badApp := validApp
+		badApp.BypassRLS = true
+		err := ValidateRolesConfig(validMaint, badApp, maintURL, appURL, "staging")
+		if err == nil || !strings.Contains(err.Error(), "BYPASSRLS") {
+			t.Fatalf("expected BYPASSRLS error, got: %v", err)
+		}
+	})
+}
+
 func TestValidateRolesConfig_Development(t *testing.T) {
 	devMaint := RoleInfo{RoleName: "postgres", IsSuperuser: true}
 	devApp := RoleInfo{RoleName: "postgres", IsSuperuser: true}

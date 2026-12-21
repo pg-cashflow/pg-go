@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
@@ -20,11 +19,11 @@ var (
 )
 
 type AttendanceRepo struct {
-	pool *pgxpool.Pool
+	db DBTX
 }
 
-func NewAttendanceRepo(pool *pgxpool.Pool) *AttendanceRepo {
-	return &AttendanceRepo{pool: pool}
+func NewAttendanceRepo(db DBTX) *AttendanceRepo {
+	return &AttendanceRepo{db: db}
 }
 
 // ----------------------------------------------------------------------------
@@ -47,7 +46,7 @@ func (r *AttendanceRepo) CreateStaffProfile(ctx context.Context, staff domain.St
 	`
 
 	var out domain.StaffProfile
-	err := r.pool.QueryRow(ctx, query,
+	err := r.db.QueryRow(ctx, query,
 		staff.ID,
 		staff.PropertyID,
 		staff.PayeeID,
@@ -89,7 +88,7 @@ func (r *AttendanceRepo) GetStaffProfile(ctx context.Context, propertyID, staffI
 	`
 
 	var out domain.StaffProfile
-	err := r.pool.QueryRow(ctx, query, propertyID, staffID).Scan(
+	err := r.db.QueryRow(ctx, query, propertyID, staffID).Scan(
 		&out.ID,
 		&out.PropertyID,
 		&out.PayeeID,
@@ -124,7 +123,7 @@ func (r *AttendanceRepo) ListStaffProfiles(ctx context.Context, propertyID uuid.
 		ORDER BY name ASC;
 	`
 
-	rows, err := r.pool.Query(ctx, query, propertyID, onlyActive)
+	rows, err := r.db.Query(ctx, query, propertyID, onlyActive)
 	if err != nil {
 		return nil, fmt.Errorf("list staff profiles: %w", err)
 	}
@@ -161,7 +160,7 @@ func (r *AttendanceRepo) UpdateStaffProfileStatus(ctx context.Context, propertyI
 		SET status = $1, effective_to = $2, updated_at = NOW()
 		WHERE property_id = $3 AND id = $4;
 	`
-	cmd, err := r.pool.Exec(ctx, query, status, effectiveTo, propertyID, staffID)
+	cmd, err := r.db.Exec(ctx, query, status, effectiveTo, propertyID, staffID)
 	if err != nil {
 		return fmt.Errorf("update staff profile status: %w", err)
 	}
@@ -185,7 +184,7 @@ func (r *AttendanceRepo) GetLeavePolicy(ctx context.Context, propertyID uuid.UUI
 
 	var p domain.LeavePolicy
 	var rawHolidays []byte
-	err := r.pool.QueryRow(ctx, query, propertyID).Scan(
+	err := r.db.QueryRow(ctx, query, propertyID).Scan(
 		&p.ID,
 		&p.PropertyID,
 		&p.MonthlyFreeLeaveDays,
@@ -238,7 +237,7 @@ func (r *AttendanceRepo) UpsertLeavePolicy(ctx context.Context, policy domain.Le
 
 	var out domain.LeavePolicy
 	var rawHolidays []byte
-	err = r.pool.QueryRow(ctx, query,
+	err = r.db.QueryRow(ctx, query,
 		policy.PropertyID,
 		policy.MonthlyFreeLeaveDays,
 		holidaysJSON,
@@ -328,7 +327,7 @@ func (r *AttendanceRepo) ListAttendanceForMonth(ctx context.Context, propertyID 
 		ORDER BY work_date ASC, staff_id ASC;
 	`
 
-	rows, err := r.pool.Query(ctx, query, propertyID, start, end)
+	rows, err := r.db.Query(ctx, query, propertyID, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("list attendance for month: %w", err)
 	}
@@ -373,7 +372,7 @@ func (r *AttendanceRepo) ListAttendanceForStaffMonth(ctx context.Context, proper
 		ORDER BY work_date ASC;
 	`
 
-	rows, err := r.pool.Query(ctx, query, propertyID, staffID, start, end)
+	rows, err := r.db.Query(ctx, query, propertyID, staffID, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("list staff attendance: %w", err)
 	}
@@ -517,7 +516,7 @@ func (r *AttendanceRepo) GetWageCalculation(ctx context.Context, propertyID, sta
 	`
 
 	var out domain.WageCalculation
-	err := r.pool.QueryRow(ctx, query, propertyID, staffID, cycleMonth).Scan(
+	err := r.db.QueryRow(ctx, query, propertyID, staffID, cycleMonth).Scan(
 		&out.ID,
 		&out.PropertyID,
 		&out.StaffID,
@@ -565,7 +564,7 @@ func (r *AttendanceRepo) ListWageCalculationsForMonth(ctx context.Context, prope
 		ORDER BY staff_id ASC;
 	`
 
-	rows, err := r.pool.Query(ctx, query, propertyID, cycleMonth)
+	rows, err := r.db.Query(ctx, query, propertyID, cycleMonth)
 	if err != nil {
 		return nil, fmt.Errorf("list wage calculations: %w", err)
 	}
