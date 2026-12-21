@@ -72,7 +72,7 @@ CREATE INDEX IF NOT EXISTS idx_payout_batch_approval_cases_checker
 ALTER TABLE platform_payout_batch_approval_cases ENABLE ROW LEVEL SECURITY;
 ALTER TABLE platform_payout_batch_approval_cases FORCE ROW LEVEL SECURITY;
 
-REVOKE ALL ON platform_payout_batch_approval_cases FROM PUBLIC, pgapp_app, pgapp_worker;
+REVOKE ALL ON platform_payout_batch_approval_cases FROM PUBLIC, pgapp_app, pgapp_worker, pgapp_maint;
 GRANT SELECT, INSERT, UPDATE ON platform_payout_batch_approval_cases TO pgapp_platform_ops;
 GRANT SELECT ON platform_payout_batch_approval_cases TO pgapp_maint;
 

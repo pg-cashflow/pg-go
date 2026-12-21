@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,23 +32,38 @@ func TestAuthAuditEventsAppInsertOnlyAndAppendOnly(t *testing.T) {
 	eventID := uuid.New()
 	actorID := uuid.New()
 
+	event := AuthAuditEvent{
+		ID:                  eventID,
+		EventType:           "auth.login",
+		Outcome:             "success",
+		ActorID:             &actorID,
+		SubjectUserID:       &actorID,
+		AuthMethod:          "firebase",
+		ClientIPFingerprint: AuthAuditFingerprint("test-secret", "client_ip", "127.0.0.1"),
+	}
+
 	err := WithinTx(ctx, pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SET LOCAL ROLE pgapp_app"); err != nil {
 			return fmt.Errorf("set local role pgapp_app: %w", err)
 		}
 		repo := NewAuthAuditRepo(tx)
-		return repo.Record(ctx, AuthAuditEvent{
-			ID:                  eventID,
-			EventType:           "auth.login",
-			Outcome:             "success",
-			ActorID:             &actorID,
-			SubjectUserID:       &actorID,
-			AuthMethod:          "firebase",
-			ClientIPFingerprint: AuthAuditFingerprint("test-secret", "client_ip", "127.0.0.1"),
-		})
+		if err := repo.Record(ctx, event); err != nil {
+			return fmt.Errorf("first insert: %w", err)
+		}
+		if err := repo.Record(ctx, event); err != nil {
+			return fmt.Errorf("duplicate insert must be harmless: %w", err)
+		}
+		return nil
 	})
 	if err != nil {
 		t.Fatalf("pgapp_app insert into auth_audit_events failed: %v", err)
+	}
+	var insertedCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM auth_audit_events WHERE id = $1`, eventID).Scan(&insertedCount); err != nil {
+		t.Fatalf("count auth_audit_events by id: %v", err)
+	}
+	if insertedCount != 1 {
+		t.Fatalf("expected exactly 1 row after duplicate insert of %s, got %d", eventID, insertedCount)
 	}
 	defer func() {
 		// Cleanup via trigger bypass is intentionally blocked; test uses unique IDs.
@@ -115,6 +131,18 @@ func TestAuthAuditEventsAppInsertOnlyAndAppendOnly(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("select denial check failed: %v", err)
+	}
+
+	// Verify append-only trigger blocks UPDATE and DELETE independently of role grants (as table owner).
+	if _, updErr := pool.Exec(ctx, `UPDATE auth_audit_events SET outcome = 'failure' WHERE id = $1`, eventID); updErr == nil {
+		t.Fatal("expected append-only trigger to block privileged UPDATE on auth_audit_events")
+	} else if !strings.Contains(updErr.Error(), "append-only") {
+		t.Fatalf("expected append-only trigger error on UPDATE, got: %v", updErr)
+	}
+	if _, delErr := pool.Exec(ctx, `DELETE FROM auth_audit_events WHERE id = $1`, eventID); delErr == nil {
+		t.Fatal("expected append-only trigger to block privileged DELETE on auth_audit_events")
+	} else if !strings.Contains(delErr.Error(), "append-only") {
+		t.Fatalf("expected append-only trigger error on DELETE, got: %v", delErr)
 	}
 }
 
