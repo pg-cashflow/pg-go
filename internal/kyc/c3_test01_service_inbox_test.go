@@ -77,10 +77,16 @@ func (s *c3InboxStore) enqueue(item *kycsvc.KYCInboxItem) {
 }
 
 func (s *c3InboxStore) ListPendingInboxIDs(_ context.Context, limit int) ([]int64, error) {
+	now := time.Now().UTC()
 	var out []int64
 	for _, id := range s.pendingOrder {
 		it := s.items[id]
-		if it != nil && it.ProcessingStatus == "received" {
+		if it == nil {
+			continue
+		}
+		eligible := (it.ProcessingStatus == "received" || it.ProcessingStatus == "failed") &&
+			(it.NextRetryAt == nil || !it.NextRetryAt.After(now))
+		if eligible {
 			out = append(out, id)
 			if limit > 0 && len(out) >= limit {
 				break
@@ -90,19 +96,29 @@ func (s *c3InboxStore) ListPendingInboxIDs(_ context.Context, limit int) ([]int6
 	return out, nil
 }
 
+// LockAndClaimInboxTx mirrors the production claim predicate in
+// internal/postgres/kyc_inbox_repo.go:71-81:
+// only 'received'/'failed' with due next_retry_at, or 'processing' with an
+// expired lease may be claimed. Terminal states ('processed', 'duplicate',
+// 'dead_letter') are never reclaimable.
 func (s *c3InboxStore) LockAndClaimInboxTx(_ context.Context, _ pgx.Tx, id int64, lease time.Duration) (*kycsvc.KYCInboxItem, error) {
 	it, ok := s.items[id]
 	if !ok {
 		return nil, nil
 	}
-	if it.ProcessingStatus == "processing" && it.LeaseExpiresAt != nil && it.LeaseExpiresAt.After(time.Now()) {
+	now := time.Now().UTC()
+	eligibleStatus := (it.ProcessingStatus == "received" || it.ProcessingStatus == "failed") &&
+		(it.NextRetryAt == nil || !it.NextRetryAt.After(now))
+	expiredLease := it.ProcessingStatus == "processing" &&
+		it.LeaseExpiresAt != nil && !it.LeaseExpiresAt.After(now)
+	if !eligibleStatus && !expiredLease {
 		return nil, nil
 	}
 	it.Attempts++
 	it.ProcessingStatus = "processing"
 	tok := uuid.New().String()
 	it.ClaimToken = &tok
-	exp := time.Now().Add(lease)
+	exp := now.Add(lease)
 	it.LeaseExpiresAt = &exp
 	cp := *it
 	return &cp, nil
@@ -323,9 +339,43 @@ func TestC3TEST01_RealServiceAndInboxWorker_DifferentTimestampsIdempotent(t *tes
 			inbox.items[1].ProcessingStatus, inbox.items[2].ProcessingStatus)
 	}
 
-	// Explicit worker retry of item 2 must preserve full idempotency.
+	// Already-processed item 2 MUST NOT be reclaimable (matches production WHERE clause).
+	attemptsBefore := inbox.items[2].Attempts
 	if err := worker.ProcessSingleItem(context.Background(), 2); err != nil {
-		t.Fatalf("retry ProcessSingleItem(2): %v", err)
+		t.Fatalf("ProcessSingleItem(processed 2): %v", err)
+	}
+	if inbox.items[2].Attempts != attemptsBefore {
+		t.Fatalf("processed item 2 must not be reclaimed: attempts %d -> %d", attemptsBefore, inbox.items[2].Attempts)
+	}
+
+	// Failed-item retry scenario: an eligible 'failed' delivery with an expired next_retry_at
+	// IS reclaimed by the worker and processed idempotently through real kyc.Service.
+	retryAt := now.Add(-1 * time.Second)
+	ts3 := fmt.Sprintf("%d", now.Add(-5*time.Second).Unix())
+	inbox.enqueue(&kycsvc.KYCInboxItem{
+		ID:               3,
+		Provider:         "cashfree",
+		EventHash:        hashC3Event(ts3, rawPayload),
+		EventTimestamp:   ts3,
+		VerificationID:   &vendorRef,
+		ReferenceID:      &cfRef,
+		EventType:        &evType,
+		Status:           &status,
+		Payload:          opPayload,
+		ProcessingStatus: "failed",
+		Attempts:         1,
+		MaxAttempts:      5,
+		NextRetryAt:      &retryAt,
+		ReceivedAt:       now.Add(-5 * time.Second),
+	})
+	if err := worker.ProcessSingleItem(context.Background(), 3); err != nil {
+		t.Fatalf("retry failed item 3: %v", err)
+	}
+	if inbox.items[3].ProcessingStatus != "processed" {
+		t.Fatalf("expected failed retry item 3 to finish processed, got %q", inbox.items[3].ProcessingStatus)
+	}
+	if inbox.items[3].Attempts != 2 {
+		t.Fatalf("expected failed retry item 3 attempts=2, got %d", inbox.items[3].Attempts)
 	}
 
 	if repo.verification.Status != domain.KYCStatusPendingManualReview {

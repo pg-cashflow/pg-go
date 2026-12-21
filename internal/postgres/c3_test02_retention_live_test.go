@@ -3,29 +3,80 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
 
 // TestLiveKYCInboxRepo_C3TEST02_RetentionAndSkipLocked verifies
-// PurgeProcessedInbox against a live PostgreSQL >= 17 disposable test database:
-//   - Skips cleanly when TEST_DATABASE_URL is absent (via setupLiveTestPool).
-//   - Rejects PostgreSQL < 17 (via testutil.ValidateLiveTestPool).
+// PurgeProcessedInbox against a live PostgreSQL >= 17 disposable test database
+// using the actual production worker role (TEST_WORKER_DATABASE_URL -> pgapp_worker):
+//   - Skips cleanly when TEST_WORKER_DATABASE_URL is absent.
+//   - Rejects non-allowlisted databases and PostgreSQL < 17 via ValidateLiveTestPool.
+//   - Asserts current_user = 'pgapp_worker' with NOSUPERUSER and NOBYPASSRLS.
 //   - Seeds all 6 inbox statuses older than 30 days plus recent/null edge cases.
 //   - Verifies FOR UPDATE SKIP LOCKED skips a row locked by another transaction.
 //   - Verifies exact deletion counts and surviving rows.
 //
 // NOTE: A skipped run is NOT a passed integration gate. Execute with
-// TEST_DATABASE_URL pointing to an allowlisted PostgreSQL >= 17 test DB.
+// TEST_WORKER_DATABASE_URL pointing to an allowlisted PostgreSQL >= 17 test DB.
 func TestLiveKYCInboxRepo_C3TEST02_RetentionAndSkipLocked(t *testing.T) {
-	pool, _ := setupLiveTestPool(t, 30*time.Second)
-	if pool == nil {
-		return
+	if testing.Short() {
+		t.Skip("skipping live Postgres test in -short mode")
+	}
+	workerURL := strings.TrimSpace(os.Getenv("TEST_WORKER_DATABASE_URL"))
+	if workerURL == "" {
+		if os.Getenv("REQUIRE_DB") == "1" {
+			t.Fatalf("REQUIRE_DB=1 but TEST_WORKER_DATABASE_URL is missing or empty")
+		}
+		t.Skip("TEST_WORKER_DATABASE_URL not set, skipping live pgapp_worker retention test")
+	}
+	// Apply the exact same pre-connect URL safety validation as TEST_DATABASE_URL
+	// (loopback-only unless ALLOW_REMOTE_TEST_DB=1, forbid service/servicefile,
+	// reject matches against PROD_DATABASE_URL / STAGING_DATABASE_URL).
+	if err := testutil.ValidateTestURL(workerURL); err != nil {
+		t.Fatalf("TEST_WORKER_DATABASE_URL rejected by live test safety guard: %v", err)
 	}
 
-	ctx := context.Background()
+	ctx, cancelSetup := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelSetup()
+
+	pool, err := NewPool(ctx, workerURL)
+	if err != nil {
+		t.Fatalf("connect TEST_WORKER_DATABASE_URL: %v", err)
+	}
+	t.Cleanup(func() { pool.Close() })
+
+	if err := testutil.ValidateLiveTestPool(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prove the connection uses the production worker permission boundary
+	// (no superuser, no BYPASSRLS).
+	var currentUser string
+	var isSuper, bypassRLS bool
+	if err := pool.QueryRow(ctx, `
+		SELECT current_user, r.rolsuper, r.rolbypassrls
+		FROM pg_roles r
+		WHERE r.rolname = current_user
+	`).Scan(&currentUser, &isSuper, &bypassRLS); err != nil {
+		t.Fatalf("inspect worker role privileges: %v", err)
+	}
+	if currentUser != "pgapp_worker" {
+		t.Fatalf("expected current_user=pgapp_worker, got %q", currentUser)
+	}
+	if isSuper {
+		t.Fatalf("pgapp_worker must have NOSUPERUSER")
+	}
+	if bypassRLS {
+		t.Fatalf("pgapp_worker must have NOBYPASSRLS")
+	}
+
+	ctx = context.Background()
 	repo := NewKYCInboxRepo(pool, NewKYCRepo(pool))
 	prefix := "c3test02_" + uuid.New().String() + "_"
 
