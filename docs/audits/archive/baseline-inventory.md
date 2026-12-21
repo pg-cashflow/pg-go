@@ -1,8 +1,8 @@
 # PG Cashflow — Baseline & Inventory Report (Gate 0–2)
 
 **Document Reference:** `BASELINE_REPORT.md`  
-**Standard:** Evidence-Driven Engineering Flow ([ENGINEERING_FLOW.md](file:///c:/Users/divak/Downloads/pg-go/ENGINEERING_FLOW.md))  
-**Invariant Register:** [FINANCIAL_INVARIANTS.md](file:///c:/Users/divak/Downloads/pg-go/FINANCIAL_INVARIANTS.md)  
+**Standard:** Evidence-Driven Engineering Flow ([engineering-flow.md](../../engineering/engineering-flow.md))  
+**Invariant Register:** [financial-invariants.md](../../finance/financial-invariants.md)  
 **Status:** Completed Baseline Inventory (Pre-Code-Modification Gate)
 
 ---
