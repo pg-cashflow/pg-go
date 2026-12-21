@@ -249,16 +249,16 @@ func TestAuthoritativeAuthWiredOnSensitiveRoutes_F2(t *testing.T) {
 		t.Fatalf("IssueAccessToken: %v", err)
 	}
 
-	// 1. Warm the positive token-version cache with an ordinary read
-	req1 := httptest.NewRequest(http.MethodGet, "/api/notifications", nil)
+	// 1. Warm the positive token-version cache with an allowlisted read
+	req1 := httptest.NewRequest(http.MethodGet, "/api/me/preferences", nil)
 	req1.Header.Set("Authorization", "Bearer "+tok)
 	r.ServeHTTP(httptest.NewRecorder(), req1)
 	if userRepo.calls != 1 {
 		t.Fatalf("expected 1 GetByID call on cold cache, got %d", userRepo.calls)
 	}
 
-	// 2. Second ordinary read uses cache (0 new DB calls)
-	req2 := httptest.NewRequest(http.MethodGet, "/api/notifications", nil)
+	// 2. Second allowlisted read uses cache (0 new DB calls)
+	req2 := httptest.NewRequest(http.MethodGet, "/api/me/preferences", nil)
 	req2.Header.Set("Authorization", "Bearer "+tok)
 	r.ServeHTTP(httptest.NewRecorder(), req2)
 	if userRepo.calls != 1 {

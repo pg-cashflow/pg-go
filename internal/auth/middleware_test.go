@@ -391,12 +391,12 @@ func TestTokenVersionCache_HitAvoidsDBRoundTrip(t *testing.T) {
 
 	lookup := &countingUserLookup{user: user}
 	r := gin.New()
-	r.GET("/api/notifications", RequireOwner(secret, lookup), func(c *gin.Context) {
+	r.GET("/api/me/preferences", RequireOwner(secret, lookup), func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
 
 	// Request 1: Cache miss -> lookup called
-	req1 := httptest.NewRequest(http.MethodGet, "/api/notifications", nil)
+	req1 := httptest.NewRequest(http.MethodGet, "/api/me/preferences", nil)
 	req1.Header.Set("Authorization", "Bearer "+token)
 	w1 := httptest.NewRecorder()
 	r.ServeHTTP(w1, req1)
@@ -408,7 +408,7 @@ func TestTokenVersionCache_HitAvoidsDBRoundTrip(t *testing.T) {
 	}
 
 	// Request 2: Cache hit -> lookup NOT called again
-	req2 := httptest.NewRequest(http.MethodGet, "/api/notifications", nil)
+	req2 := httptest.NewRequest(http.MethodGet, "/api/me/preferences", nil)
 	req2.Header.Set("Authorization", "Bearer "+token)
 	w2 := httptest.NewRecorder()
 	r.ServeHTTP(w2, req2)
@@ -423,7 +423,7 @@ func TestTokenVersionCache_HitAvoidsDBRoundTrip(t *testing.T) {
 	InvalidateTokenVersionCache(user.ID)
 
 	// Request 3: Cache miss after invalidation -> lookup called
-	req3 := httptest.NewRequest(http.MethodGet, "/api/notifications", nil)
+	req3 := httptest.NewRequest(http.MethodGet, "/api/me/preferences", nil)
 	req3.Header.Set("Authorization", "Bearer "+token)
 	w3 := httptest.NewRecorder()
 	r.ServeHTTP(w3, req3)
@@ -456,12 +456,12 @@ func TestTokenVersionCache_RevocationAfterInvalidation(t *testing.T) {
 	lookupUser := *user
 	lookup := &countingUserLookup{user: &lookupUser}
 	r := gin.New()
-	r.GET("/api/notifications", RequireOwner(secret, lookup), func(c *gin.Context) {
+	r.GET("/api/me/preferences", RequireOwner(secret, lookup), func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
 
 	// Request 1: Valid
-	req1 := httptest.NewRequest(http.MethodGet, "/api/notifications", nil)
+	req1 := httptest.NewRequest(http.MethodGet, "/api/me/preferences", nil)
 	req1.Header.Set("Authorization", "Bearer "+token)
 	w1 := httptest.NewRecorder()
 	r.ServeHTTP(w1, req1)
@@ -473,7 +473,7 @@ func TestTokenVersionCache_RevocationAfterInvalidation(t *testing.T) {
 	lookupUser.TokenVersion = 2
 
 	// Request 2 without invalidation: still passes due to cache on allowlisted safe GET
-	req2 := httptest.NewRequest(http.MethodGet, "/api/notifications", nil)
+	req2 := httptest.NewRequest(http.MethodGet, "/api/me/preferences", nil)
 	req2.Header.Set("Authorization", "Bearer "+token)
 	w2 := httptest.NewRecorder()
 	r.ServeHTTP(w2, req2)
@@ -485,7 +485,7 @@ func TestTokenVersionCache_RevocationAfterInvalidation(t *testing.T) {
 	InvalidateTokenVersionCache(user.ID)
 
 	// Request 3 after invalidation: 403 Forbidden
-	req3 := httptest.NewRequest(http.MethodGet, "/api/notifications", nil)
+	req3 := httptest.NewRequest(http.MethodGet, "/api/me/preferences", nil)
 	req3.Header.Set("Authorization", "Bearer "+token)
 	w3 := httptest.NewRecorder()
 	r.ServeHTTP(w3, req3)
@@ -518,12 +518,12 @@ func TestFinancialMutations_BypassTokenVersionCache(t *testing.T) {
 	r.POST("/api/owner/finance/expenses", RequireOwner(secret, lookup), func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
-	r.GET("/api/notifications", RequireOwner(secret, lookup), func(c *gin.Context) {
+	r.GET("/api/me/preferences", RequireOwner(secret, lookup), func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
 
-	// 1. Allowlisted safe GET /api/notifications populates the cache
-	reqGet := httptest.NewRequest(http.MethodGet, "/api/notifications", nil)
+	// 1. Allowlisted safe GET /api/me/preferences populates the cache
+	reqGet := httptest.NewRequest(http.MethodGet, "/api/me/preferences", nil)
 	reqGet.Header.Set("Authorization", "Bearer "+token)
 	wGet := httptest.NewRecorder()
 	r.ServeHTTP(wGet, reqGet)
@@ -534,8 +534,8 @@ func TestFinancialMutations_BypassTokenVersionCache(t *testing.T) {
 	// 2. Token version bumped in DB (simulating revocation on another instance without local cache eviction)
 	lookupUser.TokenVersion = 2
 
-	// 3. Allowlisted GET /api/notifications still succeeds because safe read route uses cache
-	reqGet2 := httptest.NewRequest(http.MethodGet, "/api/notifications", nil)
+	// 3. Allowlisted GET /api/me/preferences still succeeds because safe read route uses cache
+	reqGet2 := httptest.NewRequest(http.MethodGet, "/api/me/preferences", nil)
 	reqGet2.Header.Set("Authorization", "Bearer "+token)
 	wGet2 := httptest.NewRecorder()
 	r.ServeHTTP(wGet2, reqGet2)
@@ -1124,10 +1124,10 @@ func TestAuthoritativePrivilegedMFAElevationRevalidation(t *testing.T) {
 		ResetRevokedFamilyCache()
 		users := &sessionFamilyUserLookup{mockUserLookup: &mockUserLookup{user: ownerUser}}
 		r := gin.New()
-		r.GET("/api/notifications", RequireAuthenticatedRole(secret, users), func(c *gin.Context) {
+		r.GET("/api/me/preferences", RequireAuthenticatedRole(secret, users), func(c *gin.Context) {
 			c.Status(http.StatusOK)
 		})
-		req := httptest.NewRequest(http.MethodGet, "/api/notifications", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/me/preferences", nil)
 		req.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)

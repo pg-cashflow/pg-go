@@ -738,7 +738,6 @@ func sweepExpiredCaches(now time.Time) {
 // not listed here defaults to authoritative database validation.
 var safeAuthCacheReadPaths = map[string]bool{
 	"/api/me/preferences": true,
-	"/api/notifications":  true,
 }
 
 // isSafeAuthCacheRead reports whether the incoming HTTP request is explicitly allowlisted

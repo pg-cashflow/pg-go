@@ -14,6 +14,11 @@ import (
 func TestIsSafeAuthCacheRead_FailClosedAllowlist(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
+	// Exact-map assertion: reject any additional allowlist entry.
+	if len(safeAuthCacheReadPaths) != 1 || !safeAuthCacheReadPaths["/api/me/preferences"] {
+		t.Fatalf("safeAuthCacheReadPaths must contain only /api/me/preferences, got %v", safeAuthCacheReadPaths)
+	}
+
 	cases := []struct {
 		name   string
 		method string
@@ -30,9 +35,11 @@ func TestIsSafeAuthCacheRead_FailClosedAllowlist(t *testing.T) {
 		{name: "HEAD preferences", method: http.MethodHead, path: "/api/me/preferences", want: false},
 		{name: "unknown method", method: "PROPFIND", path: "/api/notifications", want: false},
 
-		// Explicitly allowlisted low-risk read-only GET routes (exact match only).
-		{name: "GET notifications", method: http.MethodGet, path: "/api/notifications", want: true},
+		// Explicitly allowlisted low-risk read-only GET route (exact match only).
 		{name: "GET preferences", method: http.MethodGet, path: "/api/me/preferences", want: true},
+
+		// Notifications expose internal IDs and financial event metadata -> MUST be authoritative.
+		{name: "GET notifications", method: http.MethodGet, path: "/api/notifications", want: false},
 
 		// Trailing-slash variants and prefix extensions MUST be authoritative.
 		{name: "GET notifications trailing slash", method: http.MethodGet, path: "/api/notifications/", want: false},
