@@ -210,7 +210,10 @@ func (w *PaymentCommandWorker) ProcessSingleCommand(ctx context.Context, id int6
 	}
 
 	if isDeadLetter && w.alerter != nil {
-		_ = w.alerter.NotifyPaymentCommandDeadLetter(ctx, cmd, execErr.Error())
+		if alertErr := w.alerter.NotifyPaymentCommandDeadLetter(ctx, cmd, execErr.Error()); alertErr != nil {
+			slog.Error("payment command worker: failed to send dead-letter alert",
+				"command_id", cmd.ID, "command_type", cmd.CommandType, "err", alertErr)
+		}
 	}
 
 	return execErr
@@ -226,11 +229,14 @@ func (w *PaymentCommandWorker) executeCommand(ctx context.Context, cmd *domain.P
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
 			return fmt.Errorf("unmarshal refund dispatch payload: %w", err)
 		}
+		if cmd.PropertyID != ([16]byte{}) && p.PropertyID != ([16]byte{}) && cmd.PropertyID != p.PropertyID {
+			return fmt.Errorf("payment command %d property mismatch: command=%s payload=%s", cmd.ID, cmd.PropertyID, p.PropertyID)
+		}
 		pctx := ctx
-		if cmd.PropertyID != p.PropertyID && p.PropertyID != [16]byte{} {
-			pctx = requestscope.WithPropertyID(ctx, p.PropertyID)
-		} else if cmd.PropertyID != [16]byte{} {
+		if cmd.PropertyID != ([16]byte{}) {
 			pctx = requestscope.WithPropertyID(ctx, cmd.PropertyID)
+		} else if p.PropertyID != ([16]byte{}) {
+			pctx = requestscope.WithPropertyID(ctx, p.PropertyID)
 		}
 		return w.refundDispatcher.DispatchRefund(pctx, p.RefundID)
 	default:

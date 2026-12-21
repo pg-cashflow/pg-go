@@ -100,15 +100,25 @@ type RewardRedeemMirrorPayload struct {
 	OccurredAt   time.Time `json:"occurred_at"`
 }
 
+// CorrectionAllocationItemPayload records the original due kind and amount for accurate
+// payment correction reversal posting.
+type CorrectionAllocationItemPayload struct {
+	AmountPaise int64  `json:"amount_paise"`
+	DueKind     string `json:"due_kind"`
+}
+
 // CorrectionMirrorPayload defines the serialized payload for payment corrections.
 type CorrectionMirrorPayload struct {
-	PropertyID         uuid.UUID  `json:"property_id"`
-	CorrectionID       uuid.UUID  `json:"correction_id"`
-	OriginalPaymentID  uuid.UUID  `json:"original_payment_id"`
-	ReversalPaymentID  *uuid.UUID `json:"reversal_payment_id,omitempty"`
-	CorrectedPaymentID *uuid.UUID `json:"corrected_payment_id,omitempty"`
-	AmountPaise        int64      `json:"amount_paise"`
-	OccurredAt         time.Time  `json:"occurred_at"`
+	PropertyID         uuid.UUID                         `json:"property_id"`
+	CorrectionID       uuid.UUID                         `json:"correction_id"`
+	OriginalPaymentID  uuid.UUID                         `json:"original_payment_id"`
+	ReversalPaymentID  *uuid.UUID                        `json:"reversal_payment_id,omitempty"`
+	CorrectedPaymentID *uuid.UUID                        `json:"corrected_payment_id,omitempty"`
+	AmountPaise        int64                             `json:"amount_paise"`
+	MatchedBy          string                            `json:"matched_by,omitempty"`
+	IsUnapplied        bool                              `json:"is_unapplied,omitempty"`
+	Allocations        []CorrectionAllocationItemPayload `json:"allocations,omitempty"`
+	OccurredAt         time.Time                         `json:"occurred_at"`
 }
 
 // PayoutReversalMirrorPayload defines the serialized payload for payout reversal ledger mirror outbox event.

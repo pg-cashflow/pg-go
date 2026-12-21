@@ -333,6 +333,29 @@ func (w *LedgerOutboxWorker) dispatch(ctx context.Context, evt *domain.LedgerOut
 		if w.mirrorer == nil {
 			return fmt.Errorf("mirrorer not configured")
 		}
+		if detailed, ok := w.mirrorer.(interface {
+			MirrorPaymentCorrectionDetailed(
+				ctx context.Context,
+				propertyID, correctionID, originalPaymentID uuid.UUID,
+				amountPaise int64,
+				matchedBy domain.MatchedBy,
+				allocations []PaymentAllocationItem,
+				isUnapplied bool,
+				at time.Time,
+			) error
+		}); ok && (p.MatchedBy != "" || len(p.Allocations) > 0 || p.IsUnapplied) {
+			allocs := make([]PaymentAllocationItem, 0, len(p.Allocations))
+			for _, a := range p.Allocations {
+				allocs = append(allocs, PaymentAllocationItem{
+					AmountPaise: a.AmountPaise,
+					DueKind:     domain.DueKind(a.DueKind),
+				})
+			}
+			return detailed.MirrorPaymentCorrectionDetailed(
+				ctx, p.PropertyID, p.CorrectionID, p.OriginalPaymentID,
+				p.AmountPaise, domain.MatchedBy(p.MatchedBy), allocs, p.IsUnapplied, p.OccurredAt,
+			)
+		}
 		return w.mirrorer.MirrorPaymentCorrection(ctx, p.PropertyID, p.CorrectionID, p.OriginalPaymentID, p.AmountPaise, p.OccurredAt)
 	case domain.LedgerOutboxPayoutReversal:
 		var p domain.PayoutReversalMirrorPayload

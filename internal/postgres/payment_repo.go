@@ -17,6 +17,10 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
+// ErrRefundAllocationMismatch indicates that a gateway refund could not be allocated across
+// the payment's dues for the full refund amount.
+var ErrRefundAllocationMismatch = errors.New("refund allocation mismatch")
+
 type PaymentRepo struct{ db DBTX }
 
 func NewPaymentRepo(db DBTX) *PaymentRepo { return &PaymentRepo{db: db} }
@@ -1397,7 +1401,7 @@ func (r *PaymentRepo) ReconcileRefundTransition(ctx context.Context, ref *domain
 					allocatedPaise += allocation.AmountPaise
 				}
 				if allocatedPaise != ref.AmountPaise {
-					return fmt.Errorf("refund %s allocation mismatch: refund=%d allocated=%d", ref.ID, ref.AmountPaise, allocatedPaise)
+					return fmt.Errorf("%w: refund %s refund=%d allocated=%d", ErrRefundAllocationMismatch, ref.ID, ref.AmountPaise, allocatedPaise)
 				}
 			}
 
@@ -1568,10 +1572,63 @@ func (r *PaymentRepo) RecordCorrection(ctx context.Context, c *domain.FinancialC
 		return err
 	}
 
-	// In-transaction universal correction outbox enqueue (C-10)
-	var origAmt int64
-	_ = r.db.QueryRow(ctx, `SELECT amount FROM payments WHERE id = $1`, c.OriginalPaymentID).Scan(&origAmt)
+	// In-transaction universal correction outbox enqueue (C-10, C4-01, C4-03)
+	var (
+		origAmt       int64
+		origMatchedBy string
+		origDueID     *uuid.UUID
+		origUnapplied bool
+	)
+	if err := r.db.QueryRow(ctx, `
+		SELECT amount, matched_by, due_id, is_unapplied
+		FROM payments
+		WHERE id = $1`, c.OriginalPaymentID,
+	).Scan(&origAmt, &origMatchedBy, &origDueID, &origUnapplied); err != nil {
+		return fmt.Errorf("read original payment for correction mirror: %w", err)
+	}
 	if origAmt > 0 {
+		var corrAllocs []domain.CorrectionAllocationItemPayload
+		allocRows, err := r.db.Query(ctx, `
+			SELECT pa.amount_paise, d.kind
+			FROM payment_allocations pa
+			JOIN dues d ON d.id = pa.due_id
+			WHERE pa.payment_id = $1
+			ORDER BY pa.id ASC`, c.OriginalPaymentID)
+		if err != nil {
+			return fmt.Errorf("read original payment allocations for correction mirror: %w", err)
+		}
+		for allocRows.Next() {
+			var amt int64
+			var kind string
+			if err := allocRows.Scan(&amt, &kind); err != nil {
+				allocRows.Close()
+				return fmt.Errorf("scan original payment allocation for correction mirror: %w", err)
+			}
+			if amt > 0 {
+				corrAllocs = append(corrAllocs, domain.CorrectionAllocationItemPayload{
+					AmountPaise: amt,
+					DueKind:     kind,
+				})
+			}
+		}
+		if err := allocRows.Err(); err != nil {
+			allocRows.Close()
+			return fmt.Errorf("iterate original payment allocations for correction mirror: %w", err)
+		}
+		allocRows.Close()
+
+		// Legacy single-due payment without payment_allocations row: look up due kind directly.
+		if len(corrAllocs) == 0 && !origUnapplied && origDueID != nil && *origDueID != uuid.Nil {
+			var kind string
+			if err := r.db.QueryRow(ctx, `SELECT kind FROM dues WHERE id = $1`, *origDueID).Scan(&kind); err != nil {
+				return fmt.Errorf("read original due kind for correction mirror: %w", err)
+			}
+			corrAllocs = append(corrAllocs, domain.CorrectionAllocationItemPayload{
+				AmountPaise: origAmt,
+				DueKind:     kind,
+			})
+		}
+
 		payload, err := json.Marshal(domain.CorrectionMirrorPayload{
 			PropertyID:         c.PropertyID,
 			CorrectionID:       c.ID,
@@ -1579,6 +1636,9 @@ func (r *PaymentRepo) RecordCorrection(ctx context.Context, c *domain.FinancialC
 			ReversalPaymentID:  c.ReversalPaymentID,
 			CorrectedPaymentID: c.CorrectedPaymentID,
 			AmountPaise:        origAmt,
+			MatchedBy:          origMatchedBy,
+			IsUnapplied:        origUnapplied,
+			Allocations:        corrAllocs,
 			OccurredAt:         c.OccurredAt,
 		})
 		if err != nil {

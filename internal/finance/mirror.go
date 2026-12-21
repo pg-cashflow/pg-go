@@ -2,6 +2,7 @@ package finance
 
 import (
 	"context"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -95,7 +96,14 @@ func (s *Service) MirrorPaymentAllocations(ctx context.Context, propertyID uuid.
 		LineKind: "cash_in",
 	})
 
-	for acct, amt := range accountTotals {
+	sortedAccts := make([]string, 0, len(accountTotals))
+	for acct := range accountTotals {
+		sortedAccts = append(sortedAccts, acct)
+	}
+	sort.Strings(sortedAccts)
+
+	for _, acct := range sortedAccts {
+		amt := accountTotals[acct]
 		lineKind := "rent_collected"
 		switch acct {
 		case domain.AcctDepositLiability:
@@ -212,7 +220,14 @@ func (s *Service) MirrorRefundAllocations(ctx context.Context, propertyID, refun
 			})
 		}
 	} else {
-		for acct, amt := range accountTotals {
+		sortedAccts := make([]string, 0, len(accountTotals))
+		for acct := range accountTotals {
+			sortedAccts = append(sortedAccts, acct)
+		}
+		sort.Strings(sortedAccts)
+
+		for _, acct := range sortedAccts {
+			amt := accountTotals[acct]
 			lineKind := "refund_reversal_dr"
 			switch acct {
 			case domain.AcctDepositLiability:
@@ -646,10 +661,26 @@ func (s *Service) MirrorDepositSettlement(
 }
 
 // MirrorPaymentCorrection posts a reversing journal for the original payment.
+// Kept for legacy correction_mirror outbox payloads that predate matched_by/allocations.
 func (s *Service) MirrorPaymentCorrection(
 	ctx context.Context,
 	propertyID, correctionID, originalPaymentID uuid.UUID,
 	amountPaise int64,
+	at time.Time,
+) error {
+	return s.MirrorPaymentCorrectionDetailed(ctx, propertyID, correctionID, originalPaymentID, amountPaise, "", nil, false, at)
+}
+
+// MirrorPaymentCorrectionDetailed posts a reversing journal matching the exact debit/credit
+// accounts of the original payment with sides swapped (C4-01). When matchedBy is empty and
+// allocations are nil (legacy in-flight outbox payload), it falls back to Dr rent_revenue / Cr cash.
+func (s *Service) MirrorPaymentCorrectionDetailed(
+	ctx context.Context,
+	propertyID, correctionID, originalPaymentID uuid.UUID,
+	amountPaise int64,
+	matchedBy domain.MatchedBy,
+	allocations []PaymentAllocationItem,
+	isUnapplied bool,
 	at time.Time,
 ) error {
 	if s == nil || s.Store == nil || amountPaise <= 0 {
@@ -658,11 +689,89 @@ func (s *Service) MirrorPaymentCorrection(
 	if at.IsZero() {
 		at = s.Now()
 	}
-	// Reversal: Dr rent_revenue, Cr cash/bank (reversing original collection)
-	lines, err := MakeLines(propertyID, correctionID, "payment_correction", at, []LineSpec{
-		{Account: domain.AcctRentRevenue, Debit: amountPaise, LineKind: "correction_reversal_dr"},
-		{Account: domain.AcctCash, Credit: amountPaise, LineKind: "correction_reversal_cr"},
+
+	// Legacy fallback for in-flight outbox events created before C4-01.
+	if matchedBy == "" && len(allocations) == 0 && !isUnapplied {
+		lines, err := MakeLines(propertyID, correctionID, "payment_correction", at, []LineSpec{
+			{Account: domain.AcctRentRevenue, Debit: amountPaise, LineKind: "correction_reversal_dr"},
+			{Account: domain.AcctCash, Credit: amountPaise, LineKind: "correction_reversal_cr"},
+		})
+		if err != nil {
+			return err
+		}
+		err = s.Store.InsertJournal(ctx, lines)
+		if err == ErrDuplicateIdempotency {
+			return nil
+		}
+		return err
+	}
+
+	crAccount := domain.AcctBank
+	if matchedBy == domain.MatchedByCash {
+		crAccount = domain.AcctCash
+	} else if matchedBy == domain.MatchedByCashfree {
+		crAccount = domain.AcctGatewayClearing
+	}
+
+	drTotals := make(map[string]int64)
+	var allocatedTotal int64
+	for _, a := range allocations {
+		if a.AmountPaise <= 0 {
+			continue
+		}
+		var drAccount string
+		switch a.DueKind {
+		case domain.DueKindDeposit:
+			drAccount = domain.AcctDepositLiability
+		case domain.DueKindElectricity, domain.DueKindWater:
+			drAccount = domain.AcctUtilityRecoveryRevenue
+		default:
+			drAccount = domain.AcctRentRevenue
+		}
+		drTotals[drAccount] += a.AmountPaise
+		allocatedTotal += a.AmountPaise
+	}
+	if isUnapplied || allocatedTotal < amountPaise {
+		remainder := amountPaise - allocatedTotal
+		if remainder > 0 {
+			if isUnapplied {
+				drTotals[domain.AcctUnappliedReceipts] += remainder
+			} else {
+				drTotals[domain.AcctRentRevenue] += remainder
+			}
+		}
+	}
+
+	sortedAccts := make([]string, 0, len(drTotals))
+	for acct := range drTotals {
+		sortedAccts = append(sortedAccts, acct)
+	}
+	sort.Strings(sortedAccts)
+
+	specs := make([]LineSpec, 0, len(sortedAccts)+1)
+	for _, acct := range sortedAccts {
+		lineKind := "correction_reversal_dr_rent"
+		switch acct {
+		case domain.AcctDepositLiability:
+			lineKind = "correction_reversal_dr_deposit"
+		case domain.AcctUtilityRecoveryRevenue:
+			lineKind = "correction_reversal_dr_utility"
+		case domain.AcctUnappliedReceipts:
+			lineKind = "correction_reversal_dr_unapplied"
+		}
+		specs = append(specs, LineSpec{
+			Account:  acct,
+			Debit:    drTotals[acct],
+			LineKind: lineKind,
+		})
+	}
+	specs = append(specs, LineSpec{
+		Account:  crAccount,
+		Credit:   amountPaise,
+		LineKind: "correction_reversal_cr",
 	})
+
+	lines, err := MakeLines(propertyID, correctionID, "payment_correction", at, specs)
 	if err != nil {
 		return err
 	}

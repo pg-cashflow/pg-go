@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
@@ -61,6 +62,20 @@ func (r *PaymentCommandRepo) InsertPaymentCommandTx(ctx context.Context, tx pgx.
 		RETURNING id, created_at`,
 		cmd.CommandType, cmd.PropertyID, cmd.SourceID, cmd.Payload, cmd.IdempotencyKey, cmd.Status, cmd.MaxAttempts,
 	).Scan(&cmd.ID, &cmd.CreatedAt)
+}
+
+// HasActiveRefundDispatchCommand reports whether a refund has a pending or processing
+// cashfree_refund_dispatch command.
+func (r *PaymentCommandRepo) HasActiveRefundDispatchCommand(ctx context.Context, refundID uuid.UUID) (bool, error) {
+	var exists bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM payment_commands
+			WHERE command_type = $1
+			  AND source_id = $2
+			  AND status IN ('pending', 'processing')
+		)`, domain.PaymentCommandRefundDispatch, refundID).Scan(&exists)
+	return exists, err
 }
 
 // ListPendingCommandIDs returns IDs of pending payment commands that are due for execution.

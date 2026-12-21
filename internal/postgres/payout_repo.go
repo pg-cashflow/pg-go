@@ -2020,6 +2020,13 @@ func (r *PayoutRepo) SettleDepartureUnderLock(ctx context.Context, params Settle
 	}
 	defer tx.Rollback(ctx)
 
+	// Acquire the same advisory lock as SettleDepositAtomic BEFORE locking tenants/dues
+	// to prevent AB-BA deadlocks and cross-path double release of the deposit (C5-08).
+	depositLockKey := fmt.Sprintf("deposit-settlement:%s", tenantID)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, depositLockKey); err != nil {
+		return nil, fmt.Errorf("acquire deposit settlement advisory lock: %w", err)
+	}
+
 	// Step 1: Lock tenant
 	var tStatus string
 	err = tx.QueryRow(ctx, `SELECT status FROM tenants WHERE id = $1 FOR UPDATE`, tenantID).Scan(&tStatus)
@@ -2028,6 +2035,18 @@ func (r *PayoutRepo) SettleDepartureUnderLock(ctx context.Context, params Settle
 	}
 	if tStatus == "vacated" {
 		return nil, errors.New("tenant is already vacated")
+	}
+
+	var depositAlreadySettled bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM deposit_settlements
+			WHERE tenant_id = $1 AND status IN ('settling', 'settled')
+		)`, tenantID).Scan(&depositAlreadySettled); err != nil {
+		return nil, fmt.Errorf("check existing deposit settlement: %w", err)
+	}
+	if depositAlreadySettled {
+		return nil, ErrDepositAlreadySettled
 	}
 
 	// Step 3: Lock all dues for this tenant

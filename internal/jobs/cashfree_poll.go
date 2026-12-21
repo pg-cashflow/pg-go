@@ -116,6 +116,12 @@ type RefundStuckAlerter interface {
 	NotifyRefundStuck(ctx context.Context, refundID, orderID string, amountPaise int64, reason string, age time.Duration) error
 }
 
+// ActiveRefundCommandChecker reports whether a refund still has a pending or processing
+// cashfree_refund_dispatch command so the poller does not cut short the retry window.
+type ActiveRefundCommandChecker interface {
+	HasActiveRefundDispatchCommand(ctx context.Context, refundID uuid.UUID) (bool, error)
+}
+
 // CashfreePollJob settles created intents whose webhook was missed, and reconciles stuck refunds.
 type CashfreePollJob struct {
 	Intents          IntentStaleLister
@@ -128,6 +134,7 @@ type CashfreePollJob struct {
 	RefundLocker     RefundOperationLocker
 	Referrals        ReferralClawback
 	RefundAlerter    RefundStuckAlerter
+	RefundCommands   ActiveRefundCommandChecker
 	SettlementSyncer  OrderSettlementSyncer
 	UnmatchedReceipts UnmatchedReceiptRecorder
 	StaleAfter        time.Duration
@@ -426,6 +433,19 @@ func (j *CashfreePollJob) pollSingleRefund(ctx context.Context, now time.Time, r
 			// If older than 15 minutes without visibility, transition to needs_review.
 			refundAge := now.Sub(ref.CreatedAt)
 			if refundAge > 15*time.Minute {
+				if j.RefundCommands != nil {
+					active, chkErr := j.RefundCommands.HasActiveRefundDispatchCommand(ctx, ref.ID)
+					if chkErr != nil {
+						log.Error("cashfree poll: failed to check active refund dispatch command; leaving initiated",
+							"order_id", orderID, "refund_id", refundID, "err", chkErr)
+						return chkErr
+					}
+					if active {
+						log.Info("cashfree poll: refund dispatch command still active; skipping premature needs_review",
+							"order_id", orderID, "refund_id", refundID, "age_min", int(refundAge.Minutes()))
+						return nil
+					}
+				}
 				marker, ok := j.Refunds.(RefundNeedsReviewMarker)
 				if !ok {
 					log.Error("cashfree poll: refund store does not implement RefundNeedsReviewMarker; refusing unsafe needs_review transition",

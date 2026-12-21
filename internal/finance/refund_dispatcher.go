@@ -59,7 +59,7 @@ func (d *RefundGatewayDispatcher) DispatchRefund(ctx context.Context, refundID u
 		return fmt.Errorf("refund dispatcher: payment repo not configured")
 	}
 
-	// R4: Mutual exclusion - acquire a 30s database lease (resource_leases) for refundID
+	// R4: Mutual exclusion - acquire a 120s database lease (resource_leases) for refundID
 	if d.locker != nil {
 		acquired, unlock, err := d.locker.TryLockRefundOperation(ctx, refundID)
 		if err != nil {
@@ -143,13 +143,21 @@ func (d *RefundGatewayDispatcher) DispatchRefund(ctx context.Context, refundID u
 		// retries with backoff and the same deterministic idempotency key, and raises a
 		// dead-letter alert if the limit is exhausted. Moving to needs_review here would stop
 		// automated retries for a refund that was never created.
-		if isRateLimitError(cfErr) {
-			return fmt.Errorf("refund dispatcher: cashfree rate limited refund %s; will retry with same idempotency key: %w", ref.ID, cfErr)
+		// The same applies to 401/403 (credential or IP-allowlist configuration faults).
+		if isRateLimitError(cfErr) || isAuthConfigError(cfErr) {
+			return fmt.Errorf("refund dispatcher: cashfree transient/config fault for refund %s; will retry with same idempotency key: %w", ref.ID, cfErr)
 		}
 
 		// R6: Resolve ambiguous create by querying gateway first.
 		resolved, recoverErr := d.recoverAmbiguousCreate(ctx, orderID, refundRef, ref, cfNote, cfErr)
 		if recoverErr != nil {
+			// For transient 5xx/408/transport errors where status lookup was inconclusive or 404,
+			// return the error so the command worker retries with the exact same idempotency key
+			// (12 attempts, ~66-72 min with backoff/jitter). Validation mismatches and non-transient
+			// conflicts still escalate to needs_review immediately.
+			if errors.Is(recoverErr, errRetryableAmbiguousCreate) {
+				return recoverErr
+			}
 			// Inconclusive status from gateway: transition to needs_review and stop automated creation retries
 			ref.Status = "needs_review"
 			if reconErr := d.repo.ReconcileRefundTransition(ctx, ref, "needs_review"); reconErr != nil {
@@ -187,6 +195,17 @@ func (d *RefundGatewayDispatcher) DispatchRefund(ctx context.Context, refundID u
 	ref.ProviderRefundID = &cfResp.CFRefundID
 
 	if err := d.repo.ReconcileRefundTransition(ctx, ref, respStatus); err != nil {
+		if errors.Is(err, postgres.ErrRefundAllocationMismatch) {
+			slog.Error("refund dispatcher: allocation mismatch rolled back reconcile; persisting gateway identity as needs_review",
+				"error", err, "refund_id", ref.ID, "cf_refund_id", cfResp.CFRefundID)
+			ref.Status = domain.RefundStatusNeedsReview
+			if reconErr := d.repo.ReconcileRefundTransition(ctx, ref, domain.RefundStatusNeedsReview); reconErr != nil {
+				slog.Error("refund dispatcher: persist needs_review after allocation mismatch failed",
+					"error", reconErr, "refund_id", ref.ID, "cf_refund_id", cfResp.CFRefundID)
+				return fmt.Errorf("refund dispatcher: allocation mismatch (%v); persist needs_review: %w", err, reconErr)
+			}
+			return nil
+		}
 		return fmt.Errorf("refund dispatcher: reconcile refund %s status %s: %w", ref.ID, respStatus, err)
 	}
 
@@ -215,6 +234,15 @@ func isRateLimitError(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusTooManyRequests
 }
 
+// isAuthConfigError reports a Cashfree 401 or 403 response (credential/IP-allowlist fault).
+func isAuthConfigError(err error) bool {
+	var apiErr *cashfree.APIError
+	return errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden)
+}
+
+// errRetryableAmbiguousCreate marks an ambiguous 5xx/408/transport failure whose status check was inconclusive.
+var errRetryableAmbiguousCreate = errors.New("retryable ambiguous refund create")
+
 // recoverAmbiguousCreate resolves an ambiguous CreateRefund failure by consulting the gateway.
 func (d *RefundGatewayDispatcher) recoverAmbiguousCreate(ctx context.Context, orderID, refundRef string, ref *domain.GatewayRefund, note string, cause error) (*cashfree.RefundDetails, error) {
 	ambiguous := fmt.Errorf("cashfree refund ambiguous error: %w", cause)
@@ -240,10 +268,15 @@ func (d *RefundGatewayDispatcher) recoverAmbiguousCreate(ctx context.Context, or
 	if errors.As(fetchErr, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
 		// A 404 immediately following an ambiguous 5xx or timeout does not prove absence.
 		// Read replication lag can hide newly created records at the provider.
-		// Do not rotate the idempotency key: Cashfree contract specifies reusing the same key.
-		// Escalate to needs_review for manual or scheduled reconciliation without duplicate debits.
-		return nil, fmt.Errorf("cashfree refund status returned 404 after ambiguous transport error (possible replication lag): %w", cause)
+		// Reuse the same idempotency key via command-worker retry rather than parking early.
+		if isServerOrTransportError(cause) {
+			return nil, fmt.Errorf("%w: status returned 404 after ambiguous transport error (possible replication lag): %w", errRetryableAmbiguousCreate, cause)
+		}
+		return nil, fmt.Errorf("cashfree refund status returned 404 after ambiguous error: %w", cause)
 	}
 
+	if isServerOrTransportError(cause) {
+		return nil, fmt.Errorf("%w: status unconfirmed for refund %s: %w", errRetryableAmbiguousCreate, ref.ID, cause)
+	}
 	return nil, fmt.Errorf("cashfree refund status unconfirmed for refund %s: %w", ref.ID, cause)
 }

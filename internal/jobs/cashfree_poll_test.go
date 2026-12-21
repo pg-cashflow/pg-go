@@ -1614,3 +1614,85 @@ func TestCashfreePoll_FirstRefundErrorDoesNotStarveSecondRefund(t *testing.T) {
 			secondID, domain.RefundStatusSucceeded, repo.reconciledID, repo.reconciledTo)
 	}
 }
+
+type stubActiveRefundCmdChecker struct {
+	activeByID map[uuid.UUID]bool
+	err        error
+	calls      int
+}
+
+func (s *stubActiveRefundCmdChecker) HasActiveRefundDispatchCommand(_ context.Context, refundID uuid.UUID) (bool, error) {
+	s.calls++
+	if s.err != nil {
+		return false, s.err
+	}
+	return s.activeByID[refundID], nil
+}
+
+// C5-11: A refund older than 15 minutes with a 404 lookup must remain 'initiated' while a
+// pending or processing cashfree_refund_dispatch command exists, so the command worker's
+// retry window is not cut short by the poller.
+func TestCashfreePoll_404After15m_SkipsNeedsReviewWhileCommandActive(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("active command keeps refund initiated", func(t *testing.T) {
+		refRef := "rf_c5_11_active"
+		refID := uuid.New()
+		refundRepo := &stubRefundReconciler{
+			stubRefundStale: stubRefundStale{list: []domain.GatewayRefund{{
+				ID:              refID,
+				RefundReference: &refRef,
+				RawPayload:      []byte(`{"order_id": "order_c5_11_active"}`),
+				Status:          domain.RefundStatusInitiated,
+				AmountPaise:     200000,
+				CreatedAt:       now.Add(-45 * time.Minute),
+			}}},
+		}
+		cmdChecker := &stubActiveRefundCmdChecker{activeByID: map[uuid.UUID]bool{refID: true}}
+		job := &CashfreePollJob{
+			Refunds:        refundRepo,
+			RefundClient:   stubRefundFetch{err: &cashfree.APIError{StatusCode: http.StatusNotFound, Status: "404 Not Found"}},
+			RefundLocker:   &c5SpyRefundLocker{},
+			RefundCommands: cmdChecker,
+			Now:            func() time.Time { return now },
+		}
+		if err := job.Run(context.Background()); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cmdChecker.calls != 1 {
+			t.Fatalf("expected 1 active-command check, got %d", cmdChecker.calls)
+		}
+		if refundRepo.reconciledStatus != "" {
+			t.Fatalf("expected refund to remain 'initiated' while command is active, got transition to %q", refundRepo.reconciledStatus)
+		}
+	})
+
+	t.Run("no active command still transitions to needs_review", func(t *testing.T) {
+		refRef := "rf_c5_11_inactive"
+		refID := uuid.New()
+		refundRepo := &stubRefundReconciler{
+			stubRefundStale: stubRefundStale{list: []domain.GatewayRefund{{
+				ID:              refID,
+				RefundReference: &refRef,
+				RawPayload:      []byte(`{"order_id": "order_c5_11_inactive"}`),
+				Status:          domain.RefundStatusInitiated,
+				AmountPaise:     200000,
+				CreatedAt:       now.Add(-45 * time.Minute),
+			}}},
+		}
+		cmdChecker := &stubActiveRefundCmdChecker{activeByID: map[uuid.UUID]bool{}}
+		job := &CashfreePollJob{
+			Refunds:        refundRepo,
+			RefundClient:   stubRefundFetch{err: &cashfree.APIError{StatusCode: http.StatusNotFound, Status: "404 Not Found"}},
+			RefundLocker:   &c5SpyRefundLocker{},
+			RefundCommands: cmdChecker,
+			Now:            func() time.Time { return now },
+		}
+		if err := job.Run(context.Background()); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if refundRepo.reconciledID != refID || refundRepo.reconciledStatus != domain.RefundStatusNeedsReview {
+			t.Fatalf("expected refund without active command to move to needs_review, got id=%s status=%s", refundRepo.reconciledID, refundRepo.reconciledStatus)
+		}
+	})
+}

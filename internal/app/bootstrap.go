@@ -1185,12 +1185,13 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 						continue
 					}
 					job := &jobs.CashfreePollJob{
-						Refunds:       bg.paymentRepo,
-						RefundClient:  bg.cfClient,
-						RefundLocker:  postgres.NewRefundOperationLock(bg.maintPool),
-						Referrals:     bg.referralSvc,
-						RefundAlerter: deadLetterAlerter,
-						Log:           bg.logger,
+						Refunds:        bg.paymentRepo,
+						RefundClient:   bg.cfClient,
+						RefundLocker:   postgres.NewRefundOperationLock(bg.maintPool),
+						Referrals:      bg.referralSvc,
+						RefundAlerter:  deadLetterAlerter,
+						RefundCommands: postgres.NewPaymentCommandRepo(bg.maintPool),
+						Log:            bg.logger,
 					}
 					if err := job.RunRefundsOnly(jobCtx); err != nil && !errors.Is(err, context.Canceled) {
 						bg.logger.Error("cashfree refund poller finished with error", "err", err)

@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
 type mockRefundRepo struct {
@@ -332,25 +333,32 @@ func newInitiatedRefundRepo(refID uuid.UUID) *mockRefundRepo {
 	}}
 }
 
-// R6: When 5xx occurs and gateway fetch returns 404 (inconclusive due to replication lag or dropped write),
-// the dispatcher must NOT rotate the idempotency key and must NOT send a duplicate create request.
-// It must escalate to needs_review.
-func TestRefundGatewayDispatcher_Replayed5xxStatus404EscalatesNeedsReview(t *testing.T) {
+// C5-01: When 5xx/timeout occurs and gateway fetch returns 404 (replication lag or dropped write),
+// the dispatcher must NOT rotate the idempotency key and must NOT park the refund in needs_review.
+// It returns a retryable error so the command worker retries with the exact same idempotency key.
+func TestDispatch_502Then404ThenOK_UsesSameKey_NoNeedsReview(t *testing.T) {
 	refID := uuid.New()
 	repo := newInitiatedRefundRepo(refID)
 	cf := &fetchingCFRefundClient{
 		createResults: []error{
 			&cashfree.APIError{StatusCode: http.StatusBadGateway, Status: "502"},
 		},
+		createResp: &cashfree.RefundDetails{
+			CFRefundID:   "cf_502_ok",
+			RefundID:     "rf_test_123",
+			OrderID:      "order_123",
+			RefundStatus: "SUCCESS",
+			AmountPaise:  50000,
+		},
 		fetchErr: &cashfree.APIError{StatusCode: http.StatusNotFound, Status: "404"},
 	}
 	d := NewRefundGatewayDispatcher(repo, cf)
 
-	if err := d.DispatchRefund(context.Background(), refID); err != nil {
-		t.Fatalf("unexpected error on recovery: %v", err)
+	if err := d.DispatchRefund(context.Background(), refID); err == nil {
+		t.Fatalf("expected retryable error on 502 + 404, got nil")
 	}
 	if len(cf.createKeys) != 1 {
-		t.Fatalf("expected exactly 1 create call (no blind retry with rotated key), got %d", len(cf.createKeys))
+		t.Fatalf("expected 1 create call on first attempt, got %d", len(cf.createKeys))
 	}
 	expectedKey := domain.CashfreeRefundIdempotencyKey(refID)
 	if cf.createKeys[0] != expectedKey {
@@ -359,8 +367,19 @@ func TestRefundGatewayDispatcher_Replayed5xxStatus404EscalatesNeedsReview(t *tes
 	if cf.fetchCalls != 1 {
 		t.Errorf("expected 1 fetch call, got %d", cf.fetchCalls)
 	}
-	if len(repo.reconcileLog) != 1 || repo.reconcileLog[0] != "needs_review" {
-		t.Errorf("expected reconcile to 'needs_review', got %v", repo.reconcileLog)
+	if len(repo.reconcileLog) != 0 {
+		t.Errorf("expected refund to remain 'initiated' on retryable 502+404, got %v", repo.reconcileLog)
+	}
+
+	// Second attempt succeeds using the exact same idempotency key.
+	if err := d.DispatchRefund(context.Background(), refID); err != nil {
+		t.Fatalf("unexpected error on second attempt: %v", err)
+	}
+	if len(cf.createKeys) != 2 || cf.createKeys[1] != expectedKey {
+		t.Fatalf("retry must reuse deterministic key %q, got %v", expectedKey, cf.createKeys)
+	}
+	if len(repo.reconcileLog) != 1 || repo.reconcileLog[0] != domain.RefundStatusSucceeded {
+		t.Errorf("expected reconcile to 'succeeded' on retry, got %v", repo.reconcileLog)
 	}
 }
 
@@ -509,7 +528,7 @@ func TestRefundGatewayDispatcher_408Recovery(t *testing.T) {
 		}
 	})
 
-	t.Run("408 followed by 404 escalates to needs_review and preserves reservation", func(t *testing.T) {
+	t.Run("408 followed by 404 returns retryable error and keeps initiated", func(t *testing.T) {
 		refID := uuid.New()
 		repo := newInitiatedRefundRepo(refID)
 		cf := &fetchingCFRefundClient{
@@ -517,14 +536,14 @@ func TestRefundGatewayDispatcher_408Recovery(t *testing.T) {
 			fetchErr:      &cashfree.APIError{StatusCode: http.StatusNotFound, Status: "404 Not Found"},
 		}
 		d := NewRefundGatewayDispatcher(repo, cf)
-		if err := d.DispatchRefund(context.Background(), refID); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		if err := d.DispatchRefund(context.Background(), refID); err == nil {
+			t.Fatalf("expected retryable error on 408 + 404, got nil")
 		}
 		if cf.fetchCalls != 1 {
 			t.Fatalf("expected 1 status fetch after 408, got %d", cf.fetchCalls)
 		}
-		if len(repo.reconcileLog) != 1 || repo.reconcileLog[0] != "needs_review" {
-			t.Fatalf("expected needs_review (not failed), got %v", repo.reconcileLog)
+		if len(repo.reconcileLog) != 0 {
+			t.Fatalf("expected refund to remain 'initiated', got %v", repo.reconcileLog)
 		}
 	})
 
@@ -635,7 +654,7 @@ func TestRefundGatewayDispatcher_LeaseAcquireErrorFailsClosed(t *testing.T) {
 	}
 }
 
-func TestRefundGatewayDispatcher_ContextTimeoutTransitionsToNeedsReview(t *testing.T) {
+func TestRefundGatewayDispatcher_ContextTimeoutReturnsRetryableError(t *testing.T) {
 	refID := uuid.New()
 	repo := newInitiatedRefundRepo(refID)
 	cf := &fetchingCFRefundClient{
@@ -644,13 +663,119 @@ func TestRefundGatewayDispatcher_ContextTimeoutTransitionsToNeedsReview(t *testi
 	}
 	d := NewRefundGatewayDispatcher(repo, cf)
 
-	if err := d.DispatchRefund(context.Background(), refID); err != nil {
-		t.Fatalf("expected nil error after transitioning ambiguous timeout to needs_review, got %v", err)
+	if err := d.DispatchRefund(context.Background(), refID); err == nil {
+		t.Fatalf("expected retryable error after ambiguous timeout + 404, got nil")
 	}
 	if cf.fetchCalls != 1 {
 		t.Fatalf("expected 1 status lookup after timeout, got %d", cf.fetchCalls)
 	}
-	if repo.refunds[refID].Status != domain.RefundStatusNeedsReview {
-		t.Fatalf("expected needs_review, got %s", repo.refunds[refID].Status)
+	if repo.refunds[refID].Status != domain.RefundStatusInitiated {
+		t.Fatalf("expected refund to remain 'initiated', got %s", repo.refunds[refID].Status)
+	}
+}
+
+// C5-02: 401/403 indicates a credential or IP-allowlist configuration fault, not a refund
+// business rejection. Keep the refund 'initiated' and return a retryable error with the same
+// idempotency key instead of parking every in-flight refund in needs_review.
+func TestDispatch_401And403_KeepsInitiatedAndRetries(t *testing.T) {
+	cases := []struct {
+		name   string
+		code   int
+		status string
+	}{
+		{name: "401 unauthorized", code: http.StatusUnauthorized, status: "401 Unauthorized"},
+		{name: "403 forbidden", code: http.StatusForbidden, status: "403 Forbidden"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			refID := uuid.New()
+			repo := newInitiatedRefundRepo(refID)
+			cf := &fetchingCFRefundClient{
+				createResults: []error{&cashfree.APIError{StatusCode: tc.code, Status: tc.status}},
+				fetchErr:      &cashfree.APIError{StatusCode: tc.code, Status: tc.status},
+			}
+			d := NewRefundGatewayDispatcher(repo, cf)
+
+			err := d.DispatchRefund(context.Background(), refID)
+			if err == nil {
+				t.Fatalf("expected retryable error on %s, got nil", tc.status)
+			}
+			if len(cf.createKeys) != 1 || cf.createKeys[0] != domain.CashfreeRefundIdempotencyKey(refID) {
+				t.Errorf("expected single create with deterministic key, got %v", cf.createKeys)
+			}
+			if cf.fetchCalls != 0 {
+				t.Errorf("expected 0 status lookups on %s, got %d", tc.status, cf.fetchCalls)
+			}
+			if len(repo.reconcileLog) != 0 {
+				t.Errorf("expected refund to remain 'initiated' with no transition, got %v", repo.reconcileLog)
+			}
+		})
+	}
+}
+
+type mismatchRefundRepo struct {
+	refund       *domain.GatewayRefund
+	reconcileLog []string
+	errOnStatus  string
+	errToReturn  error
+	savedCFID    string
+	savedStatus  string
+}
+
+func (m *mismatchRefundRepo) GetRefundByID(_ context.Context, _ uuid.UUID) (*domain.GatewayRefund, error) {
+	return m.refund, nil
+}
+
+func (m *mismatchRefundRepo) ReconcileRefundTransition(_ context.Context, ref *domain.GatewayRefund, newStatus string) error {
+	m.reconcileLog = append(m.reconcileLog, newStatus)
+	if newStatus == m.errOnStatus {
+		return m.errToReturn
+	}
+	if ref.CFRefundID != nil {
+		m.savedCFID = *ref.CFRefundID
+	}
+	m.savedStatus = newStatus
+	ref.Status = newStatus
+	return nil
+}
+
+// C5-03: When ReconcileRefundTransition fails with ErrRefundAllocationMismatch, the dispatcher
+// must persist cf_refund_id + needs_review in a separate transition so the gateway identity is
+// not lost in memory while the local row stays 'initiated'.
+func TestReconcile_AllocationMismatch_PersistsGatewayIdentity(t *testing.T) {
+	refID := uuid.New()
+	refRef := "rf_test_123"
+	raw, _ := json.Marshal(map[string]any{"order_id": "order_123"})
+	repo := &mismatchRefundRepo{
+		refund: &domain.GatewayRefund{
+			ID:              refID,
+			RefundReference: &refRef,
+			Status:          domain.RefundStatusInitiated,
+			AmountPaise:     50000,
+			RawPayload:      raw,
+		},
+		errOnStatus: domain.RefundStatusSucceeded,
+		errToReturn: postgres.ErrRefundAllocationMismatch,
+	}
+	cf := &mockCFRefundClient{
+		resp: &cashfree.RefundDetails{
+			CFRefundID:   "cf_ref_mismatch_1",
+			RefundID:     "rf_test_123",
+			OrderID:      "order_123",
+			RefundStatus: "SUCCESS",
+			AmountPaise:  50000,
+		},
+	}
+	d := NewRefundGatewayDispatcher(repo, cf)
+
+	if err := d.DispatchRefund(context.Background(), refID); err != nil {
+		t.Fatalf("expected nil error after persisting needs_review with gateway identity, got %v", err)
+	}
+	if repo.savedCFID != "cf_ref_mismatch_1" || repo.savedStatus != domain.RefundStatusNeedsReview {
+		t.Fatalf("expected saved cf_refund_id='cf_ref_mismatch_1' and status='needs_review', got %q / %q", repo.savedCFID, repo.savedStatus)
+	}
+	if len(repo.reconcileLog) != 2 || repo.reconcileLog[0] != domain.RefundStatusSucceeded || repo.reconcileLog[1] != domain.RefundStatusNeedsReview {
+		t.Fatalf("expected reconcile log [succeeded needs_review], got %v", repo.reconcileLog)
 	}
 }

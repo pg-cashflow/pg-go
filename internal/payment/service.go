@@ -313,6 +313,30 @@ func (s *Service) CorrectPayment(ctx context.Context, in CorrectPaymentInput) (*
 		if due.PropertyID != in.PropertyID {
 			return ErrPropertyMismatch
 		}
+		// C4-02: Reject correction when the payment already has any refunded/reserved refund
+		// or spans multiple dues (single-due math below would corrupt other dues).
+		if refAgg, ok := payments.(interface {
+			GetPaymentRefundAggregates(ctx context.Context, paymentID uuid.UUID) (refundedPaise int64, reservedPaise int64, err error)
+		}); ok {
+			refundedPaise, reservedPaise, err := refAgg.GetPaymentRefundAggregates(ctx, orig.ID)
+			if err != nil {
+				return fmt.Errorf("check payment refunds for correction: %w", err)
+			}
+			if refundedPaise > 0 || reservedPaise > 0 {
+				return errors.New("payment: cannot correct payment with existing refund or pending refund reservation")
+			}
+		}
+		if allocLister, ok := payments.(interface {
+			ListAllocationsByPayment(ctx context.Context, paymentID uuid.UUID) ([]domain.PaymentAllocation, error)
+		}); ok {
+			allocs, err := allocLister.ListAllocationsByPayment(ctx, orig.ID)
+			if err != nil {
+				return fmt.Errorf("list payment allocations for correction: %w", err)
+			}
+			if len(allocs) > 1 {
+				return errors.New("payment: cannot correct multi-due allocated payment via single-due correction")
+			}
+		}
 		at := s.now()
 		// 1. Reversing entry
 		revNote := fmt.Sprintf("Reversal of payment %s: %s", orig.ID, in.Reason)

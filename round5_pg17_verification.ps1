@@ -51,6 +51,7 @@ $env:DATABASE_MAINT_URL = ''
 $env:ALLOW_REMOTE_TEST_DB = ''
 $env:REQUIRE_DB = '1'
 $env:TEST_DATABASE_ALLOWLIST = 'pg_go_test'
+$env:TEST_DATABASE_MAINT_URL = $env:TEST_MAINT_DATABASE_URL
 
 $results = New-Object System.Collections.Generic.List[object]
 
@@ -73,8 +74,14 @@ function Invoke-Step([string]$Name, [scriptblock]$Action) {
     $results.Add([PSCustomObject]@{ Step = $Name; Status = $status; ExitCode = $code })
 }
 
-Invoke-Step '1. PostgreSQL identity and version check (admin)' {
-    & $psql $env:TEST_DATABASE_URL -v ON_ERROR_STOP=1 -c "SELECT current_database(), current_user, session_user, current_setting('server_version_num')::int AS server_version_num;"
+Invoke-Step '1. PostgreSQL identity and version check (admin, >= PG17)' {
+    & $psql $env:TEST_DATABASE_URL -v ON_ERROR_STOP=1 -c "SELECT current_database(), current_user, session_user, current_setting('server_version_num')::int AS server_version_num; DO `$`$ BEGIN IF current_setting('server_version_num')::int < 170000 THEN RAISE EXCEPTION 'PostgreSQL >= 17 required, got %', current_setting('server_version_num'); END IF; IF current_database() <> 'pg_go_test' THEN RAISE EXCEPTION 'Expected database pg_go_test, got %', current_database(); END IF; END `$`$;"
+}
+
+if ($results[0].ExitCode -ne 0) {
+    Write-Host 'Aborting before migrations: PostgreSQL identity/version gate failed.' -ForegroundColor Red
+    $results | Format-Table -AutoSize
+    exit 1
 }
 
 Invoke-Step '2. Apply migrations to pg_go_test' {
@@ -93,8 +100,17 @@ Invoke-Step '5. C3-08 advisory lock tests (3 consecutive runs)' {
     go test -v -count=3 -run '^(TestC308_AdvisoryLock_SerializesAndReleasesOnRollback|TestC308_TwoConcurrentApproveManualReviewTx_SymmetricDuplicateAndAudit)$' ./internal/postgres
 }
 
-Invoke-Step '6. Full DB-backed packages (postgres, api, finance, billing, auth)' {
-    go test -count=1 ./internal/postgres ./internal/api ./internal/finance ./internal/billing ./internal/auth
+Invoke-Step '6. Full DB-backed packages (postgres, api, auth, kyc, payment, finance, billing, jobs, cashfree)' {
+    go test -count=1 -timeout 15m `
+        ./internal/postgres `
+        ./internal/api `
+        ./internal/auth `
+        ./internal/kyc `
+        ./internal/payment `
+        ./internal/finance `
+        ./internal/billing `
+        ./internal/jobs `
+        ./internal/cashfree
 }
 
 Write-Host "`n=== Round 5 Summary ===" -ForegroundColor Cyan
