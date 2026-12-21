@@ -1,6 +1,6 @@
 # PG Cashflow — ASD-STE Requirements Traceability Matrix & Full Remediation Plan
 
-This document operationalizes the **Evidence-Driven Engineering and Acceptance Flow** ([ENGINEERING_FLOW.md](file:///c:/Users/divak/Downloads/pg-go/ENGINEERING_FLOW.md)) to remediate all confirmed vulnerabilities, architectural risks, concurrency races, and operational gaps identified in the [PG Cashflow End-to-End Audit Report](file:///c:/Users/divak/Downloads/PG_Cashflow_End_to_End_Audit_Report.md).
+This document operationalizes the **Evidence-Driven Engineering and Acceptance Flow** ([engineering-flow.md](./engineering-flow.md)) to remediate all confirmed vulnerabilities, architectural risks, concurrency races, and operational gaps identified in the PG Cashflow End-to-End Audit Report.
 
 ---
 
@@ -501,7 +501,7 @@ PHASE 12: Evidence-Driven Acceptance Gate & Final Production Release Verificatio
 ---
 
 ### Phase 12: Evidence-Driven Acceptance Gate & Final Production Release Verification
-* **Focus:** Formal audit sign-off against Gates 19-22 of `ENGINEERING_FLOW.md`.
+* **Focus:** Formal audit sign-off against Gates 19-22 of `docs/engineering/engineering-flow.md`.
 * **Requirements Addressed:** Final project sign-off and closure.
 * **Implementation Steps:**
   1. Run full verification suite:
