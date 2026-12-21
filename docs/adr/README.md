@@ -6,7 +6,7 @@
 | [ADR-002](002-idempotency.md) | Universal Idempotency-Key Design | Accepted | 2026-03-20 |
 | [ADR-003](003-policy-db.md) | Declarative Policy Enforcement Engine | Accepted | 2026-03-25 |
 | [ADR-004](004-tenant-identity-digilocker.md) | Tenant Identity, DigiLocker OAuth & Offline XML | Accepted | 2026-04-01 |
-| [ADR-005](005-owner-payment-screenshot-proof.md) | Owner Offline Payment Proof & OCR Pipeline | Accepted | 2026-04-10 |
+| [ADR-005](005-low-friction-tenant-kyc-policy.md) | Low-Friction Tenant KYC Policy | Accepted | 2026-11-22 |
 | [ADR-006](006-payment-collection-cashfree.md) | Cashfree Gateway Ingress, Webhooks & Auto-Collect | Accepted | 2026-04-18 |
 | [ADR-007](007-deposit-liability-accounting.md) | Security Deposit Liability & Claim Settlement | Accepted | 2026-04-25 |
 | [ADR-008](008-gateway-clearing-reconciliation.md) | Gateway Clearing Accounts & TDR Accounting | Accepted | 2026-05-02 |
@@ -37,3 +37,11 @@
 | [ADR-033](033-slot-invites-and-occupancy.md) | Slot Invites and Room Occupancy Reservations | Accepted | 2026-10-15 |
 | [ADR-034](034-webhook-payout-parity-and-metrics-failclosed.md) | Payout Webhook Parity and Metrics Fail-Closed | Accepted | 2026-10-14 |
 | [ADR-035](035-deployment-vps-managed-postgres.md) | Production Deployment (VPS + Managed PostgreSQL) | Accepted | 2026-10-14 |
+| [ADR-036](036-biometric-auth-pwa-vs-native-wrapper.md) | Biometric Authentication (PWA vs Native Wrapper) | Accepted | 2026-10-16 |
+| [ADR-037](037-chunk5-hybrid-refund-dispatch.md) | Chunk 5 Hybrid Refund Dispatch Architecture | Accepted | 2026-12-20 |
+
+## Superseded ADRs
+
+| Former ID | Title | Superseded By | Date |
+|:---|:---|:---|:---|
+| [ADR-005 (superseded)](superseded/2026-09-25-owner-payment-screenshot-proof.md) | Owner Offline Payment Proof & OCR Pipeline | Day-0 Business Registration Workstream & ADR-006 | 2026-09-25 |

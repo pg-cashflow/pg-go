@@ -2,9 +2,9 @@
 
 **Repository**: `pg-cashflow/pg-go`  
 **Execution Date**: October 5, 2026  
-**Engineering Methodology**: Evidence-Driven Engineering Flow ([ENGINEERING_FLOW.md](file:///c:/Users/divak/Downloads/pg-go/ENGINEERING_FLOW.md))  
-**Governing Invariants Register**: [FINANCIAL_INVARIANTS.md](file:///c:/Users/divak/Downloads/pg-go/FINANCIAL_INVARIANTS.md)  
-**Baseline Reference**: [BASELINE_REPORT.md](file:///c:/Users/divak/Downloads/pg-go/BASELINE_REPORT.md)  
+**Engineering Methodology**: Evidence-Driven Engineering Flow ([engineering-flow.md](../../engineering/engineering-flow.md))  
+**Governing Invariants Register**: [financial-invariants.md](../../finance/financial-invariants.md)  
+**Baseline Reference**: [baseline-inventory.md](./baseline-inventory.md)  
 **Migration Artifact**: `migrations/046_remediate_p0_invariants.sql` (Executed and Verified against PostgreSQL 16)
 
 ---
