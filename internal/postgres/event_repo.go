@@ -651,6 +651,7 @@ func lockAndVerifyShellSourceUserTx(ctx context.Context, tx pgx.Tx, targetUserID
 			OR EXISTS (SELECT 1 FROM attendance_records WHERE recorded_by = $1)
 			OR EXISTS (SELECT 1 FROM wage_calculations WHERE finalized_by = $1)
 			OR EXISTS (SELECT 1 FROM platform_payout_reconciliation_cases WHERE maker_id = $1 OR checker_id = $1)
+			OR EXISTS (SELECT 1 FROM platform_payout_batch_approval_cases WHERE maker_id = $1 OR checker_id = $1)
 			OR EXISTS (SELECT 1 FROM payment_commands WHERE last_requeued_by = $1 OR last_reconciled_by = $1)
 			OR EXISTS (SELECT 1 FROM user_mfa_totp WHERE user_id = $1)
 			OR EXISTS (SELECT 1 FROM user_mfa_recovery_codes WHERE user_id = $1)

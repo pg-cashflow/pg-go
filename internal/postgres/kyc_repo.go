@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -1948,6 +1949,81 @@ func (r *KYCRepo) ApproveManualReviewTx(
 				return domain.ErrVerificationNotFound
 			}
 			return fmt.Errorf("kyc: lookup verification tenant: %w", err)
+		}
+
+		// C3-08: Acquire transaction-scoped advisory locks on sorted normalized identity
+		// keys BEFORE acquiring tenant/verification row locks so concurrent
+		// cross-tenant approvals serialize duplicate screening without deadlocking.
+		lockKeySet := make(map[string]struct{})
+		preCandRows, err := tx.Query(ctx, `
+			SELECT identity_hash, hash_key_version
+			FROM kyc_identity_hash_candidates
+			WHERE verification_id = $1
+		`, verificationID)
+		if err != nil {
+			return fmt.Errorf("kyc: preload candidate hashes for advisory lock: %w", err)
+		}
+		for preCandRows.Next() {
+			var h string
+			var v int16
+			if scanErr := preCandRows.Scan(&h, &v); scanErr != nil {
+				preCandRows.Close()
+				return fmt.Errorf("kyc: scan candidate hash for advisory lock: %w", scanErr)
+			}
+			if h != "" {
+				lockKeySet[fmt.Sprintf("kyc:identity:%d:%s", v, h)] = struct{}{}
+			}
+		}
+		if err := preCandRows.Err(); err != nil {
+			preCandRows.Close()
+			return fmt.Errorf("kyc: iterate candidate hashes for advisory lock: %w", err)
+		}
+		preCandRows.Close()
+
+		if len(lockKeySet) == 0 {
+			var preHash *string
+			var preVer int16
+			var preOCR *string
+			if err := tx.QueryRow(ctx, `
+				SELECT identity_hash, hash_key_version, ocr_data
+				FROM kyc_verification
+				WHERE id = $1
+			`, verificationID).Scan(&preHash, &preVer, &preOCR); err != nil {
+				return fmt.Errorf("kyc: preload identity hash for advisory lock: %w", err)
+			}
+			if preOCR != nil && *preOCR != "" && len(r.identitySecrets) > 0 {
+				var ocrPayload struct {
+					Name      string `json:"name"`
+					DOB       string `json:"dob"`
+					Gender    string `json:"gender"`
+					MaskedUID string `json:"masked_uid"`
+				}
+				if err := json.Unmarshal([]byte(*preOCR), &ocrPayload); err == nil && ocrPayload.Name != "" {
+					canonicalDOB, _, _ := domain.NormalizeDOB(ocrPayload.DOB)
+					for ver, sec := range r.identitySecrets {
+						ch := domain.ComputeIdentityHash(sec, ocrPayload.Name, canonicalDOB, ocrPayload.Gender, ocrPayload.MaskedUID)
+						if ch != "" {
+							lockKeySet[fmt.Sprintf("kyc:identity:%d:%s", ver, ch)] = struct{}{}
+						}
+					}
+				}
+			}
+			if len(lockKeySet) == 0 && preHash != nil && *preHash != "" {
+				lockKeySet[fmt.Sprintf("kyc:identity:%d:%s", preVer, *preHash)] = struct{}{}
+			}
+		}
+
+		if len(lockKeySet) > 0 {
+			lockKeys := make([]string, 0, len(lockKeySet))
+			for k := range lockKeySet {
+				lockKeys = append(lockKeys, k)
+			}
+			sort.Strings(lockKeys)
+			for _, k := range lockKeys {
+				if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, k); err != nil {
+					return fmt.Errorf("kyc: acquire identity advisory lock: %w", err)
+				}
+			}
 		}
 
 		var exists int
