@@ -734,6 +734,11 @@ func sweepExpiredCaches(now time.Time) {
 
 // safeAuthCacheReadPaths lists the exact, low-risk, read-only GET endpoints permitted
 // to use process-local positive auth caches (when positive caches are enabled).
+// Bounded staleness on cached hits (when local invalidation has not run):
+//   - token version / identity snapshot: 30s (tokenVersionCacheTTL)
+//   - active session family:             10s (activeFamilyCacheTTL)
+//   - tenant status:                     30s (tenantCacheTTL)
+//
 // Every non-GET request (including HEAD), every unknown method, and every GET path
 // not listed here defaults to authoritative database validation.
 var safeAuthCacheReadPaths = map[string]bool{
@@ -869,7 +874,8 @@ func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 		claimTV = DefaultTokenVersion
 	}
 
-	// Bypass in-memory identity/token-version cache on authoritative or financial mutating requests
+	// Bypass in-memory identity/token-version cache on authoritative
+	// or non-allowlisted requests.
 	if !forceAuthoritative {
 		if hit, ok := getCachedTokenVersion(claims.UserID); ok {
 			if claimTV < hit.version {

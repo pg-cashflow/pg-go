@@ -83,7 +83,7 @@ Separately from consent withdrawal itself, erasure upon revocation or end of ten
 | Deduplication hashes & candidates | Tenancy | Immediate purge | Fresh KYC required on re-admission |
 | Guardian PII | Tenancy (when enabled) | Immediate purge | Feature disabled at launch |
 | Consent records (`kyc_consent`) | TBD (legal review) | Retain minimally | Evidence of original consent |
-| Webhook inbox payloads (`kyc_webhook_inbox`) | TBD (TTL purge job) | Pending items neutralized | Requires scheduled TTL cleanup |
+| Webhook inbox payloads (`kyc_webhook_inbox`) | 30 days after processing (`jobs.KYCInboxRetention`) | Pending items neutralized | Processed rows purged by scheduled expiry job (`internal/jobs/kyc_expiry.go:33`) |
 | Security & audit logs (`kyc_audit_log`) | TBD (minimum statutory period) | Retain without source docs | Must not contain raw Aadhaar/VID |
 
 ---

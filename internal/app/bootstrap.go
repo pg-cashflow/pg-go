@@ -301,12 +301,11 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		// Decode AES-256-GCM key for Aadhaar document-bytes encryption.
 		// KYC_DOC_CRYPTO_KEY must be exactly 64 hex chars (= 32 bytes).
 		//
-		// Security invariants (both enforced in KYCRepo.encryptBytes / decryptBytes):
-		//   - Absent key (empty string): encryption intentionally disabled -- documents stored as
-		//     plaintext. This is the opted-out path; warn only.
-		//   - Present but malformed key: FATAL -- the repo hard-errors on any encrypt/decrypt call
-		//     rather than silently storing Aadhaar documents in plaintext. Fail at startup here to
-		//     surface this misconfiguration immediately.
+		// Security invariants (enforced at startup here and in KYCRepo.encryptBytes / decryptBytes):
+		//   - Absent key (empty string): FATAL whenever KYC is enabled -- refuse to start rather
+		//     than silently storing Aadhaar documents unencrypted.
+		//   - Present but malformed key: FATAL -- both startup and KYCRepo hard-error on any
+		//     encrypt/decrypt call rather than silently falling through to plaintext.
 		var kycDocKey []byte
 		if hex64 := cfg.KYCDocCryptoKey; hex64 != "" {
 			decoded, decErr := hex.DecodeString(hex64)

@@ -97,7 +97,8 @@ func (r *KYCRepo) encryptBytes(plaintext []byte) ([]byte, error) {
 	if r.keyRing != nil {
 		return crypto.EncryptWithKeyRing(r.keyRing, plaintext)
 	}
-	// No key configured: encryption is intentionally disabled (warn path is in bootstrap).
+	// No key configured: permitted only for disabled-KYC or unit-test construction paths;
+	// application bootstrap refuses to start with KYC enabled without KYC_DOC_CRYPTO_KEY.
 	if len(r.cryptoKey) == 0 {
 		return plaintext, nil
 	}
