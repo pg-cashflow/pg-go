@@ -290,7 +290,7 @@ func RequireActiveTenantIfTenant(tenantRepo TenantRepository) gin.HandlerFunc {
 
 // RequireTenant validates the Bearer JWT, requires role=tenant, and checks live
 // tenant.status is active or pending_allocation via TenantRepo.GetByID.
-// Vacated tenants get 403 "access revoked" — a 30-day JWT alone is not enough.
+// Vacated tenants get 403 "access revoked" — a 15-minute access JWT alone is not enough.
 func RequireTenant(jwtSecret string, tenantRepo TenantRepository, users UserLookup) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims, ok := authenticate(c, jwtSecret, users)
@@ -317,7 +317,7 @@ func verifyActiveTenant(c *gin.Context, tenantRepo TenantRepository, claims *Cla
 		return nil, false
 	}
 	tenantID := *claims.TenantID
-	forceAuthoritative := c.GetBool("auth.authoritative") || isFinancialMutation(c) || ArePositiveAuthCachesDisabled()
+	forceAuthoritative := c.GetBool("auth.authoritative") || !isSafeAuthCacheRead(c) || ArePositiveAuthCachesDisabled()
 	var tenant *domain.Tenant
 	var cacheHit bool
 	if !forceAuthoritative {
@@ -732,52 +732,47 @@ func sweepExpiredCaches(now time.Time) {
 	activeFamilyMu.Unlock()
 }
 
-// isFinancialMutation returns true if the incoming HTTP request executes a money-moving,
-// identity/KYC, membership, role, or access-control state mutation that must bypass
-// process-local positive auth caches and validate against the live database.
-func isFinancialMutation(c *gin.Context) bool {
+// safeAuthCacheReadPaths lists the exact, low-risk, read-only GET endpoints permitted
+// to use process-local positive auth caches (when positive caches are enabled).
+// Every non-GET request, every unknown method, and every GET path not listed here
+// defaults to authoritative database validation.
+var safeAuthCacheReadPaths = map[string]bool{
+	"/api/me/preferences":        true,
+	"/api/me/onboarding":         true,
+	"/api/notifications":         true,
+	"/api/search":                true,
+	"/api/tenant/me":             true,
+	"/api/tenant/lifecycle":      true,
+	"/api/tenant/dues":           true,
+	"/api/tenant/dues/options":   true,
+	"/api/tenant/points":         true,
+	"/api/tenant/rewards":        true,
+	"/api/tenant/inspections":    true,
+	"/api/tenant/meal-rsvp":      true,
+	"/api/tenant/menu-poll":      true,
+	"/api/tenant/violations":     true,
+	"/api/tenant/leaderboard":    true,
+	"/api/tenant/referrals":      true,
+}
+
+// isSafeAuthCacheRead reports whether the incoming HTTP request is explicitly allowlisted
+// to use process-local positive auth caches. It fails closed: mutations, unknown methods,
+// /owner/*, /tenants, finance, sessions, identities, KYC, and any unlisted GET route
+// return false and require authoritative database validation.
+func isSafeAuthCacheRead(c *gin.Context) bool {
 	if c == nil || c.Request == nil {
 		return false
 	}
 	m := c.Request.Method
-	p := c.Request.URL.Path
-	if m == http.MethodGet || m == http.MethodHead {
-		return strings.Contains(p, "/kyc") ||
-			strings.HasSuffix(p, "/id-photo") ||
-			strings.HasSuffix(p, "/export") ||
-			strings.Contains(p, "/platform/") ||
-			strings.Contains(p, "/auth/sessions") ||
-			strings.Contains(p, "/bank-accounts") ||
-			strings.Contains(p, "/payouts") ||
-			strings.Contains(p, "/refund") ||
-			strings.Contains(p, "/finance/") ||
-			strings.Contains(p, "/managers") ||
-			strings.Contains(p, "/staff")
-	}
-	if m != http.MethodPost && m != http.MethodPut && m != http.MethodPatch && m != http.MethodDelete {
+	if m != http.MethodGet && m != http.MethodHead {
 		return false
 	}
-	return strings.Contains(p, "/finance/") ||
-		strings.Contains(p, "/pay") ||
-		strings.Contains(p, "/payouts") ||
-		strings.Contains(p, "/refund") ||
-		strings.Contains(p, "/vacate") ||
-		strings.Contains(p, "/capital") ||
-		strings.Contains(p, "/expenses") ||
-		strings.Contains(p, "/budgets") ||
-		strings.Contains(p, "/kyc") ||
-		strings.Contains(p, "/join-requests/") ||
-		strings.Contains(p, "/managers") ||
-		strings.Contains(p, "/slot-invites") ||
-		strings.Contains(p, "/waitlist/") ||
-		strings.Contains(p, "/staff") ||
-		strings.Contains(p, "/auth/revoke-sessions") ||
-		strings.Contains(p, "/auth/sessions") ||
-		strings.Contains(p, "/properties/") ||
-		strings.Contains(p, "/tenants/") ||
-		strings.Contains(p, "/departures/") ||
-		strings.Contains(p, "/settlements/") ||
-		strings.Contains(p, "/bank-accounts")
+	// Prefer the registered route pattern when available; fall back to exact URL path.
+	p := c.FullPath()
+	if p == "" {
+		p = c.Request.URL.Path
+	}
+	return safeAuthCacheReadPaths[p]
 }
 
 // SetAuthoritativeAuth forces the authentication middleware to perform a live, authoritative
@@ -800,7 +795,7 @@ func RequireAuthoritativeAuth() gin.HandlerFunc {
 func sessionStillValid(c *gin.Context, users UserLookup, claims *Claims) bool {
 	forceAuthoritative := ArePositiveAuthCachesDisabled()
 	if c != nil {
-		forceAuthoritative = forceAuthoritative || c.GetBool("auth.authoritative") || isFinancialMutation(c)
+		forceAuthoritative = forceAuthoritative || c.GetBool("auth.authoritative") || !isSafeAuthCacheRead(c)
 	}
 
 	if claims.FamilyID == nil || *claims.FamilyID == uuid.Nil {

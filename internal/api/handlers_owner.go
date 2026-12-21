@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/gamification"
+	"github.com/pg-cashflow/pg-go/internal/postgres"
 	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
 
@@ -288,7 +290,9 @@ func (h *Handlers) CreateProperty(c *gin.Context) {
 	})
 }
 
-// OwnerSwitchProperty handles POST /owner/properties/:id/switch — switches active property for single login.
+// OwnerSwitchProperty handles POST /owner/properties/:id/switch — validates ownership of
+// the target property for multi-property owners without mutating users.property_id.
+// Active property selection is carried per-request via X-Property-ID / requestscope.
 func (h *Handlers) OwnerSwitchProperty(c *gin.Context) {
 	claims, ok := auth.ClaimsFromContext(c)
 	if !ok || claims.Role != domain.RoleOwner {
@@ -302,28 +306,43 @@ func (h *Handlers) OwnerSwitchProperty(c *gin.Context) {
 		return
 	}
 
+	if h.PropertyStore == nil {
+		apierr.RespondClientErr(c, http.StatusForbidden, propertyScopeForbiddenMsg, apierr.CodeAuthForbidden)
+		return
+	}
 	prop, err := h.PropertyStore.GetByID(c.Request.Context(), targetID)
-	if err != nil || prop == nil {
-		apierr.RespondClientErr(c, http.StatusForbidden, "property not found or not owned", apierr.CodeAuthForbidden)
-		return
-	}
-
-	authorized := isPropertyOwner(c.Request.Context(), h.PropertyStore, prop.ID, claims.UserID)
-
-	if !authorized {
-		apierr.RespondClientErr(c, http.StatusForbidden, "forbidden: property not owned by user", apierr.CodeAuthForbidden)
-		return
-	}
-
-	if h.UserStore != nil {
-		if err := h.UserStore.SetPropertyID(c.Request.Context(), claims.UserID, targetID); err != nil {
-			respondErr(c, err)
+	if err != nil {
+		if errors.Is(err, postgres.ErrPropertyNotFound) {
+			apierr.RespondClientErr(c, http.StatusForbidden, propertyScopeForbiddenMsg, apierr.CodeAuthForbidden)
 			return
 		}
+		respondPropertyScopeUnavailable(c)
+		return
+	}
+	if prop == nil {
+		apierr.RespondClientErr(c, http.StatusForbidden, propertyScopeForbiddenMsg, apierr.CodeAuthForbidden)
+		return
+	}
+
+	authorized, err := checkPropertyOwner(c.Request.Context(), h.PropertyStore, prop.ID, claims.UserID)
+	if err != nil {
+		respondPropertyScopeUnavailable(c)
+		return
+	}
+	if !authorized {
+		apierr.RespondClientErr(c, http.StatusForbidden, propertyScopeForbiddenMsg, apierr.CodeAuthForbidden)
+		return
 	}
 
 	prop.UPIVPA = ""
 	c.JSON(http.StatusOK, gin.H{"ok": true, "property": prop})
+}
+
+const propertyScopeForbiddenMsg = "forbidden: property not found or not owned"
+
+func respondPropertyScopeUnavailable(c *gin.Context) {
+	c.Header("Retry-After", "3")
+	apierr.RespondClientErr(c, http.StatusServiceUnavailable, "service temporarily unavailable", apierr.Code("service.unavailable"))
 }
 
 // ResolveOwnerPropertyScope inspects X-Property-ID header or property_id query param
@@ -343,8 +362,14 @@ func (h *Handlers) ResolveOwnerPropertyScope() gin.HandlerFunc {
 
 		if targetStr == "" {
 			if claims.PropertyID != nil && *claims.PropertyID != uuid.Nil {
-				if !isPropertyOwner(c.Request.Context(), h.PropertyStore, *claims.PropertyID, claims.UserID) {
-					apierr.RespondClientErr(c, http.StatusForbidden, "forbidden: property not owned by user", apierr.CodeAuthForbidden)
+				owned, err := checkPropertyOwner(c.Request.Context(), h.PropertyStore, *claims.PropertyID, claims.UserID)
+				if err != nil {
+					respondPropertyScopeUnavailable(c)
+					c.Abort()
+					return
+				}
+				if !owned {
+					apierr.RespondClientErr(c, http.StatusForbidden, propertyScopeForbiddenMsg, apierr.CodeAuthForbidden)
 					c.Abort()
 					return
 				}
@@ -364,21 +389,35 @@ func (h *Handlers) ResolveOwnerPropertyScope() gin.HandlerFunc {
 		// Fail closed: property scope must be verified against explicit property_owners
 		// membership rather than trusting JWT or request-supplied property IDs.
 		if h.PropertyStore == nil {
-			apierr.RespondClientErr(c, http.StatusForbidden, "forbidden: property not owned by user", apierr.CodeAuthForbidden)
+			apierr.RespondClientErr(c, http.StatusForbidden, propertyScopeForbiddenMsg, apierr.CodeAuthForbidden)
 			c.Abort()
 			return
 		}
 		prop, err := h.PropertyStore.GetByID(c.Request.Context(), targetID)
-		if err != nil || prop == nil {
-			apierr.RespondClientErr(c, http.StatusForbidden, "property not found or not owned", apierr.CodeAuthForbidden)
+		if err != nil {
+			if errors.Is(err, postgres.ErrPropertyNotFound) {
+				apierr.RespondClientErr(c, http.StatusForbidden, propertyScopeForbiddenMsg, apierr.CodeAuthForbidden)
+				c.Abort()
+				return
+			}
+			respondPropertyScopeUnavailable(c)
+			c.Abort()
+			return
+		}
+		if prop == nil {
+			apierr.RespondClientErr(c, http.StatusForbidden, propertyScopeForbiddenMsg, apierr.CodeAuthForbidden)
 			c.Abort()
 			return
 		}
 
-		authorized := isPropertyOwner(c.Request.Context(), h.PropertyStore, prop.ID, claims.UserID)
-
+		authorized, err := checkPropertyOwner(c.Request.Context(), h.PropertyStore, prop.ID, claims.UserID)
+		if err != nil {
+			respondPropertyScopeUnavailable(c)
+			c.Abort()
+			return
+		}
 		if !authorized {
-			apierr.RespondClientErr(c, http.StatusForbidden, "forbidden: property not owned by user", apierr.CodeAuthForbidden)
+			apierr.RespondClientErr(c, http.StatusForbidden, propertyScopeForbiddenMsg, apierr.CodeAuthForbidden)
 			c.Abort()
 			return
 		}
@@ -388,12 +427,18 @@ func (h *Handlers) ResolveOwnerPropertyScope() gin.HandlerFunc {
 	}
 }
 
+// checkPropertyOwner verifies explicit property_owners membership and distinguishes
+// database errors from non-membership so callers can return 503 instead of 403.
+func checkPropertyOwner(ctx context.Context, store PropertyStore, propertyID, userID uuid.UUID) (bool, error) {
+	if store == nil || propertyID == uuid.Nil || userID == uuid.Nil {
+		return false, nil
+	}
+	return store.IsOwner(ctx, propertyID, userID)
+}
+
 // isPropertyOwner verifies explicit property_owners membership and fails closed on missing store or errors.
 func isPropertyOwner(ctx context.Context, store PropertyStore, propertyID, userID uuid.UUID) bool {
-	if store == nil || propertyID == uuid.Nil || userID == uuid.Nil {
-		return false
-	}
-	owned, err := store.IsOwner(ctx, propertyID, userID)
+	owned, err := checkPropertyOwner(ctx, store, propertyID, userID)
 	if err != nil {
 		return false
 	}

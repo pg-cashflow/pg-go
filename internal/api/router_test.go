@@ -266,7 +266,7 @@ func TestAuthoritativeAuthWiredOnSensitiveRoutes_F2(t *testing.T) {
 	}
 
 	// 3. Authoritative endpoints (/api/auth/identities, /api/auth/sessions) MUST bypass cache
-	// even though they are GET requests not matching isFinancialMutation()!
+	// even though they are GET requests (not in safeAuthCacheReadPaths).
 	for _, path := range []string{"/api/auth/identities", "/api/auth/sessions"} {
 		before := userRepo.calls
 		req := httptest.NewRequest(http.MethodGet, path, nil)

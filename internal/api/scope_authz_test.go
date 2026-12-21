@@ -237,7 +237,7 @@ func TestResolveOwnerPropertyScope_AUTH03RegressionMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("existing PropertyID with IsOwner DB error fails closed 403", func(t *testing.T) {
+	t.Run("existing PropertyID with IsOwner DB error fails closed 503", func(t *testing.T) {
 		router := NewRouter(Deps{
 			JWTSecret:      secret,
 			Finance:        finance.NewService(memStore, nil),
@@ -254,8 +254,11 @@ func TestResolveOwnerPropertyScope_AUTH03RegressionMatrix(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
-		if w.Code != http.StatusForbidden {
-			t.Fatalf("expected 403 on IsOwner DB error, got %d: %s", w.Code, w.Body.String())
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 on IsOwner DB error, got %d: %s", w.Code, w.Body.String())
+		}
+		if w.Header().Get("Retry-After") == "" {
+			t.Fatalf("expected Retry-After header on 503 response")
 		}
 	})
 

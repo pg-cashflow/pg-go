@@ -25,8 +25,8 @@ func registerTenantRoutes(tenant, tenantAuth *gin.RouterGroup, h *Handlers) {
 	tenantAuth.POST("/kyc/upload", h.TenantIDRateLimit(5.0/60, 2), h.TenantKYCUpload)
 	tenantAuth.POST("/kyc/qr/verify", h.TenantIDRateLimit(10.0/60, 5), h.TenantKYCSecureQRVerify)
 	// Disabled by PG Cashflow product policy. Both endpoints return 410 Gone; use /kyc/upload or /kyc/qr/verify.
-	tenantAuth.POST("/kyc/aadhaar/otp/request", ipRateLimit(5.0/60, 2), h.TenantKYCAadhaarOTPRequest)
-	tenantAuth.POST("/kyc/aadhaar/otp/verify", ipRateLimit(10.0/60, domain.AadhaarOTPMaxAttempts), h.TenantKYCAadhaarOTPVerify)
+	tenantAuth.POST("/kyc/aadhaar/otp/request", h.TenantIDRateLimit(5.0/60, 2), h.TenantKYCAadhaarOTPRequest)
+	tenantAuth.POST("/kyc/aadhaar/otp/verify", h.TenantIDRateLimit(10.0/60, domain.AadhaarOTPMaxAttempts), h.TenantKYCAadhaarOTPVerify)
 	tenantAuth.POST("/kyc/revoke", h.TenantIDRateLimit(10.0/60, 5), h.TenantKYCRevoke)
 	tenantAuth.GET("/kyc/status", h.TenantKYCStatus)
 

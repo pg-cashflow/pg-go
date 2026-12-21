@@ -587,14 +587,17 @@ func TestOwner_ExplicitPropertyOwnersAuthoritative(t *testing.T) {
 		t.Fatalf("expected 403 scoping to unowned prop3 with matching contact, got %d body=%s", wScope.Code, wScope.Body.String())
 	}
 
-	// 4. IsOwner DB error must fail closed (denied), even for p1ID.
+	// 4. IsOwner DB error must fail closed with 503 + Retry-After, even for p1ID.
 	propStore.isOwnerErr = errors.New("db unavailable")
 	reqErr := httptest.NewRequest(http.MethodPost, "/owner/properties/"+p1ID.String()+"/switch", nil)
 	reqErr.Header.Set("Authorization", "Bearer "+token)
 	wErr := httptest.NewRecorder()
 	r.ServeHTTP(wErr, reqErr)
-	if wErr.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on IsOwner DB error, got %d body=%s", wErr.Code, wErr.Body.String())
+	if wErr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on IsOwner DB error, got %d body=%s", wErr.Code, wErr.Body.String())
+	}
+	if wErr.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on 503 response")
 	}
 	propStore.isOwnerErr = nil
 
@@ -637,5 +640,127 @@ func TestOwner_ExplicitPropertyOwnersAuthoritative(t *testing.T) {
 	r.ServeHTTP(wCo, reqCo)
 	if wCo.Code != http.StatusOK {
 		t.Fatalf("expected 200 for co-owner switching to shared property, got %d body=%s", wCo.Code, wCo.Body.String())
+	}
+}
+
+func TestOwner_SwitchProperty_DoesNotMutateUserPropertyID_AndKeepsJWTValid(t *testing.T) {
+	jwtSecret := "test-secret-key-multi-property-test-32bytes"
+	r, h, user, p1ID, p2ID, p3ID := setupMultiPropRouter()
+	userStore := h.UserStore.(*multiPropUserStore)
+	propStore := h.PropertyStore.(*multiPropMemStore)
+
+	token, err := issueTestToken(jwtSecret, user)
+	if err != nil {
+		t.Fatalf("issue token: %v", err)
+	}
+
+	// Switch P1 -> P2
+	reqSwitch := httptest.NewRequest(http.MethodPost, "/owner/properties/"+p2ID.String()+"/switch", nil)
+	reqSwitch.Header.Set("Authorization", "Bearer "+token)
+	wSwitch := httptest.NewRecorder()
+	r.ServeHTTP(wSwitch, reqSwitch)
+	if wSwitch.Code != http.StatusOK {
+		t.Fatalf("switch to p2: expected 200, got %d body=%s", wSwitch.Code, wSwitch.Body.String())
+	}
+
+	// users.property_id MUST remain unchanged (still p1ID).
+	storedUser, err := userStore.GetByID(context.Background(), user.ID)
+	if err != nil {
+		t.Fatalf("get user: %v", err)
+	}
+	if storedUser.PropertyID == nil || *storedUser.PropertyID != p1ID {
+		t.Fatalf("users.property_id mutated on switch: got %v, want %s", storedUser.PropertyID, p1ID)
+	}
+
+	// Existing access JWT MUST remain valid without rotation.
+	reqDefault := httptest.NewRequest(http.MethodGet, "/owner/test-scope", nil)
+	reqDefault.Header.Set("Authorization", "Bearer "+token)
+	wDefault := httptest.NewRecorder()
+	r.ServeHTTP(wDefault, reqDefault)
+	if wDefault.Code != http.StatusOK {
+		t.Fatalf("existing JWT after switch: expected 200, got %d body=%s", wDefault.Code, wDefault.Body.String())
+	}
+
+	// Concurrent requests selecting P1 and P2 MUST NOT leak scope across requests.
+	errs := make(chan error, 20)
+	done := make(chan struct{}, 20)
+	for i := 0; i < 20; i++ {
+		want := p1ID
+		if i%2 == 1 {
+			want = p2ID
+		}
+		go func(expected uuid.UUID) {
+			defer func() { done <- struct{}{} }()
+			req := httptest.NewRequest(http.MethodGet, "/owner/test-scope", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("X-Property-ID", expected.String())
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				errs <- errors.New("unexpected status: " + w.Body.String())
+				return
+			}
+			var res struct {
+				PropertyID uuid.UUID `json:"property_id"`
+			}
+			if uerr := json.Unmarshal(w.Body.Bytes(), &res); uerr != nil {
+				errs <- uerr
+				return
+			}
+			if res.PropertyID != expected {
+				errs <- errors.New("scope leaked: got " + res.PropertyID.String() + " want " + expected.String())
+			}
+		}(want)
+	}
+	for i := 0; i < 20; i++ {
+		<-done
+	}
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	// Uniform 403 body for missing property vs unowned property (A2-05).
+	missingID := uuid.New()
+	reqMissing := httptest.NewRequest(http.MethodPost, "/owner/properties/"+missingID.String()+"/switch", nil)
+	reqMissing.Header.Set("Authorization", "Bearer "+token)
+	wMissing := httptest.NewRecorder()
+	r.ServeHTTP(wMissing, reqMissing)
+
+	reqUnowned := httptest.NewRequest(http.MethodPost, "/owner/properties/"+p3ID.String()+"/switch", nil)
+	reqUnowned.Header.Set("Authorization", "Bearer "+token)
+	wUnowned := httptest.NewRecorder()
+	r.ServeHTTP(wUnowned, reqUnowned)
+
+	if wMissing.Code != http.StatusForbidden || wUnowned.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for both missing (%d) and unowned (%d)", wMissing.Code, wUnowned.Code)
+	}
+	if wMissing.Body.String() != wUnowned.Body.String() {
+		t.Fatalf("existence oracle detected: missing body=%q != unowned body=%q", wMissing.Body.String(), wUnowned.Body.String())
+	}
+
+	// Revoking owner membership from P2 MUST deny subsequent P2 access.
+	delete(propStore.owners[p2ID], user.ID)
+	reqRevoked := httptest.NewRequest(http.MethodGet, "/owner/test-scope", nil)
+	reqRevoked.Header.Set("Authorization", "Bearer "+token)
+	reqRevoked.Header.Set("X-Property-ID", p2ID.String())
+	wRevoked := httptest.NewRecorder()
+	r.ServeHTTP(wRevoked, reqRevoked)
+	if wRevoked.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 after membership revocation, got %d body=%s", wRevoked.Code, wRevoked.Body.String())
+	}
+
+	// Same uniform 403 vs 503 behavior on ResolveOwnerPropertyScope.
+	propStore.isOwnerErr = errors.New("db unavailable")
+	reqScopeErr := httptest.NewRequest(http.MethodGet, "/owner/test-scope", nil)
+	reqScopeErr.Header.Set("Authorization", "Bearer "+token)
+	reqScopeErr.Header.Set("X-Property-ID", p1ID.String())
+	wScopeErr := httptest.NewRecorder()
+	r.ServeHTTP(wScopeErr, reqScopeErr)
+	if wScopeErr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on ResolveOwnerPropertyScope IsOwner DB error, got %d body=%s", wScopeErr.Code, wScopeErr.Body.String())
+	}
+	if wScopeErr.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected Retry-After header on scope 503 response")
 	}
 }
