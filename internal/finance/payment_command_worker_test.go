@@ -349,3 +349,101 @@ func TestPaymentCommandWorker_ProcessSingleCommand_RefundLeaseContentionPreserve
 		t.Errorf("C5-1: expected valid incremented fence_token %d, got %d", initialFence+1, store.cmd.FenceToken)
 	}
 }
+
+type orderingProbeCommandStore struct {
+	cmd       *domain.PaymentCommand
+	events    *[]string
+	claimOpen bool
+}
+
+func (s *orderingProbeCommandStore) ListPendingCommandIDs(context.Context, int) ([]int64, error) {
+	return []int64{s.cmd.ID}, nil
+}
+
+func (s *orderingProbeCommandStore) ClaimCommand(_ context.Context, _ int64, _ time.Duration) (*domain.PaymentCommand, error) {
+	s.claimOpen = true
+	*s.events = append(*s.events, "claim.begin")
+	cp := *s.cmd
+	// Simulate ClaimCommand committing its row lock transaction before returning.
+	s.claimOpen = false
+	*s.events = append(*s.events, "claim.commit")
+	return &cp, nil
+}
+
+func (s *orderingProbeCommandStore) MarkCompleted(_ context.Context, _ int64, _ int64) error {
+	*s.events = append(*s.events, "mark.completed")
+	return nil
+}
+
+func (s *orderingProbeCommandStore) Reschedule(_ context.Context, _ *domain.PaymentCommand, _ time.Duration) error {
+	*s.events = append(*s.events, "reschedule")
+	return nil
+}
+
+func (s *orderingProbeCommandStore) RecordFailure(_ context.Context, _ *domain.PaymentCommand, _ string, _ time.Duration) error {
+	*s.events = append(*s.events, "record.failure")
+	return nil
+}
+
+type orderingProbeDispatcher struct {
+	store  *orderingProbeCommandStore
+	events *[]string
+	sawTx  bool
+}
+
+func (d *orderingProbeDispatcher) DispatchRefund(_ context.Context, _ uuid.UUID) error {
+	if d.store.claimOpen {
+		d.sawTx = true
+	}
+	*d.events = append(*d.events, "network.dispatch")
+	return nil
+}
+
+// TestPaymentCommandWorker_ClaimCommittedBeforeNetworkDispatch is a runtime
+// assertion verifying that ProcessSingleCommand commits its claim before
+// invoking DispatchRefund and only records completion after dispatch returns.
+func TestPaymentCommandWorker_ClaimCommittedBeforeNetworkDispatch(t *testing.T) {
+	refundID := uuid.New()
+	propID := uuid.New()
+	payloadBytes, err := json.Marshal(domain.RefundDispatchPayload{
+		PropertyID: propID,
+		RefundID:   refundID,
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	var events []string
+	store := &orderingProbeCommandStore{
+		cmd: &domain.PaymentCommand{
+			ID:          77,
+			CommandType: domain.PaymentCommandRefundDispatch,
+			PropertyID:  propID,
+			SourceID:    refundID,
+			Payload:     payloadBytes,
+			Status:      domain.PaymentCommandStatusPending,
+			MaxAttempts: 5,
+			FenceToken:  1,
+			CreatedAt:   time.Now().UTC(),
+		},
+		events: &events,
+	}
+	disp := &orderingProbeDispatcher{store: store, events: &events}
+	w := newPaymentCommandWorkerWithStore(store, disp)
+
+	if err := w.ProcessSingleCommand(context.Background(), store.cmd.ID); err != nil {
+		t.Fatalf("ProcessSingleCommand: %v", err)
+	}
+	if disp.sawTx {
+		t.Fatal("network dispatch ran while claim transaction was still open")
+	}
+	want := []string{"claim.begin", "claim.commit", "network.dispatch", "mark.completed"}
+	if len(events) != len(want) {
+		t.Fatalf("event order = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("event[%d] = %q, want %q (full=%v)", i, events[i], want[i], events)
+		}
+	}
+}

@@ -48,6 +48,42 @@ Principle: *Keep verified KYC active for the duration of an active user/tenancy 
 | KYC audit logs (non-PII action/actor/timestamp trail) | Retain for compliance/security forensics (no raw Aadhaar/PII stored). | Needs legal confirmation of retention window |
 | Database backups | Follow encrypted rolling retention window; document restore scrub procedure so revoked/deleted KYC PII is not silently resurrected. | Unverified — requires infrastructure config |
 
+## Chunk 5 — Refunds & Payouts Policy Decisions (Locked 2026-12-21)
+
+### Architecture & Policy Decisions (REF-01 Closed)
+
+| Area | Locked decision |
+|---|---|
+| Refund dispatch architecture | Keep hybrid transactional outbox + worker + webhook/poller reconciliation. Commit refund, allocations, and `payment_commands` atomically; commit worker claim before outbound HTTP dispatch. |
+| Duplicate payment capture | Quarantine for owner review (`unmatched_gateway_receipts` / unapplied payment). No automatic gateway refund. |
+| Confirmed departure balance | Create payout ledger entry (`payout_items` or `offline_cash` liability) only after deductions and verified payee checks. |
+| Disputed deductions | Require owner approval. |
+| Ambiguous refund settlement | Reconcile first. Never blindly retry. |
+| Refund retries | Reuse deterministic `refund_id` and deterministic UUID `x-idempotency-key`. |
+| **REF-02** | Keep open until Cashfree merchant sandbox verifies duplicate `refund_id` behavior (same key, new key, lost response, status lookup reconciliation). |
+| **POUT-01** | Keep open until merchant low-balance queuing configuration is confirmed. Do **not** require `getBalance` preflight as a correctness guarantee. |
+
+### Cashfree Documentation Corrections (2026-12-21)
+
+1. Cashfree's public Create Refund reference documents `refund_id` uniqueness (3–40 alphanumeric chars) and idempotent `x-idempotency-key` UUID retries; it does **not** explicitly guarantee HTTP `409 Conflict` for duplicate `refund_id`. Never interpret every `409` as proof that the original refund succeeded.
+2. `GET /payout/v1.2/getBalance` belongs to the **Balance V1.2 API** (response fields: `balance`, `availableBalance`), not Payouts V2. Use balance checks as an operational warning only — a preflight cannot prevent concurrent transfers from consuming the same funds.
+3. Payouts V2 insufficient-balance rejection (`200 REJECTED INSUFFICIENT_BALANCE`) and low-balance transfer queuing (4-day default, configurable 1h–10d) are **distinct behaviors**; do not assume they are equivalent.
+4. Merchant-specific behavior for both refunds and payouts requires sandbox evidence.
+
+### Master Release-Gate Status (End of Chunks 2–5 Audit)
+
+| Gate | Status |
+|---|---|
+| Chunk 2 — Authentication (`A2-01`–`A2-05`, `A2-07` comment, `AUTH-01` matrix, P3 docs) | Source findings closed; integration gates open |
+| Chunk 3 — KYC (encryption fail-closed, `KYC-02` doc alignment, unit/static tests) | Provisionally accepted; `C3-TEST-01`/`C3-TEST-02` carried |
+| Chunk 4 — Payments (unit/handler/invariant tests, P3 lock-order note) | Provisionally accepted |
+| Chunk 5 — Refunds & Payouts (hybrid architecture accepted, `REF-01` locked, runtime claim-before-dispatch test) | Architecture accepted; `REF-01` closed; `REF-02`/`POUT-01` open |
+| **C3-TEST-01 / C3-TEST-02** | Open |
+| **AUTH-03 / AUTH-02** | Open |
+| **KYC-01 / KYC-02 / KYC-05** | Open |
+| **REF-02 / POUT-01** | Open |
+| **Linux Go 1.26.12 `-race` CI** | Open |
+
 ## Explicit Boundaries Maintained
 
 - No deployment executed.
