@@ -2,8 +2,11 @@ package postgres
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -12,25 +15,40 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
+func randomSyntheticPhone(prefix string) string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	n := binary.BigEndian.Uint32(b[:]) % 10000000
+	return fmt.Sprintf("+91%s%07d", prefix, n)
+}
+
+func randomMaskedUID() string {
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%04d", binary.BigEndian.Uint16(b[:])%10000)
+}
+
 // TestC308_AdvisoryLock_SerializesAndReleasesOnRollback deterministically proves:
 // 1. Two transactions submitting the same normalized identity serialize on pg_advisory_xact_lock.
 // 2. While Tx1 holds the advisory transaction lock, Tx2 blocks in pg_locks (locktype='advisory', granted=false).
 // 3. Rolling back Tx1 releases the advisory lock so Tx2 proceeds with duplicate_detected=false.
-// 4. When two real ApproveManualReviewTx calls race on the same normalized identity, both are flagged duplicate_detected=true symmetrically.
+// 4. When a second tenant commits the same normalized identity, both are flagged duplicate_detected=true symmetrically.
 func TestC308_AdvisoryLock_SerializesAndReleasesOnRollback(t *testing.T) {
 	pool, _ := setupLiveTestPool(t, 120*time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
+	runID := uuid.NewString()[:8]
 	propID := uuid.New()
 	reviewerID := uuid.New()
 	tenantA := uuid.New()
 	tenantB := uuid.New()
 	inviteCode := fmt.Sprintf("AL%s", uuid.New().String()[:6])
 
-	suffix := time.Now().UnixNano() % 10000000
-	ownerPhone := fmt.Sprintf("+91961%07d", suffix)
-	ownerEmail := fmt.Sprintf("advlock-%s@example.com", reviewerID.String()[:8])
+	ownerPhone := randomSyntheticPhone("961")
+	ownerEmail := fmt.Sprintf("advlock-%s@example.com", runID)
+	secretV1 := "adv-secret-v1-" + runID
+	maskedUID := randomMaskedUID()
 
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code, payment_collection_mode)
@@ -51,43 +69,42 @@ func TestC308_AdvisoryLock_SerializesAndReleasesOnRollback(t *testing.T) {
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO tenants (id, property_id, name, phone, status, rent_amount, due_day)
 			VALUES ($1, $2, $3, $4, 'active', 10000, 5)
-		`, tid, propID, fmt.Sprintf("AdvLock Tenant %d", i+1), fmt.Sprintf("+91955555%04d", (time.Now().Nanosecond()+i)%10000)); err != nil {
+		`, tid, propID, fmt.Sprintf("AdvLock Tenant %s %d", runID, i+1), randomSyntheticPhone(fmt.Sprintf("95%d", i+1))); err != nil {
 			t.Fatalf("insert tenant %d: %v", i+1, err)
 		}
 	}
-	defer func() {
-		bg := context.Background()
+	t.Cleanup(func() {
+		bg, bgCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer bgCancel()
 		_, _ = pool.Exec(bg, `DELETE FROM kyc_identity_hash_candidates WHERE tenant_id IN ($1, $2)`, tenantA, tenantB)
 		_, _ = pool.Exec(bg, `DELETE FROM kyc_verification WHERE tenant_id IN ($1, $2)`, tenantA, tenantB)
 		_, _ = pool.Exec(bg, `DELETE FROM kyc_consent WHERE tenant_id IN ($1, $2)`, tenantA, tenantB)
-		_, _ = pool.Exec(bg, `DELETE FROM tenants WHERE id IN ($1, $2)`, tenantA, tenantB)
-		_, _ = pool.Exec(bg, `DELETE FROM property_owners WHERE property_id = $1`, propID)
-		_, _ = pool.Exec(bg, `DELETE FROM users WHERE id = $1`, reviewerID)
-		_, _ = pool.Exec(bg, `DELETE FROM properties WHERE id = $1`, propID)
-	}()
+		// Synthetic tenant/property/user roots are retained when immutable kyc_audit_log
+		// rows reference tenants with ON DELETE RESTRICT; drop the disposable DB after runs.
+	})
 
 	encKey := []byte("0123456789abcdef0123456789abcdef")
 	repo := NewKYCRepo(pool, encKey)
-	repo.SetIdentitySecrets(map[int16]string{1: "adv-secret-v1"})
-	idHash := domain.ComputeIdentityHash("adv-secret-v1", "priya verma", "1996-08-20", "F", "4321")
+	repo.SetIdentitySecrets(map[int16]string{1: secretV1})
+	idHash := domain.ComputeIdentityHash(secretV1, "priya verma "+runID, "1996-08-20", "F", maskedUID)
 	lockKey := fmt.Sprintf("kyc:identity:%d:%s", 1, idHash)
-	minOCR, _ := json.Marshal(map[string]any{"document_type": "aadhaar", "majority_date": "2014-08-20", "masked_uid": "4321"})
+	minOCR, _ := json.Marshal(map[string]any{"document_type": "aadhaar", "majority_date": "2014-08-20", "masked_uid": maskedUID})
 
 	createPending := func(tid uuid.UUID, tag string) uuid.UUID {
 		t.Helper()
 		c := &domain.KYCConsent{
 			ID: uuid.New(), TenantID: tid, Purpose: "residency_verification_and_kyc",
-			ConsentVersion: "v1.0", ConsentText: "consent", ConsentTextHash: "h-" + tag, ConsentGivenAt: time.Now().UTC(),
+			ConsentVersion: "v1.0", ConsentText: "consent", ConsentTextHash: "h-" + runID + "-" + tag, ConsentGivenAt: time.Now().UTC(),
 		}
 		if err := repo.RecordConsent(ctx, c, "tenant:"+tag); err != nil {
 			t.Fatalf("RecordConsent %s: %v", tag, err)
 		}
-		v, err := repo.InitiateVerificationTx(ctx, tid, c.ID, domain.KYCMethodDigiLocker, "cashfree_secure_id", fmt.Sprintf("cf_adv_%s_%s", tag, uuid.NewString()[:6]), "tenant:"+tag)
+		v, err := repo.InitiateVerificationTx(ctx, tid, c.ID, domain.KYCMethodDigiLocker, "cashfree_secure_id", fmt.Sprintf("cf_adv_%s_%s_%s", runID, tag, uuid.NewString()[:6]), "tenant:"+tag)
 		if err != nil {
 			t.Fatalf("InitiateVerificationTx %s: %v", tag, err)
 		}
 		cands := []domain.IdentityHashCandidate{{HashKeyVersion: 1, IdentityHash: idHash}}
-		if _, err := repo.SubmitManualReviewWithCandidatesTx(ctx, v.ID, "4321", idHash, 1, cands, string(minOCR), "", []byte{0xFF, 0xD8}, "image/jpeg", "webhook", "aadhaar"); err != nil {
+		if _, err := repo.SubmitManualReviewWithCandidatesTx(ctx, v.ID, maskedUID, idHash, 1, cands, string(minOCR), "", []byte{0xFF, 0xD8}, "image/jpeg", "webhook", "aadhaar"); err != nil {
 			t.Fatalf("SubmitManualReviewWithCandidatesTx %s: %v", tag, err)
 		}
 		return v.ID
@@ -189,23 +206,27 @@ func TestC308_AdvisoryLock_SerializesAndReleasesOnRollback(t *testing.T) {
 // TestC308_TwoConcurrentApproveManualReviewTx_SymmetricDuplicateAndAudit races two real
 // ApproveManualReviewTx calls on two distinct tenants sharing the same normalized identity.
 // It asserts:
-// 1. Both approvals complete without deadlock.
-// 2. Both records are flagged duplicate_detected=true symmetrically.
-// 3. Each tenant's duplicate_detected audit log entry is preserved.
-// 4. Temporary candidate hash rows are cleaned up for both verifications.
+// 1. Both concurrent calls genuinely block as advisory-lock waiters in pg_locks before proceeding.
+// 2. Both approvals complete without deadlock.
+// 3. Both records are flagged duplicate_detected=true symmetrically.
+// 4. Each tenant's duplicate_detected audit log entry is preserved.
+// 5. Temporary candidate hash rows are cleaned up for both verifications.
 func TestC308_TwoConcurrentApproveManualReviewTx_SymmetricDuplicateAndAudit(t *testing.T) {
 	pool, _ := setupLiveTestPool(t, 120*time.Second)
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
+	runID := uuid.NewString()[:8]
 	propID := uuid.New()
 	reviewerID := uuid.New()
 	tenantA := uuid.New()
 	tenantB := uuid.New()
 	inviteCode := fmt.Sprintf("CR%s", uuid.New().String()[:6])
-	suffix := time.Now().UnixNano() % 10000000
-	ownerPhone := fmt.Sprintf("+91962%07d", suffix)
-	ownerEmail := fmt.Sprintf("race-%s@example.com", reviewerID.String()[:8])
+	ownerPhone := randomSyntheticPhone("962")
+	ownerEmail := fmt.Sprintf("race-%s@example.com", runID)
+	secretV1 := "race-secret-v1-" + runID
+	secretV2 := "race-secret-v2-" + runID
+	maskedUID := randomMaskedUID()
 
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code, payment_collection_mode)
@@ -226,28 +247,44 @@ func TestC308_TwoConcurrentApproveManualReviewTx_SymmetricDuplicateAndAudit(t *t
 		if _, err := pool.Exec(ctx, `
 			INSERT INTO tenants (id, property_id, name, phone, status, rent_amount, due_day)
 			VALUES ($1, $2, $3, $4, 'active', 10000, 5)
-		`, tid, propID, fmt.Sprintf("Race Tenant %d", i+1), fmt.Sprintf("+91956666%04d", (time.Now().Nanosecond()+i)%10000)); err != nil {
+		`, tid, propID, fmt.Sprintf("Race Tenant %s %d", runID, i+1), randomSyntheticPhone(fmt.Sprintf("96%d", i+3))); err != nil {
 			t.Fatalf("insert tenant %d: %v", i+1, err)
 		}
 	}
+	t.Cleanup(func() {
+		bg, bgCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer bgCancel()
+		_, _ = pool.Exec(bg, `DELETE FROM kyc_identity_hash_candidates WHERE tenant_id IN ($1, $2)`, tenantA, tenantB)
+		_, _ = pool.Exec(bg, `DELETE FROM kyc_verification WHERE tenant_id IN ($1, $2)`, tenantA, tenantB)
+		_, _ = pool.Exec(bg, `DELETE FROM kyc_consent WHERE tenant_id IN ($1, $2)`, tenantA, tenantB)
+		// Synthetic tenant/property/user roots are intentionally retained because immutable
+		// kyc_audit_log rows reference tenants with ON DELETE RESTRICT; drop the disposable DB after runs.
+	})
 
 	encKey := []byte("0123456789abcdef0123456789abcdef")
 	repo := NewKYCRepo(pool, encKey)
-	repo.SetIdentitySecrets(map[int16]string{1: "race-secret-v1", 2: "race-secret-v2"})
-	h1 := domain.ComputeIdentityHash("race-secret-v1", "rohan mehta", "1994-03-11", "M", "9876")
-	h2 := domain.ComputeIdentityHash("race-secret-v2", "rohan mehta", "1994-03-11", "M", "9876")
-	minOCR, _ := json.Marshal(map[string]any{"document_type": "aadhaar", "majority_date": "2012-03-11", "masked_uid": "9876"})
+	repo.SetIdentitySecrets(map[int16]string{1: secretV1, 2: secretV2})
+	h1 := domain.ComputeIdentityHash(secretV1, "rohan mehta "+runID, "1994-03-11", "M", maskedUID)
+	h2 := domain.ComputeIdentityHash(secretV2, "rohan mehta "+runID, "1994-03-11", "M", maskedUID)
+	minOCR, _ := json.Marshal(map[string]any{"document_type": "aadhaar", "majority_date": "2012-03-11", "masked_uid": maskedUID})
+
+	lockKeys := []string{
+		fmt.Sprintf("kyc:identity:%d:%s", 1, h1),
+		fmt.Sprintf("kyc:identity:%d:%s", 2, h2),
+	}
+	sort.Strings(lockKeys)
+	firstLockKey := lockKeys[0]
 
 	createPending := func(tid uuid.UUID, tag string, reverse bool) uuid.UUID {
 		t.Helper()
 		c := &domain.KYCConsent{
 			ID: uuid.New(), TenantID: tid, Purpose: "residency_verification_and_kyc",
-			ConsentVersion: "v1.0", ConsentText: "consent", ConsentTextHash: "rh-" + tag, ConsentGivenAt: time.Now().UTC(),
+			ConsentVersion: "v1.0", ConsentText: "consent", ConsentTextHash: "rh-" + runID + "-" + tag, ConsentGivenAt: time.Now().UTC(),
 		}
 		if err := repo.RecordConsent(ctx, c, "tenant:"+tag); err != nil {
 			t.Fatalf("RecordConsent %s: %v", tag, err)
 		}
-		v, err := repo.InitiateVerificationTx(ctx, tid, c.ID, domain.KYCMethodDigiLocker, "cashfree_secure_id", fmt.Sprintf("cf_race_%s_%s", tag, uuid.NewString()[:6]), "tenant:"+tag)
+		v, err := repo.InitiateVerificationTx(ctx, tid, c.ID, domain.KYCMethodDigiLocker, "cashfree_secure_id", fmt.Sprintf("cf_race_%s_%s_%s", runID, tag, uuid.NewString()[:6]), "tenant:"+tag)
 		if err != nil {
 			t.Fatalf("InitiateVerificationTx %s: %v", tag, err)
 		}
@@ -262,7 +299,7 @@ func TestC308_TwoConcurrentApproveManualReviewTx_SymmetricDuplicateAndAudit(t *t
 				{HashKeyVersion: 1, IdentityHash: h1},
 			}
 		}
-		if _, err := repo.SubmitManualReviewWithCandidatesTx(ctx, v.ID, "9876", h2, 2, cands, string(minOCR), "", []byte{0xFF, 0xD8}, "image/jpeg", "webhook", "aadhaar"); err != nil {
+		if _, err := repo.SubmitManualReviewWithCandidatesTx(ctx, v.ID, maskedUID, h2, 2, cands, string(minOCR), "", []byte{0xFF, 0xD8}, "image/jpeg", "webhook", "aadhaar"); err != nil {
 			t.Fatalf("SubmitManualReviewWithCandidatesTx %s: %v", tag, err)
 		}
 		return v.ID
@@ -270,6 +307,17 @@ func TestC308_TwoConcurrentApproveManualReviewTx_SymmetricDuplicateAndAudit(t *t
 
 	verA := createPending(tenantA, "a", false)
 	verB := createPending(tenantB, "b", true)
+
+	// Hold the first sorted advisory lock momentarily so both real ApproveManualReviewTx
+	// calls overlap and visibly queue as advisory-lock waiters in pg_locks.
+	gateTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin gateTx: %v", err)
+	}
+	if _, err := gateTx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, firstLockKey); err != nil {
+		_ = gateTx.Rollback(ctx)
+		t.Fatalf("gateTx acquire advisory lock: %v", err)
+	}
 
 	// Barrier forces both real ApproveManualReviewTx transactions to race concurrently.
 	start := make(chan struct{})
@@ -287,8 +335,42 @@ func TestC308_TwoConcurrentApproveManualReviewTx_SymmetricDuplicateAndAudit(t *t
 		_, errB = repo.ApproveManualReviewTx(ctx, verB, propID, reviewerID, "owner:b")
 	}()
 	close(start)
+
+	deadline := time.Now().Add(10 * time.Second)
+	maxWaiters := 0
+	for time.Now().Before(deadline) {
+		var waitingCount int
+		qErr := pool.QueryRow(ctx, `
+			SELECT COUNT(*)
+			FROM pg_locks
+			WHERE locktype = 'advisory'
+			  AND granted = false
+			  AND (classid::bigint << 32 | objid::bigint) = hashtextextended($1, 0)
+		`, firstLockKey).Scan(&waitingCount)
+		if qErr != nil {
+			_ = gateTx.Rollback(ctx)
+			wg.Wait()
+			t.Fatalf("query pg_locks waiters: %v", qErr)
+		}
+		if waitingCount > maxWaiters {
+			maxWaiters = waitingCount
+		}
+		if waitingCount >= 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if err := gateTx.Rollback(ctx); err != nil {
+		wg.Wait()
+		t.Fatalf("rollback gateTx: %v", err)
+	}
+
 	wg.Wait()
 
+	if maxWaiters < 2 {
+		t.Fatalf("expected 2 real ApproveManualReviewTx advisory-lock waiters in pg_locks for %s, saw max %d", firstLockKey, maxWaiters)
+	}
 	if errA != nil || errB != nil {
 		t.Fatalf("expected both concurrent approvals to succeed without deadlock, got errA=%v errB=%v", errA, errB)
 	}
