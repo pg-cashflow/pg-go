@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
 type recordingDBTX struct {
@@ -27,12 +28,12 @@ func (d *recordingDBTX) Query(ctx context.Context, sql string, args ...any) (pgx
 
 func (d *recordingDBTX) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
 	d.queryRowCalls++
-	return errRow{err: pgx.ErrNoRows}
+	return attendanceErrRow{err: pgx.ErrNoRows}
 }
 
-type errRow struct{ err error }
+type attendanceErrRow struct{ err error }
 
-func (r errRow) Scan(dest ...any) error { return r.err }
+func (r attendanceErrRow) Scan(dest ...any) error { return r.err }
 
 func TestAttendanceRepo_AcceptsScopedDBAndUsesDBTX(t *testing.T) {
 	// Compile-time check that *ScopedDB satisfies DBTX for NewAttendanceRepo wiring in bootstrap.go.
@@ -42,16 +43,16 @@ func TestAttendanceRepo_AcceptsScopedDBAndUsesDBTX(t *testing.T) {
 	db := &recordingDBTX{}
 	repo := NewAttendanceRepo(db)
 
-	if err := repo.UpdateStaffStatus(context.Background(), uuid.New(), uuid.New(), "inactive", nil); err != nil {
-		t.Fatalf("UpdateStaffStatus unexpected error: %v", err)
+	if err := repo.UpdateStaffProfileStatus(context.Background(), uuid.New(), uuid.New(), domain.StaffProfileStatus("inactive"), nil); err != nil {
+		t.Fatalf("UpdateStaffProfileStatus unexpected error: %v", err)
 	}
 	if db.execCalls != 1 {
-		t.Fatalf("expected UpdateStaffStatus to delegate Exec through DBTX, got %d calls", db.execCalls)
+		t.Fatalf("expected UpdateStaffProfileStatus to delegate Exec through DBTX, got %d calls", db.execCalls)
 	}
 
-	_, err := repo.GetLeavePolicy(context.Background(), uuid.New())
-	if err != ErrLeavePolicyNotFound {
-		t.Fatalf("expected ErrLeavePolicyNotFound, got %v", err)
+	pol, err := repo.GetLeavePolicy(context.Background(), uuid.New())
+	if err != nil || pol == nil || pol.MonthlyFreeLeaveDays != 2 {
+		t.Fatalf("expected default leave policy (MonthlyFreeLeaveDays=2, err=nil), got (%+v, %v)", pol, err)
 	}
 	if db.queryRowCalls != 1 {
 		t.Fatalf("expected GetLeavePolicy to delegate QueryRow through DBTX, got %d calls", db.queryRowCalls)

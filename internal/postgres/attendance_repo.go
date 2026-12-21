@@ -273,7 +273,7 @@ func (r *AttendanceRepo) UpsertDailyAttendanceBatchTx(
 	workDate time.Time,
 	entries []domain.DailyAttendanceEntry,
 ) error {
-	var runner DBTX = r.pool
+	var runner DBTX = r.db
 	if tx != nil {
 		runner = tx
 	}
@@ -405,7 +405,7 @@ func (r *AttendanceRepo) ListAttendanceForStaffMonth(ctx context.Context, proper
 // ----------------------------------------------------------------------------
 
 func (r *AttendanceRepo) SaveWageCalculationTx(ctx context.Context, tx pgx.Tx, calc domain.WageCalculation) (*domain.WageCalculation, error) {
-	var runner DBTX = r.pool
+	var runner DBTX = r.db
 	if tx != nil {
 		runner = tx
 	}
