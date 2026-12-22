@@ -37,10 +37,17 @@ type PayoutRepo struct {
 	pool                      *pgxpool.Pool
 	platformOpsPool           *pgxpool.Pool
 	db                        DBTX
+	txRole                    string
 	mirrorer                  DepartureMirrorer
 	outbox                    *LedgerOutboxRepo
 	dispatchLeaseTTL          time.Duration
 	dispatchHeartbeatInterval time.Duration
+}
+
+// WithTxRole configures the explicit PostgreSQL role used for transactions opened by this repo.
+func (r *PayoutRepo) WithTxRole(role string) *PayoutRepo {
+	r.txRole = role
+	return r
 }
 
 // SetDispatchLeaseTimings overrides the default 120s lease TTL and 40s heartbeat interval (primarily for tests).
@@ -1211,7 +1218,7 @@ func (r *PayoutRepo) OpenBatchDispatchAttemptFenced(ctx context.Context, lease *
 	if err := checkDispatchLeasePrecondition(lease); err != nil {
 		return err
 	}
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
 		if err := r.verifyDispatchFenceTx(ctx, tx, lease); err != nil {
 			return err
 		}
@@ -1247,7 +1254,7 @@ func (r *PayoutRepo) ClearBatchDispatchAttemptFenced(ctx context.Context, lease 
 	if err := checkDispatchLeasePrecondition(lease); err != nil {
 		return err
 	}
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
 		if err := r.verifyDispatchFenceTx(ctx, tx, lease); err != nil {
 			return err
 		}
@@ -1284,7 +1291,7 @@ func (r *PayoutRepo) RecordBatchDispatchReconciliationFailureFenced(
 		return false, err
 	}
 	var reviewRequired bool
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
 		if err := r.verifyDispatchFenceTx(ctx, tx, lease); err != nil {
 			return err
 		}
@@ -1338,7 +1345,7 @@ func (r *PayoutRepo) MarkBatchDispatchReconciliationSuccessFenced(ctx context.Co
 	if err := checkDispatchLeasePrecondition(lease); err != nil {
 		return err
 	}
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
 		if err := r.verifyDispatchFenceTx(ctx, tx, lease); err != nil {
 			return err
 		}
@@ -1393,7 +1400,7 @@ func (r *PayoutRepo) SetBatchDispatchUnknownFenced(ctx context.Context, lease *P
 	if err := checkDispatchLeasePrecondition(lease); err != nil {
 		return err
 	}
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
 		if err := r.verifyDispatchFenceTx(ctx, tx, lease); err != nil {
 			return err
 		}
@@ -1431,7 +1438,7 @@ func (r *PayoutRepo) UpdatePayoutItemStatusFenced(
 	if err := checkDispatchLeasePrecondition(lease); err != nil {
 		return err
 	}
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
 		if err := r.verifyDispatchFenceTx(ctx, tx, lease); err != nil {
 			return err
 		}
@@ -1454,7 +1461,7 @@ func (r *PayoutRepo) ReconcilePayoutItemWithOutboxFenced(
 	if err := checkDispatchLeasePrecondition(lease); err != nil {
 		return err
 	}
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
 		if err := r.verifyDispatchFenceTx(ctx, tx, lease); err != nil {
 			return err
 		}
@@ -1480,7 +1487,7 @@ func (r *PayoutRepo) UpdateBatchStatusFromItemsFenced(ctx context.Context, lease
 		return nil, err
 	}
 	var updated *domain.PayoutBatch
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
 		if err := r.verifyDispatchFenceTx(ctx, tx, lease); err != nil {
 			return err
 		}
@@ -1512,7 +1519,7 @@ func (r *PayoutRepo) RecordBatchRejectionObservation(ctx context.Context, batchI
 // RecordBatchIncident records a reconciliation incident (such as duplicate or unknown transfer IDs)
 // in the dedicated payout_reconciliation_incidents table as well as the batch notes audit trail.
 func (r *PayoutRepo) RecordBatchIncident(ctx context.Context, batchID uuid.UUID, incidentType, details string) error {
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
 		return r.recordBatchIncidentTx(ctx, tx, batchID, incidentType, details)
 	})
 }
@@ -1523,7 +1530,7 @@ func (r *PayoutRepo) RecordBatchIncidentFenced(ctx context.Context, lease *Payou
 	if err := checkDispatchLeasePrecondition(lease); err != nil {
 		return err
 	}
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
 		if err := r.verifyDispatchFenceTx(ctx, tx, lease); err != nil {
 			return err
 		}
@@ -1619,7 +1626,7 @@ func (r *PayoutRepo) RecordItemIncident(
 	batchID, itemID uuid.UUID,
 	incidentType, expectedTransferID, receivedTransferID, details string,
 ) error {
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
 		return r.recordItemIncidentTx(ctx, tx, batchID, itemID, incidentType, expectedTransferID, receivedTransferID, details)
 	})
 }
@@ -1635,7 +1642,7 @@ func (r *PayoutRepo) RecordItemIncidentFenced(
 	if err := checkDispatchLeasePrecondition(lease); err != nil {
 		return err
 	}
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
 		if err := r.verifyDispatchFenceTx(ctx, tx, lease); err != nil {
 			return err
 		}

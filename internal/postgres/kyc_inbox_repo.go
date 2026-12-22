@@ -18,6 +18,7 @@ import (
 type KYCInboxRepo struct {
 	pool    *pgxpool.Pool
 	kycRepo *KYCRepo
+	txRole  string
 }
 
 // NewKYCInboxRepo creates a new KYCInboxRepo.
@@ -26,6 +27,12 @@ func NewKYCInboxRepo(pool *pgxpool.Pool, kycRepo *KYCRepo) *KYCInboxRepo {
 		pool:    pool,
 		kycRepo: kycRepo,
 	}
+}
+
+// WithTxRole configures the explicit PostgreSQL role used for transactions opened by this repo.
+func (r *KYCInboxRepo) WithTxRole(role string) *KYCInboxRepo {
+	r.txRole = role
+	return r
 }
 
 // ListPendingInboxIDs fetches up to limit IDs of unexpired pending or failed items ready for processing.
@@ -261,7 +268,7 @@ func (r *KYCInboxRepo) ApplyVerificationWebhookTx(ctx context.Context, tx pgx.Tx
 	if tx != nil {
 		return apply(tx)
 	}
-	return WithinTx(ctx, r.pool, apply)
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_inbox_repo.ApplyVerificationWebhookTx", apply)
 }
 
 // PurgeProcessedInbox deletes terminal ('processed' and 'duplicate') kyc_webhook_inbox rows

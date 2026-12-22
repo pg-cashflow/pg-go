@@ -21,10 +21,17 @@ import (
 type KYCRepo struct {
 	pool                     *pgxpool.Pool
 	db                       DBTX
+	txRole                   string
 	cryptoKey                []byte
 	keyRing                  *crypto.KeyRing
 	identitySecrets          map[int16]string
 	verificationValidityDays int
+}
+
+// WithTxRole configures the explicit PostgreSQL role used for transactions opened by this repo.
+func (r *KYCRepo) WithTxRole(role string) *KYCRepo {
+	r.txRole = role
+	return r
 }
 
 // SetVerificationValidityDays configures how many days a verification remains valid.
@@ -218,7 +225,7 @@ func (r *KYCRepo) RecordConsent(ctx context.Context, c *domain.KYCConsent, actor
 		c.ConsentGivenAt = now
 	}
 
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `
 			INSERT INTO kyc_consent (
 				tenant_id, purpose, consent_version, consent_text, consent_text_hash,
@@ -268,7 +275,7 @@ func (r *KYCRepo) GetActiveConsentByTenant(ctx context.Context, tenantID uuid.UU
 func (r *KYCRepo) RevokeConsent(ctx context.Context, tenantID uuid.UUID, actor string) error {
 	now := time.Now().UTC()
 
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		// Enforce lock hierarchy: Step 1 = acquire exclusive row lock on tenant
 		var exists int
 		err := tx.QueryRow(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenantID).Scan(&exists)
@@ -371,7 +378,7 @@ func (r *KYCRepo) InitiateVerificationTx(
 	now := time.Now().UTC()
 	var newVerification *domain.KYCVerification
 
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		// 1. Acquire row lock on tenant to serialize attempts and prevent race conditions
 		var exists int
 		err := tx.QueryRow(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenantID).Scan(&exists)
@@ -521,7 +528,7 @@ func (r *KYCRepo) CompleteVerificationTx(
 	now := time.Now().UTC()
 	var updated *domain.KYCVerification
 
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		// 1. Lookup tenant_id first to acquire locks in consistent hierarchical order
 		var tenantID uuid.UUID
 		err := tx.QueryRow(ctx, `SELECT tenant_id FROM kyc_verification WHERE id = $1`, verificationID).Scan(&tenantID)
@@ -681,7 +688,7 @@ func (r *KYCRepo) CompleteVerificationTx(
 func (r *KYCRepo) FailVerificationTx(ctx context.Context, verificationID uuid.UUID, reason, actor string, leaseToken ...uuid.UUID) error {
 	now := time.Now().UTC()
 
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		var tenantID uuid.UUID
 		err := tx.QueryRow(ctx, `SELECT tenant_id FROM kyc_verification WHERE id = $1`, verificationID).Scan(&tenantID)
 		if err != nil {
@@ -724,7 +731,7 @@ func (r *KYCRepo) FailVerificationTx(ctx context.Context, verificationID uuid.UU
 func (r *KYCRepo) MarkRequestUnknownTx(ctx context.Context, verificationID uuid.UUID, reason, actor string, leaseToken ...uuid.UUID) error {
 	now := time.Now().UTC()
 
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		var tenantID uuid.UUID
 		err := tx.QueryRow(ctx, `SELECT tenant_id FROM kyc_verification WHERE id = $1`, verificationID).Scan(&tenantID)
 		if err != nil {
@@ -766,7 +773,7 @@ func (r *KYCRepo) MarkRequestUnknownTx(ctx context.Context, verificationID uuid.
 // ExpireVerificationTx transitions an active verification to expired status with audit logging.
 func (r *KYCRepo) ExpireVerificationTx(ctx context.Context, verificationID uuid.UUID, reason, actor string, leaseToken ...uuid.UUID) error {
 	now := time.Now().UTC()
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		var tenantID uuid.UUID
 		err := tx.QueryRow(ctx, `SELECT tenant_id FROM kyc_verification WHERE id = $1`, verificationID).Scan(&tenantID)
 		if err != nil {
@@ -892,7 +899,7 @@ func (r *KYCRepo) RecordReconcileAttemptTx(ctx context.Context, verificationID u
 		  AND status IN ('pending', 'request_unknown')
 	`
 	if len(leaseToken) > 0 && leaseToken[0] != uuid.Nil {
-		return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+		return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 			var tenantID uuid.UUID
 			if err := tx.QueryRow(ctx, `SELECT tenant_id FROM kyc_verification WHERE id = $1`, verificationID).Scan(&tenantID); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
@@ -941,7 +948,7 @@ func (r *KYCRepo) GetVerificationByVendorRefID(ctx context.Context, vendorRefID 
 // UpdateVendorRefIDTx updates the unique vendor_reference_id on an existing verification record.
 func (r *KYCRepo) UpdateVendorRefIDTx(ctx context.Context, verificationID uuid.UUID, vendorRefID string) error {
 	now := time.Now().UTC()
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE kyc_verification
 			SET vendor_reference_id = $2,
@@ -974,7 +981,7 @@ func (r *KYCRepo) GetVerificationByCFReferenceID(ctx context.Context, cfRefID st
 // UpdateCFReferenceIDTx updates the unique cf_reference_id on an existing verification record.
 func (r *KYCRepo) UpdateCFReferenceIDTx(ctx context.Context, verificationID uuid.UUID, cfRefID string) error {
 	now := time.Now().UTC()
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `
 			UPDATE kyc_verification
 			SET cf_reference_id = $2,
@@ -1099,7 +1106,7 @@ func (r *KYCRepo) expireStaleVerifications(
 	now := time.Now().UTC()
 	var count int64
 	for _, item := range items {
-		err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+		err := withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 			var exists int
 			if err := tx.QueryRow(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, item.tenantID).Scan(&exists); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
@@ -1311,7 +1318,7 @@ func (r *KYCRepo) ExpireLapsedVerifications(ctx context.Context, now time.Time) 
 
 	var count int64
 	for _, item := range items {
-		err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+		err := withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 			// Step 1: Enforce lock hierarchy - lock tenant first
 			var exists int
 			err := tx.QueryRow(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, item.tenantID).Scan(&exists)
@@ -1429,7 +1436,7 @@ func (r *KYCRepo) GetLatestVerificationByTenant(ctx context.Context, tenantID uu
 func (r *KYCRepo) ClearDuplicateFlag(ctx context.Context, verificationID uuid.UUID, actor, reason string) error {
 	now := time.Now().UTC()
 
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		// Lock hierarchy (C3-BE-08): tenants -> kyc_verification
 		var tenantID uuid.UUID
 		if err := tx.QueryRow(ctx, `SELECT tenant_id FROM kyc_verification WHERE id = $1`, verificationID).Scan(&tenantID); err != nil {
@@ -1636,7 +1643,7 @@ func (r *KYCRepo) submitManualReviewWithCandidatesInner(
 		docTypeVal = "aadhaar"
 	}
 
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		var tenantID uuid.UUID
 		err := tx.QueryRow(ctx, `SELECT tenant_id FROM kyc_verification WHERE id = $1`, verificationID).Scan(&tenantID)
 		if err != nil {
@@ -1805,7 +1812,7 @@ func (r *KYCRepo) UpdateVerificationPendingManualReviewTx(
 		docTypeVal = "aadhaar"
 	}
 
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		var tenantID uuid.UUID
 		err := tx.QueryRow(ctx, `SELECT tenant_id FROM kyc_verification WHERE id = $1`, verificationID).Scan(&tenantID)
 		if err != nil {
@@ -1881,7 +1888,7 @@ func (r *KYCRepo) UpdateVerificationPendingManualReviewTx(
 // whenever a reviewer accesses KYC identity documents or attested photos.
 func (r *KYCRepo) RecordEvidenceAccess(ctx context.Context, tenantID, verificationID uuid.UUID, actor, accessType string) error {
 	now := time.Now().UTC()
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		resolvedTenantID := tenantID
 		if resolvedTenantID == uuid.Nil && verificationID != uuid.Nil {
 			if err := tx.QueryRow(ctx, `SELECT tenant_id FROM kyc_verification WHERE id = $1`, verificationID).Scan(&resolvedTenantID); err != nil {
@@ -1977,7 +1984,7 @@ func (r *KYCRepo) ApproveManualReviewTx(
 	}
 	var updated *domain.KYCVerification
 
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		actorRole := "owner"
 		if strings.HasPrefix(actor, "manager:") || actor == "manager" {
 			actorRole = "manager"
@@ -2295,7 +2302,7 @@ func (r *KYCRepo) RejectManualReviewTx(
 	now := time.Now().UTC()
 	var updated *domain.KYCVerification
 
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		actorRole := "owner"
 		if strings.HasPrefix(actor, "manager:") || actor == "manager" {
 			actorRole = "manager"
@@ -2423,7 +2430,7 @@ func (r *KYCRepo) RecordFailureAndCount(
 	windowMinutes int,
 ) (int, error) {
 	var count int
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO kyc_failure_log (tenant_id, method, reason_code, created_at)
 			VALUES ($1, $2, $3, now())
@@ -2454,7 +2461,7 @@ func (r *KYCRepo) CountAndRecordOTPAttemptTx(
 	window time.Duration,
 ) (int, error) {
 	var count int
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		var exists int
 		if err := tx.QueryRow(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenantID).Scan(&exists); err != nil {
 			return fmt.Errorf("kyc: lock tenant for otp attempt: %w", err)
@@ -2488,7 +2495,7 @@ func (r *KYCRepo) CountAndRecordOTPAttemptTx(
 // RefundOTPAttemptTx removes the most recent OTP attempt record for a tenant
 // when an upstream provider fault (e.g. 5xx, insufficient balance) occurs.
 func (r *KYCRepo) RefundOTPAttemptTx(ctx context.Context, tenantID uuid.UUID) error {
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		var exists int
 		if err := tx.QueryRow(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenantID).Scan(&exists); err != nil {
 			return fmt.Errorf("kyc: lock tenant for otp refund: %w", err)
@@ -2520,7 +2527,7 @@ func (r *KYCRepo) RecordGuardianConsentTx(
 	now := time.Now().UTC()
 	var updated *domain.Tenant
 
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		// 1. Lock tenant row
 		var exists int
 		err := tx.QueryRow(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenantID).Scan(&exists)
@@ -2570,7 +2577,7 @@ func (r *KYCRepo) ApproveGuardianConsentTx(
 	now := time.Now().UTC()
 	var updated *domain.Tenant
 
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		var refID *string
 		err := tx.QueryRow(ctx, `
 			SELECT guardian_kyc_reference_id
@@ -2616,7 +2623,7 @@ func (r *KYCRepo) RejectGuardianConsentTx(
 	now := time.Now().UTC()
 	var updated *domain.Tenant
 
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	err := withinConfiguredTx(ctx, r.pool, r.txRole, "kyc_repo", func(tx pgx.Tx) error {
 		var refID *string
 		err := tx.QueryRow(ctx, `
 			SELECT guardian_kyc_reference_id

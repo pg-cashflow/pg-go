@@ -40,17 +40,17 @@ func main() {
 		log.Fatal(err)
 	}
 
-	propertyRepo := postgres.NewPropertyRepo(pool)
+	propertyRepo := postgres.NewPropertyRepo(pool).WithTxRole(postgres.DBRoleWorker)
 	tenantRepo := postgres.NewTenantRepo(pool)
 	dueRepo := postgres.NewDueRepo(pool)
-	paymentRepo := postgres.NewPaymentRepo(pool)
+	paymentRepo := postgres.NewPaymentRepo(pool).WithTxRole(postgres.DBRoleWorker)
 	eventRepo := postgres.NewEventRepo(pool)
 	gamificationRepo := postgres.NewGamificationRepo(pool)
 	pub := events.NewPostgresPublisher(eventRepo)
 
 	paySvc := payment.NewService(dueRepo, paymentRepo, tenantRepo, payment.NewSQLSummaryRepository(pool), pub)
 
-	financeRepo := postgres.NewFinanceRepo(pool)
+	financeRepo := postgres.NewFinanceRepo(pool).WithTxRole(postgres.DBRoleWorker)
 	financeSvc := finance.NewService(financeRepo, pub)
 	roiSvc := roi.NewService(financeSvc)
 

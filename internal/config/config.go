@@ -734,7 +734,8 @@ func loadKYCPublicKeyPEM() string {
 func loadAuthAPIReplicaCount() int {
 	raw := strings.TrimSpace(os.Getenv("AUTH_API_REPLICA_COUNT"))
 	if raw == "" {
-		if strings.ToLower(strings.TrimSpace(envOr("APP_ENV", "development"))) == "production" {
+		appEnv := strings.ToLower(strings.TrimSpace(envOr("APP_ENV", "development")))
+		if appEnv == "production" || appEnv == "staging" {
 			return 0
 		}
 		return 1
@@ -749,7 +750,8 @@ func loadAuthAPIReplicaCount() int {
 func loadAuthCacheMode() string {
 	raw := strings.ToLower(strings.TrimSpace(os.Getenv("AUTH_CACHE_MODE")))
 	if raw == "" {
-		if strings.ToLower(strings.TrimSpace(envOr("APP_ENV", "development"))) == "production" {
+		appEnv := strings.ToLower(strings.TrimSpace(envOr("APP_ENV", "development")))
+		if appEnv == "production" || appEnv == "staging" {
 			return ""
 		}
 		return "local"

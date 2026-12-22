@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
 	"encoding/hex"
 	"flag"
 	"fmt"
 	"log"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/joho/godotenv"
@@ -17,6 +19,29 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/kyc"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
+
+func buildCashfreeKYCConfig(cfg *config.Config) (cashfree.Config, error) {
+	var kycPubKey *rsa.PublicKey
+	if strings.EqualFold(cfg.CashfreeKYCAuthMode, "signature") {
+		if strings.TrimSpace(cfg.CashfreeKYCPublicKeyPEM) == "" {
+			return cashfree.Config{}, fmt.Errorf("kyc-expiry: CASHFREE_KYC_AUTH_MODE=signature requires CASHFREE_KYC_PUBLIC_KEY")
+		}
+		parsedKey, err := cashfree.ParseRSAPublicKeyOrCertificate([]byte(cfg.CashfreeKYCPublicKeyPEM))
+		if err != nil {
+			return cashfree.Config{}, fmt.Errorf("kyc-expiry: failed to parse CASHFREE_KYC_PUBLIC_KEY: %w", err)
+		}
+		kycPubKey = parsedKey
+	}
+	return cashfree.Config{
+		AppID:        cfg.CashfreeKYCAppID,
+		SecretKey:    cfg.CashfreeKYCSecretKey,
+		KYCClientID:  cfg.CashfreeKYCAppID,
+		KYCSecretKey: cfg.CashfreeKYCSecretKey,
+		Env:          cfg.CashfreeEnv,
+		KYCAuthMode:  cfg.CashfreeKYCAuthMode,
+		KYCPublicKey: kycPubKey,
+	}, nil
+}
 
 func main() {
 	flag.Parse()
@@ -68,7 +93,7 @@ func run() error {
 		}
 		kycDocKey = decoded
 	}
-	repo := postgres.NewKYCRepo(pool, kycDocKey)
+	repo := postgres.NewKYCRepo(pool, kycDocKey).WithTxRole(postgres.DBRoleWorker)
 	if len(kycDocKey) == 32 {
 		activeDocVersion := cfg.KYCDocCryptoKeyVersion
 		if activeDocVersion == 0 {
@@ -98,14 +123,11 @@ func run() error {
 	}
 	var poller jobs.DigiLockerPoller
 	if cfg.CashfreeKYCAppID != "" && cfg.CashfreeKYCSecretKey != "" {
-		cfKYCClient := cashfree.NewClient(cashfree.Config{
-			AppID:        cfg.CashfreeKYCAppID,
-			SecretKey:    cfg.CashfreeKYCSecretKey,
-			KYCClientID:  cfg.CashfreeKYCAppID,
-			KYCSecretKey: cfg.CashfreeKYCSecretKey,
-			Env:          cfg.CashfreeEnv,
-			KYCAuthMode:  cfg.CashfreeKYCAuthMode,
-		})
+		cfKYCConfig, err := buildCashfreeKYCConfig(cfg)
+		if err != nil {
+			return err
+		}
+		cfKYCClient := cashfree.NewClient(cfKYCConfig)
 		cfAdapter := kyc.NewCashfreeAdapter(cfKYCClient)
 		poller = kyc.NewService(repo, cfAdapter, kyc.Config{
 			IdentitySecret:           activeIdentitySecret,
@@ -113,7 +135,7 @@ func run() error {
 			VerificationValidityDays: cfg.KYCVerificationValidityDays,
 		})
 	}
-	inboxRepo := postgres.NewKYCInboxRepo(pool, repo)
+	inboxRepo := postgres.NewKYCInboxRepo(pool, repo).WithTxRole(postgres.DBRoleWorker)
 	job := jobs.NewKYCExpiryJob(repo).WithPoller(poller).WithInboxPurger(inboxRepo)
 
 	now := time.Now().UTC()

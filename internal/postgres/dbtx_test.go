@@ -43,10 +43,14 @@ func TestWithinTx_F09_NestedCallbackDeferral(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("nested WithinTx defers callback to outer ContextWithTx queue and does not execute early", func(t *testing.T) {
-		outerTx := &atomicTestTx{}
+		outerTx := &atomicTestTx{
+			queryRowFn: func(string, ...any) pgx.Row {
+				return fakeStringRow{val: DBRoleApp}
+			},
+		}
 		q := &PostCommitQueue{}
 		wrappedOuter := &postCommitTx{Tx: outerTx, queue: q}
-		outerCtx := ContextWithTx(ctx, wrappedOuter)
+		outerCtx := ContextWithTxRole(ContextWithTx(ctx, wrappedOuter), DBRoleApp)
 
 		called := false
 		err := WithinTx(outerCtx, nil, func(tx pgx.Tx) error {
@@ -73,10 +77,14 @@ func TestWithinTx_F09_NestedCallbackDeferral(t *testing.T) {
 	})
 
 	t.Run("nested WithinTx failure leaves callback unexecuted", func(t *testing.T) {
-		outerTx := &atomicTestTx{}
+		outerTx := &atomicTestTx{
+			queryRowFn: func(string, ...any) pgx.Row {
+				return fakeStringRow{val: DBRoleApp}
+			},
+		}
 		q := &PostCommitQueue{}
 		wrappedOuter := &postCommitTx{Tx: outerTx, queue: q}
-		outerCtx := ContextWithTx(ctx, wrappedOuter)
+		outerCtx := ContextWithTxRole(ContextWithTx(ctx, wrappedOuter), DBRoleApp)
 
 		called := false
 		wantErr := errors.New("inner failure")

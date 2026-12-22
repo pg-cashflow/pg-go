@@ -36,8 +36,8 @@ func main() {
 		log.Fatal(err)
 	}
 
-	propertyRepo := postgres.NewPropertyRepo(pool)
-	financeRepo := postgres.NewFinanceRepo(pool)
+	propertyRepo := postgres.NewPropertyRepo(pool).WithTxRole(postgres.DBRoleWorker)
+	financeRepo := postgres.NewFinanceRepo(pool).WithTxRole(postgres.DBRoleWorker)
 
 	job := jobs.NewDailyRollupJob(propertyRepo, financeRepo, financeRepo, slog.Default())
 

@@ -16,8 +16,9 @@ import (
 )
 
 type PropertyRepo struct {
-	pool *pgxpool.Pool
-	db   DBTX
+	pool   *pgxpool.Pool
+	db     DBTX
+	txRole string
 }
 
 func NewPropertyRepo(db DBTX) *PropertyRepo {
@@ -28,7 +29,15 @@ func NewPropertyRepo(db DBTX) *PropertyRepo {
 	return r
 }
 
-func (r *PropertyRepo) WithTx(tx pgx.Tx) *PropertyRepo { return &PropertyRepo{pool: r.pool, db: tx} }
+func (r *PropertyRepo) WithTx(tx pgx.Tx) *PropertyRepo {
+	return &PropertyRepo{pool: r.pool, db: tx, txRole: r.txRole}
+}
+
+// WithTxRole configures the explicit PostgreSQL role used for transactions opened by this repo.
+func (r *PropertyRepo) WithTxRole(role string) *PropertyRepo {
+	r.txRole = role
+	return r
+}
 
 func (r *PropertyRepo) Create(ctx context.Context, p *domain.Property) error {
 	if p.PaymentMode == "" {
@@ -53,7 +62,7 @@ func (r *PropertyRepo) Create(ctx context.Context, p *domain.Property) error {
 // Fails closed if neither a pool nor an active transaction is available.
 func (r *PropertyRepo) CreateWithOwner(ctx context.Context, p *domain.Property, ownerUserID uuid.UUID) error {
 	if r.pool != nil {
-		return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+		return withinConfiguredTx(ctx, r.pool, r.txRole, "property_repo.CreateWithOwner", func(tx pgx.Tx) error {
 			txRepo := r.WithTx(tx)
 			if err := txRepo.Create(ctx, p); err != nil {
 				return err

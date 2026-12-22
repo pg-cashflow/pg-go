@@ -225,3 +225,38 @@ type stubAuthRevokeErrService struct {
 func (s *stubAuthRevokeErrService) RevokeSession(_ context.Context, _ string) error {
 	return s.revokeErr
 }
+
+// API-02: RequireSameOrigin must compare full scheme://host[:port], not bare Host.
+func TestRequireSameOrigin_SchemeEnforcement(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/api/auth/firebase", RequireSameOrigin([]string{"https://app.example.com"}), func(c *gin.Context) {
+		c.String(http.StatusOK, "ok")
+	})
+
+	cases := []struct {
+		name   string
+		origin string
+		want   int
+	}{
+		{"exact https origin allowed", "https://app.example.com", http.StatusOK},
+		{"uppercase scheme+host normalized and allowed", "HTTPS://APP.EXAMPLE.COM", http.StatusOK},
+		{"http downgrade rejected against https allowlist", "http://app.example.com", http.StatusForbidden},
+		{"explicit non-matching port rejected", "https://app.example.com:8443", http.StatusForbidden},
+		{"non-http scheme rejected", "ftp://app.example.com", http.StatusForbidden},
+		{"different host rejected", "https://evil.example.com", http.StatusForbidden},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/auth/firebase", nil)
+			req.Host = "app.example.com"
+			req.Header.Set("Origin", tc.origin)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Fatalf("Origin=%q: expected %d, got %d", tc.origin, tc.want, w.Code)
+			}
+		})
+	}
+}

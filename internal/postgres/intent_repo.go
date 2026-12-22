@@ -13,11 +13,22 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
 
-type PaymentIntentRepo struct{ db DBTX }
+type PaymentIntentRepo struct {
+	db     DBTX
+	txRole string
+}
 
 func NewPaymentIntentRepo(db DBTX) *PaymentIntentRepo { return &PaymentIntentRepo{db: db} }
 
-func (r *PaymentIntentRepo) WithTx(tx pgx.Tx) *PaymentIntentRepo { return &PaymentIntentRepo{db: tx} }
+func (r *PaymentIntentRepo) WithTx(tx pgx.Tx) *PaymentIntentRepo {
+	return &PaymentIntentRepo{db: tx, txRole: r.txRole}
+}
+
+// WithTxRole configures the explicit PostgreSQL role used for transactions opened by this repo.
+func (r *PaymentIntentRepo) WithTxRole(role string) *PaymentIntentRepo {
+	r.txRole = role
+	return r
+}
 
 const intentCols = `id, property_id, due_id, provider, provider_order_id, payment_session_id, amount_paise, status, expires_at, cf_payment_id, created_at, updated_at, idempotency_key`
 
@@ -171,7 +182,7 @@ func (r *PaymentIntentRepo) CreateWithDues(ctx context.Context, p *domain.Paymen
 	}
 
 	if pool := PoolFromDB(r.db); pool != nil {
-		return WithinTx(ctx, pool, func(tx pgx.Tx) error {
+		return withinConfiguredTx(ctx, pool, r.txRole, "intent_repo.CreateWithDues", func(tx pgx.Tx) error {
 			return insertAll(r.WithTx(tx))
 		})
 	}
@@ -577,7 +588,7 @@ func (r *PaymentIntentRepo) ClaimInitiatingIntent(
 	}
 	var intent *domain.PaymentIntent
 	var reused, inFlight bool
-	err = WithinTx(ctx, pool, func(tx pgx.Tx) error {
+	err = withinConfiguredTx(ctx, pool, r.txRole, "intent_repo.ClaimInitiatingIntent", func(tx pgx.Tx) error {
 		var txErr error
 		intent, reused, inFlight, txErr = execClaim(r.WithTx(tx))
 		return txErr

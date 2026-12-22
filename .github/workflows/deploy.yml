@@ -9,6 +9,9 @@ on:
         required: true
         default: 'main'
 
+permissions:
+  contents: read
+
 jobs:
   build-and-verify:
     name: Build Frontend & Verify Release Binary
@@ -30,13 +33,13 @@ jobs:
 
     steps:
       - name: Checkout pg-go
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: pg-go
           fetch-depth: 0
 
       - name: Checkout pg-react
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: pg-cashflow/pg-react
           path: pg-react
@@ -44,7 +47,7 @@ jobs:
           token: ${{ secrets.GH_PAT }}
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
@@ -68,7 +71,7 @@ jobs:
           cp -r pg-react/dist/* pg-go/internal/web/dist/
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: 'pg-go/go.mod'
           cache: true
@@ -142,12 +145,12 @@ jobs:
           echo "PASS: No raw err.Error() responses in internal/api"
 
       - name: Gitleaks Secret Scanner
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Gosec Security Scanner
-        uses: securego/gosec@v2.22.1
+        uses: securego/gosec@43fee884f668c23601e0bec7a8c095fba226f889 # v2.22.1
         with:
           args: '-conf pg-go/.gosec.json ./pg-go/...'
 
@@ -187,7 +190,7 @@ jobs:
           cat release-manifest.json
 
       - name: Archive Verified Release Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pg-app-release
           path: |
@@ -203,10 +206,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout pg-go
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
 
@@ -217,12 +220,13 @@ jobs:
 
   deploy:
     name: Atomic Deploy Verified Binary
+    permissions: {}
     needs: [build-and-verify, migrate]
     environment: production
     runs-on: [self-hosted, pg-app-server]
     steps:
       - name: Download Verified Release Artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: pg-app-release
 

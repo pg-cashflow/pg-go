@@ -15,8 +15,9 @@ import (
 )
 
 type FinanceRepo struct {
-	pool *pgxpool.Pool
-	db   DBTX
+	pool   *pgxpool.Pool
+	db     DBTX
+	txRole string
 }
 
 func NewFinanceRepo(pool *pgxpool.Pool, scopedDB ...DBTX) *FinanceRepo {
@@ -32,9 +33,16 @@ func NewFinanceRepo(pool *pgxpool.Pool, scopedDB ...DBTX) *FinanceRepo {
 
 func (r *FinanceRepo) WithScopedDB(db DBTX) *FinanceRepo {
 	return &FinanceRepo{
-		pool: r.pool,
-		db:   db,
+		pool:   r.pool,
+		db:     db,
+		txRole: r.txRole,
 	}
+}
+
+// WithTxRole configures the explicit PostgreSQL role used for transactions opened by this repo.
+func (r *FinanceRepo) WithTxRole(role string) *FinanceRepo {
+	r.txRole = role
+	return r
 }
 
 func isUnique(err error) bool {
@@ -57,7 +65,7 @@ func (r *FinanceRepo) EnsureDefaults(ctx context.Context, propertyID uuid.UUID) 
 	if r.pool == nil {
 		return fmt.Errorf("EnsureDefaults requires pool access, got nil pool")
 	}
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo", func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx, `INSERT INTO property_finance_settings (property_id) VALUES ($1) ON CONFLICT DO NOTHING`, propertyID)
 		if err != nil {
 			return err
@@ -203,7 +211,7 @@ func (r *FinanceRepo) SaveUnifiedSettings(ctx context.Context, propertyID uuid.U
 		return nil
 	}
 
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo", func(tx pgx.Tx) error {
 		return exec(tx)
 	})
 }
@@ -304,7 +312,7 @@ func (r *FinanceRepo) InsertJournal(ctx context.Context, lines []domain.JournalL
 		return fmt.Errorf("InsertJournal requires transactional pool access, got nil pool")
 	}
 
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo", func(tx pgx.Tx) error {
 		firstLine := lines[0]
 		existingRows, err := tx.Query(ctx, `
 			SELECT id, line_kind, account_code, debit_paise, credit_paise 
@@ -508,7 +516,7 @@ func (r *FinanceRepo) SaveTieOut(ctx context.Context, t *domain.PeriodTieOut) er
 		t.ID = uuid.New()
 	}
 	b, _ := json.Marshal(t.Items)
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo", func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext(format('ledger-period:%s:%s', $1::text, $2::text)))`, t.PropertyID, t.PeriodMonth); err != nil {
 			return err
 		}
@@ -549,7 +557,7 @@ func (r *FinanceRepo) ReopenTieOut(ctx context.Context, propertyID uuid.UUID, pe
 	if r.pool == nil {
 		return fmt.Errorf("ReopenTieOut requires pool access, got nil pool")
 	}
-	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo", func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext(format('ledger-period:%s:%s', $1::text, $2::text)))`, propertyID, period); err != nil {
 			return err
 		}

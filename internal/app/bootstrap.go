@@ -132,7 +132,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	scopedDB := postgres.NewScopedDB(appPool)
 
-	propertyRepo := postgres.NewPropertyRepo(maintPool)
+	propertyRepo := postgres.NewPropertyRepo(maintPool).WithTxRole(postgres.DBRoleMaint)
 	tenantRepo := postgres.NewTenantRepo(scopedDB)
 	dueRepo := postgres.NewDueRepo(scopedDB)
 	paymentRepo := postgres.NewPaymentRepo(scopedDB)
@@ -155,7 +155,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	maintTenantRepo := postgres.NewTenantRepo(maintPool)
 	maintDueRepo := postgres.NewDueRepo(maintPool)
-	maintPaymentRepo := postgres.NewPaymentRepo(maintPool)
+	maintPaymentRepo := postgres.NewPaymentRepo(maintPool).WithTxRole(postgres.DBRoleMaint)
 	maintReportRepo := postgres.NewPaymentReportRepo(maintPool)
 
 	if cfg.AadhaarQRPublicKeyPEM != "" {
@@ -320,7 +320,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 			return nil, fmt.Errorf("kyc: KYC_DOC_CRYPTO_KEY is mandatory whenever KYC is enabled (DPDP Section 8(5) requirement)")
 		}
 		appKYCRepo := postgres.NewKYCRepo(appPool, scopedDB, kycDocKey)
-		maintKYCRepo := postgres.NewKYCRepo(maintPool, maintPool, kycDocKey)
+		maintKYCRepo := postgres.NewKYCRepo(maintPool, maintPool, kycDocKey).WithTxRole(postgres.DBRoleMaint)
 		validityDays := cfg.KYCVerificationValidityDays
 		appKYCRepo.SetVerificationValidityDays(validityDays)
 		maintKYCRepo.SetVerificationValidityDays(validityDays)
@@ -508,7 +508,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	bankTxnRepo := postgres.NewBankTransactionRepo(scopedDB)
 	bankAccountRepo := postgres.NewBankAccountRepo(scopedDB)
 	settlementRepo := postgres.NewSettlementRepo(maintPool)
-	maintIntentRepo := postgres.NewPaymentIntentRepo(maintPool)
+	maintIntentRepo := postgres.NewPaymentIntentRepo(maintPool).WithTxRole(postgres.DBRoleMaint)
 	settlementReconciler := finance.NewSettlementReconciler(settlementRepo, maintIntentRepo, maintDueRepo, maintPaymentRepo, financeSvc)
 	if cfClient != nil {
 		settlementReconciler.OrderFetcher = cfClient
@@ -520,7 +520,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	orderSettler := payment.NewOrderSettlementService(payment.OrderSettlementConfig{
 		Pool:               maintPool,
 		GatewayPaymentRepo: maintPaymentRepo,
-		IntentStore:        postgres.NewPaymentIntentRepo(maintPool),
+		IntentStore:        postgres.NewPaymentIntentRepo(maintPool).WithTxRole(postgres.DBRoleMaint),
 		LedgerOutboxRepo:   ledgerOutboxRepo,
 		FinanceEnabled:     cfg.FinanceEnabled,
 		Payments:           paySvc,
@@ -670,7 +670,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		JoinIdempotency:                 joinIdempotencyRepo,
 		ReportStore:                     reportRepo,
 		IntentStore:                     intentRepo,
-		WebhookIntentLookup:             postgres.NewPaymentIntentRepo(maintPool),
+		WebhookIntentLookup:             postgres.NewPaymentIntentRepo(maintPool).WithTxRole(postgres.DBRoleMaint),
 		WebhookDueLookup:                maintDueRepo,
 		IntentLifecycle:                 intentLifecycle,
 		OrderSettler:                    orderSettler,
@@ -744,7 +744,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	var maintPayoutDispatcher *finance.PayoutDispatcher
 	if payoutDispatcher != nil {
-		maintPayoutRepo := postgres.NewPayoutRepo(maintPool, financeSvc)
+		maintPayoutRepo := postgres.NewPayoutRepo(maintPool, financeSvc).WithTxRole(postgres.DBRoleMaint)
 		maintPayoutDispatcher = payoutDispatcher.WithRepo(maintPayoutRepo)
 	}
 
@@ -998,7 +998,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 
 	if bg.kycRepo != nil && bg.maintPool != nil {
 		kycAlerter := &kycDeadLetterEmailAlerter{mail: bg.mail, adminEmail: bg.adminEmail}
-		kycInboxRepo := postgres.NewKYCInboxRepo(bg.maintPool, bg.kycRepo)
+		kycInboxRepo := postgres.NewKYCInboxRepo(bg.maintPool, bg.kycRepo).WithTxRole(postgres.DBRoleMaint)
 		kycInboxWorker := kycsvc.NewKYCInboxWorker(bg.maintPool, kycInboxRepo, bg.kycSvc, kycAlerter)
 		kycInboxWorker.SetFeatureKYCDigiLocker(bg.featureKYCDigiLocker)
 		go kycInboxWorker.Start(ctx, 5*time.Second)
@@ -1141,7 +1141,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 	}
 
 	if bg.payoutDispatch != nil {
-		payoutLister := postgres.NewPayoutRepo(bg.maintPool, bg.financeSvc)
+		payoutLister := postgres.NewPayoutRepo(bg.maintPool, bg.financeSvc).WithTxRole(postgres.DBRoleMaint)
 		bg.logger.Info("payout status poller started", "interval", "5m", "stale_after", "10m")
 		go func() {
 			ticker := time.NewTicker(5 * time.Minute)

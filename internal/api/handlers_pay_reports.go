@@ -270,7 +270,7 @@ func (h *Handlers) ConfirmPaymentReport(c *gin.Context) {
 	if targetPool != nil {
 		err := postgres.WithinTx(c.Request.Context(), targetPool, func(tx pgx.Tx) error {
 			txStore := postgres.NewPaymentReportRepo(tx)
-			return confirmOp(postgres.ContextWithTx(c.Request.Context(), tx), txStore)
+			return confirmOp(postgres.ContextWithTxRole(postgres.ContextWithTx(c.Request.Context(), tx), postgres.DBRoleApp), txStore)
 		})
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, domain.ErrNotFound) {

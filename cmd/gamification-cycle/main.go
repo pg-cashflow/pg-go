@@ -37,7 +37,7 @@ func main() {
 	}
 
 	logger := slog.Default()
-	propertyRepo := postgres.NewPropertyRepo(pool)
+	propertyRepo := postgres.NewPropertyRepo(pool).WithTxRole(postgres.DBRoleWorker)
 	tenantRepo := postgres.NewTenantRepo(pool)
 	dueRepo := postgres.NewDueRepo(pool)
 	eventRepo := postgres.NewEventRepo(pool)

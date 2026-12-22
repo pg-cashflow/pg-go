@@ -44,7 +44,7 @@ func main() {
 
 	tenantRepo := postgres.NewTenantRepo(pool)
 	dueRepo := postgres.NewDueRepo(pool)
-	propertyRepo := postgres.NewPropertyRepo(pool)
+	propertyRepo := postgres.NewPropertyRepo(pool).WithTxRole(postgres.DBRoleWorker)
 	tokenRepo := postgres.NewTokenRepo(pool)
 	eventRepo := postgres.NewEventRepo(pool)
 	pushRepo := postgres.NewPushRepo(pool)
@@ -64,7 +64,7 @@ func main() {
 
 	var recurringScheduler jobs.RecurringExpenseScheduler
 	if cfg.FinanceEnabled {
-		financeRepo := postgres.NewFinanceRepo(pool)
+		financeRepo := postgres.NewFinanceRepo(pool).WithTxRole(postgres.DBRoleWorker)
 		finSvc := finance.NewService(financeRepo, pub)
 		recurringScheduler = finance.NewRecurringExpenseScheduler(finSvc, financeRepo, propertyRepo)
 	}

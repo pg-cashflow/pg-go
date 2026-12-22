@@ -47,7 +47,7 @@ func run() error {
 
 	tenantRepo := postgres.NewTenantRepo(pool)
 	dueRepo := postgres.NewDueRepo(pool)
-	propertyRepo := postgres.NewPropertyRepo(pool)
+	propertyRepo := postgres.NewPropertyRepo(pool).WithTxRole(postgres.DBRoleWorker)
 	tokenRepo := postgres.NewTokenRepo(pool)
 	eventRepo := postgres.NewEventRepo(pool)
 	pushRepo := postgres.NewPushRepo(pool)
@@ -73,7 +73,7 @@ func run() error {
 		Properties:  propertyRepo,
 		Reminders:   reminderRepo,
 		Imports:     importRepo,
-		Intents:     postgres.NewPaymentIntentRepo(pool),
+		Intents:     postgres.NewPaymentIntentRepo(pool).WithTxRole(postgres.DBRoleWorker),
 		Reports:     postgres.NewPaymentReportRepo(pool),
 		MagicLink:   magicSvc,
 		SMS:         gateway,

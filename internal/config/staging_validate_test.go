@@ -148,3 +148,45 @@ func TestValidate_StagingHardening(t *testing.T) {
 		})
 	}
 }
+
+// AUTH-A3: staging must NOT silently default AUTH_API_REPLICA_COUNT to 1 or AUTH_CACHE_MODE to "local".
+func TestAuthReplicaAndCacheLoaders_StagingSentinels(t *testing.T) {
+	t.Run("staging unset returns sentinel values", func(t *testing.T) {
+		t.Setenv("APP_ENV", "staging")
+		t.Setenv("AUTH_API_REPLICA_COUNT", "")
+		t.Setenv("AUTH_CACHE_MODE", "")
+
+		if got := loadAuthAPIReplicaCount(); got != 0 {
+			t.Fatalf("expected replica count sentinel 0 in staging, got %d", got)
+		}
+		if got := loadAuthCacheMode(); got != "" {
+			t.Fatalf("expected cache mode sentinel \"\" in staging, got %q", got)
+		}
+	})
+
+	t.Run("production unset returns sentinel values", func(t *testing.T) {
+		t.Setenv("APP_ENV", "production")
+		t.Setenv("AUTH_API_REPLICA_COUNT", "")
+		t.Setenv("AUTH_CACHE_MODE", "")
+
+		if got := loadAuthAPIReplicaCount(); got != 0 {
+			t.Fatalf("expected replica count sentinel 0 in production, got %d", got)
+		}
+		if got := loadAuthCacheMode(); got != "" {
+			t.Fatalf("expected cache mode sentinel \"\" in production, got %q", got)
+		}
+	})
+
+	t.Run("development unset retains local defaults", func(t *testing.T) {
+		t.Setenv("APP_ENV", "development")
+		t.Setenv("AUTH_API_REPLICA_COUNT", "")
+		t.Setenv("AUTH_CACHE_MODE", "")
+
+		if got := loadAuthAPIReplicaCount(); got != 1 {
+			t.Fatalf("expected replica count default 1 in development, got %d", got)
+		}
+		if got := loadAuthCacheMode(); got != "local" {
+			t.Fatalf("expected cache mode default \"local\" in development, got %q", got)
+		}
+	})
+}

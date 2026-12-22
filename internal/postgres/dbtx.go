@@ -38,10 +38,16 @@ import (
 //    - Invariant: When multi-write methods (e.g., PaymentIntentRepo.CreateWithDues,
 //      PaymentRepo.Create) can be invoked standalone from a service OR inside an existing
 //      caller transaction, they MUST explicitly handle both modes safely:
-//          if pool, ok := r.db.(*pgxpool.Pool); ok {
-//              return WithinTx(ctx, pool, func(tx pgx.Tx) error { return op(r.WithTx(tx)) })
-//          }
-//          return op(r) // executes on outer caller's tx; atomicity guaranteed by caller
+//      if existingTx, ok := TxFromContext(ctx); ok {
+//          return op(r.WithTx(existingTx))
+//      }
+//      if tx, ok := r.db.(pgx.Tx); ok {
+//          return op(r.WithTx(tx))
+//      }
+//      if pool := PoolFromDB(r.db); pool != nil {
+//          return WithinTx(ctx, pool, func(tx pgx.Tx) error { return op(r.WithTx(tx)) })
+//      }
+//      return errors.New("database handle does not support transactions")
 //      NEVER provide an unguarded fallback that silently executes multi-statement writes without a transaction.
 
 // DBTX is satisfied by *pgxpool.Pool and pgx.Tx.
@@ -52,7 +58,151 @@ type DBTX interface {
 }
 
 type txContextKey struct{}
+type txRoleContextKey struct{}
 type postCommitContextKey struct{}
+
+const (
+	// DBRoleApp is the least-privileged application runtime database role.
+	DBRoleApp = "pgapp_app"
+	// DBRoleWorker is the bounded background-worker database role.
+	DBRoleWorker = "pgapp_worker"
+	// DBRoleMaint is the maintenance/bootstrap database role.
+	DBRoleMaint = "pgapp_maint"
+	// DBRolePlatformOps is the isolated platform operations database role.
+	DBRolePlatformOps = "pgapp_platform_ops"
+
+	dbRoleApp         = DBRoleApp
+	dbRoleWorker      = DBRoleWorker
+	dbRoleMaint       = DBRoleMaint
+	dbRolePlatformOps = DBRolePlatformOps
+
+	setAllScopeGUCsSQL = "SELECT set_config('role', $1, true), set_config('app.current_user_id', $2, true), set_config('app.current_property_id', $3, true), set_config('app.current_tenant_id', $4, true), set_config('app.current_role', $5, true)"
+)
+
+type txRoleScope struct {
+	role       string
+	userID     string
+	propertyID string
+	tenantID   string
+	appRole    string
+}
+
+type txBeginner interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+func isNilBeginner(b txBeginner) bool {
+	if b == nil {
+		return true
+	}
+	if p, ok := b.(*pgxpool.Pool); ok {
+		return p == nil
+	}
+	return false
+}
+
+// TxRoleFromContext returns the active transaction's verified database role if recorded.
+func TxRoleFromContext(ctx context.Context) (string, bool) {
+	role, ok := ctx.Value(txRoleContextKey{}).(string)
+	return role, ok && role != ""
+}
+
+// ContextWithTxRole records the verified database role associated with a context transaction.
+func ContextWithTxRole(ctx context.Context, role string) context.Context {
+	return context.WithValue(ctx, txRoleContextKey{}, role)
+}
+
+func verifyTxCurrentRole(ctx context.Context, tx pgx.Tx, expectedRole, auditLabel string) error {
+	var currentRole string
+	if err := tx.QueryRow(ctx, "SELECT current_user").Scan(&currentRole); err != nil {
+		return fmt.Errorf("verify current_user for %s (%s): %w", expectedRole, auditLabel, err)
+	}
+	if currentRole != expectedRole {
+		return fmt.Errorf("transaction role verification failed (%s): current_user=%q, want %q", auditLabel, currentRole, expectedRole)
+	}
+	return nil
+}
+
+func applyAndVerifyTxRole(ctx context.Context, tx pgx.Tx, scope txRoleScope, auditLabel string) error {
+	if _, err := tx.Exec(ctx, setAllScopeGUCsSQL, scope.role, scope.userID, scope.propertyID, scope.tenantID, scope.appRole); err != nil {
+		return fmt.Errorf("set local scope for %s (%s): %w", scope.role, auditLabel, err)
+	}
+	return verifyTxCurrentRole(ctx, tx, scope.role, auditLabel)
+}
+
+func checkNestedTxRole(ctx context.Context, requiredRole, auditLabel string) error {
+	activeRole, ok := TxRoleFromContext(ctx)
+	if !ok {
+		return fmt.Errorf("postgres: nested transaction missing role metadata (%s): requested=%q", auditLabel, requiredRole)
+	}
+	if activeRole != requiredRole {
+		return fmt.Errorf("postgres: nested transaction role mismatch (%s): active=%q, requested=%q", auditLabel, activeRole, requiredRole)
+	}
+	return nil
+}
+
+// withinConfiguredTx dispatches to the explicit transaction helper matching txRole.
+// An empty txRole defaults to the least-privileged DBRoleApp (fail-closed default);
+// any unknown role string fails closed with an explicit error.
+func withinConfiguredTx(ctx context.Context, pool *pgxpool.Pool, txRole, auditLabel string, fn func(tx pgx.Tx) error) error {
+	switch txRole {
+	case "", DBRoleApp:
+		return WithinTx(ctx, pool, fn)
+	case DBRoleWorker:
+		return WithinWorkerTx(ctx, pool, auditLabel, fn)
+	case DBRoleMaint:
+		return WithinMaintTx(ctx, pool, auditLabel, fn)
+	case DBRolePlatformOps:
+		return WithinPlatformOpsTx(ctx, pool, fn)
+	default:
+		return fmt.Errorf("postgres: invalid configured tx role %q (%s)", txRole, auditLabel)
+	}
+}
+
+func withinRoleTx(ctx context.Context, beginner txBeginner, scope txRoleScope, auditLabel string, useQueue bool, fn func(tx pgx.Tx) error) error {
+	if existingTx, ok := TxFromContext(ctx); ok {
+		if err := checkNestedTxRole(ctx, scope.role, auditLabel); err != nil {
+			return err
+		}
+		if err := verifyTxCurrentRole(ctx, existingTx, scope.role, auditLabel); err != nil {
+			return err
+		}
+		return fn(existingTx)
+	}
+	if isNilBeginner(beginner) {
+		return fmt.Errorf("postgres: pool is nil for %s transaction (%s)", scope.role, auditLabel)
+	}
+	tx, err := beginner.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin %s tx (%s): %w", scope.role, auditLabel, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := applyAndVerifyTxRole(ctx, tx, scope, auditLabel); err != nil {
+		return err
+	}
+
+	if !useQueue {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit %s tx (%s): %w", scope.role, auditLabel, err)
+		}
+		return nil
+	}
+
+	q := &PostCommitQueue{}
+	wrappedTx := &postCommitTx{Tx: tx, queue: q}
+	if err := fn(wrappedTx); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit %s tx (%s): %w", scope.role, auditLabel, err)
+	}
+	q.Run()
+	return nil
+}
 
 // PostCommitQueue collects post-commit callbacks for an outermost transaction and
 // executes each at most once after the PostgreSQL commit succeeds.
@@ -165,96 +315,66 @@ func TxFromContext(ctx context.Context) (pgx.Tx, bool) {
 	return tx, ok
 }
 
-// WithinTx runs fn inside a transaction. Commits on nil error; rolls back otherwise.
-// If the context already carries an active pgx.Tx via ContextWithTx, fn is executed directly
-// within that existing transaction to guarantee cross-service atomicity without duplicate connections.
+// WithinTx runs fn inside an application transaction strictly scoped to pgapp_app.
+// Deterministically initializes all five transaction-local GUCs (role + 4 app.current_* keys)
+// and verifies SELECT current_user = 'pgapp_app'. Rejects incompatible nested transaction roles.
 // Post-commit callbacks registered via AddPostCommit run only after the outermost commit succeeds.
 func WithinTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error) error {
-	if existingTx, ok := TxFromContext(ctx); ok {
-		return fn(existingTx)
-	}
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
 	userGuc, propGuc, tenantGuc, roleGuc := scopeGUCs(ctx)
-	if userGuc != "" || propGuc != "" || tenantGuc != "" || roleGuc != "" {
-		if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.current_user_id', $1, true), set_config('app.current_property_id', $2, true), set_config('app.current_tenant_id', $3, true), set_config('app.current_role', $4, true)", userGuc, propGuc, tenantGuc, roleGuc); err != nil {
-			return fmt.Errorf("set local request scope: %w", err)
-		}
+	scope := txRoleScope{
+		role:       dbRoleApp,
+		userID:     userGuc,
+		propertyID: propGuc,
+		tenantID:   tenantGuc,
+		appRole:    roleGuc,
 	}
+	return withinRoleTx(ctx, pool, scope, "app", true, fn)
+}
 
-	q := &PostCommitQueue{}
-	wrappedTx := &postCommitTx{Tx: tx, queue: q}
-	if err := fn(wrappedTx); err != nil {
-		return err
+// WithinWorkerTx runs fn inside a background-worker transaction strictly scoped to pgapp_worker.
+// workerName is strictly audit metadata and never grants database privileges.
+// Clears all four app.current_* GUCs so pooled connections never inherit stale HTTP scope,
+// verifies SELECT current_user = 'pgapp_worker', and rejects incompatible nested roles.
+func WithinWorkerTx(ctx context.Context, pool *pgxpool.Pool, workerName string, fn func(tx pgx.Tx) error) error {
+	if workerName == "" {
+		workerName = "unnamed_worker"
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit tx: %w", err)
+	scope := txRoleScope{role: dbRoleWorker}
+	return withinRoleTx(ctx, pool, scope, "worker:"+workerName, true, fn)
+}
+
+// WithinMaintTx runs fn inside a maintenance/bootstrap transaction strictly scoped to pgapp_maint.
+// purpose is strictly audit metadata and never grants database privileges.
+// Clears all four app.current_* GUCs, verifies SELECT current_user = 'pgapp_maint',
+// and rejects incompatible nested transaction roles.
+func WithinMaintTx(ctx context.Context, pool *pgxpool.Pool, purpose string, fn func(tx pgx.Tx) error) error {
+	if purpose == "" {
+		purpose = "unnamed_maint"
 	}
-	q.Run()
-	return nil
+	scope := txRoleScope{role: dbRoleMaint}
+	return withinRoleTx(ctx, pool, scope, "maint:"+purpose, true, fn)
 }
 
 // WithinPropertyTx runs fn inside a transaction strictly scoped to propertyID as pgapp_app.
-// Fails closed if pool is nil or propertyID is uuid.Nil.
+// Deterministically resets all five transaction-local GUCs (clearing user/tenant/app role)
+// and verifies SELECT current_user = 'pgapp_app'. Fails closed if pool is nil or propertyID is uuid.Nil.
 func WithinPropertyTx(ctx context.Context, pool *pgxpool.Pool, propID uuid.UUID, fn func(tx pgx.Tx) error) error {
-	if pool == nil {
-		return errors.New("postgres: pool is nil for property-scoped transaction")
-	}
 	if propID == uuid.Nil {
 		return errors.New("postgres: property_id must not be nil for property-scoped transaction")
 	}
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin property tx: %w", err)
+	scope := txRoleScope{
+		role:       dbRoleApp,
+		propertyID: propID.String(),
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.current_user_id', '', true), set_config('app.current_property_id', $1, true)", propID.String()); err != nil {
-		return fmt.Errorf("set property scope: %w", err)
-	}
-	if err := fn(tx); err != nil {
-		return err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit property tx: %w", err)
-	}
-	return nil
+	return withinRoleTx(ctx, pool, scope, "property", false, fn)
 }
 
 // WithinPlatformOpsTx runs fn inside a transaction scoped to the isolated pgapp_platform_ops role.
-// Clears app.current_property_id, verifies current_user = 'pgapp_platform_ops', and fails closed
-// if pool is nil, role assignment fails, or current_user verification fails.
+// Deterministically clears all four app.current_* GUCs, verifies current_user = 'pgapp_platform_ops',
+// and fails closed if pool is nil, role assignment fails, nested role mismatches, or verification fails.
 func WithinPlatformOpsTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error) error {
-	if pool == nil {
-		return errors.New("postgres: pool is nil for platform-ops transaction")
-	}
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin platform ops tx: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_platform_ops', true), set_config('app.current_user_id', '', true), set_config('app.current_property_id', '', true)"); err != nil {
-		return fmt.Errorf("set platform_ops role: %w", err)
-	}
-	var currentRole string
-	if err := tx.QueryRow(ctx, "SELECT current_user").Scan(&currentRole); err != nil {
-		return fmt.Errorf("verify platform_ops current_user: %w", err)
-	}
-	if currentRole != "pgapp_platform_ops" {
-		return fmt.Errorf("platform_ops role verification failed: current_user=%q, want pgapp_platform_ops", currentRole)
-	}
-	if err := fn(tx); err != nil {
-		return err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit platform ops tx: %w", err)
-	}
-	return nil
+	scope := txRoleScope{role: dbRolePlatformOps}
+	return withinRoleTx(ctx, pool, scope, "platform_ops", false, fn)
 }
 
 // PoolFromDB extracts the underlying *pgxpool.Pool if the handle is or wraps a pool.

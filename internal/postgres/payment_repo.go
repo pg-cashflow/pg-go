@@ -21,11 +21,20 @@ import (
 // the payment's dues for the full refund amount.
 var ErrRefundAllocationMismatch = errors.New("refund allocation mismatch")
 
-type PaymentRepo struct{ db DBTX }
+type PaymentRepo struct {
+	db     DBTX
+	txRole string
+}
 
 func NewPaymentRepo(db DBTX) *PaymentRepo { return &PaymentRepo{db: db} }
 
-func (r *PaymentRepo) WithTx(tx pgx.Tx) *PaymentRepo { return &PaymentRepo{db: tx} }
+func (r *PaymentRepo) WithTx(tx pgx.Tx) *PaymentRepo { return &PaymentRepo{db: tx, txRole: r.txRole} }
+
+// WithTxRole configures the explicit PostgreSQL role used for transactions opened by this repo.
+func (r *PaymentRepo) WithTxRole(role string) *PaymentRepo {
+	r.txRole = role
+	return r
+}
 
 const paymentCols = `id, due_id, tenant_id, upi_txn_id, bank_reference, cf_payment_id, provider_payment_id, provider, amount, matched_by, recorded_by, matched_at, raw_note, is_unapplied, created_at, property_id, provider_payment_at`
 
@@ -192,12 +201,18 @@ func (r *PaymentRepo) Create(ctx context.Context, p *domain.Payment) error {
 		return nil
 	}
 
-	if pool, ok := r.db.(*pgxpool.Pool); ok {
-		return WithinTx(ctx, pool, func(tx pgx.Tx) error {
+	if existingTx, ok := TxFromContext(ctx); ok {
+		return insertAll(r.WithTx(existingTx))
+	}
+	if tx, ok := r.db.(pgx.Tx); ok {
+		return insertAll(r.WithTx(tx))
+	}
+	if pool := PoolFromDB(r.db); pool != nil {
+		return withinConfiguredTx(ctx, pool, r.txRole, "payment_repo.Create", func(tx pgx.Tx) error {
 			return insertAll(r.WithTx(tx))
 		})
 	}
-	return insertAll(r)
+	return errors.New("payment create: database handle does not support transactions")
 }
 
 func (r *PaymentRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Payment, error) {
@@ -1489,12 +1504,14 @@ func (r *PaymentRepo) ReconcileRefundTransition(ctx context.Context, ref *domain
 	}
 
 	var runErr error
-	if pool, ok := r.db.(*pgxpool.Pool); ok {
-		runErr = WithinTx(ctx, pool, func(tx pgx.Tx) error {
-			return reconcile(r.WithTx(tx), tx)
-		})
+	if existingTx, ok := TxFromContext(ctx); ok {
+		runErr = reconcile(r.WithTx(existingTx), existingTx)
 	} else if tx, ok := r.db.(pgx.Tx); ok {
 		runErr = reconcile(r, tx)
+	} else if pool := PoolFromDB(r.db); pool != nil {
+		runErr = withinConfiguredTx(ctx, pool, r.txRole, "payment_repo.ReconcileRefundTransition", func(tx pgx.Tx) error {
+			return reconcile(r.WithTx(tx), tx)
+		})
 	} else {
 		runErr = errors.New("database connection does not support transactions")
 	}

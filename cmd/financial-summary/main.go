@@ -44,10 +44,10 @@ func main() {
 		log.Fatal(err)
 	}
 
-	propertyRepo := postgres.NewPropertyRepo(pool)
+	propertyRepo := postgres.NewPropertyRepo(pool).WithTxRole(postgres.DBRoleWorker)
 	tenantRepo := postgres.NewTenantRepo(pool)
 	dueRepo := postgres.NewDueRepo(pool)
-	paymentRepo := postgres.NewPaymentRepo(pool)
+	paymentRepo := postgres.NewPaymentRepo(pool).WithTxRole(postgres.DBRoleWorker)
 	eventRepo := postgres.NewEventRepo(pool)
 	pub := events.NewPostgresPublisher(eventRepo)
 
@@ -63,7 +63,7 @@ func main() {
 	var finSvc *finance.Service
 	var roiSvc *roi.Service
 	if cfg.FinanceEnabled {
-		financeRepo := postgres.NewFinanceRepo(pool)
+		financeRepo := postgres.NewFinanceRepo(pool).WithTxRole(postgres.DBRoleWorker)
 		finSvc = finance.NewService(financeRepo, pub)
 		roiSvc = roi.NewService(finSvc)
 	}

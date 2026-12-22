@@ -197,11 +197,11 @@ func NoStoreAPI() gin.HandlerFunc {
 // the Origin must be in that set regardless of rule 3. This prevents a spoofed
 // Host header from widening the check on misconfigured reverse-proxy setups.
 func RequireSameOrigin(allowedOrigins []string) gin.HandlerFunc {
-	// Pre-parse allowed origins to bare host+port strings for fast lookup.
+	// Pre-parse allowed origins to normalized "scheme://host[:port]" tuples for fast lookup.
 	allowed := make(map[string]struct{}, len(allowedOrigins))
 	for _, o := range allowedOrigins {
-		if u, err := url.Parse(o); err == nil && u.Host != "" {
-			allowed[strings.ToLower(u.Host)] = struct{}{}
+		if u, err := url.Parse(strings.TrimSpace(o)); err == nil && u.Host != "" && (strings.EqualFold(u.Scheme, "https") || strings.EqualFold(u.Scheme, "http")) {
+			allowed[strings.ToLower(u.Scheme+"://"+u.Host)] = struct{}{}
 		}
 	}
 
@@ -243,7 +243,7 @@ func RequireSameOrigin(allowedOrigins []string) gin.HandlerFunc {
 		}
 
 		parsed, err := url.Parse(origin)
-		if err != nil || parsed.Host == "" {
+		if err != nil || parsed.Host == "" || (!strings.EqualFold(parsed.Scheme, "https") && !strings.EqualFold(parsed.Scheme, "http")) {
 			slog.Warn("RequireSameOrigin: malformed Origin header",
 				"origin", origin,
 				"path", c.Request.URL.Path,
@@ -251,11 +251,12 @@ func RequireSameOrigin(allowedOrigins []string) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-origin request rejected"})
 			return
 		}
+		originSchemeHost := strings.ToLower(parsed.Scheme + "://" + parsed.Host)
 		originHost := strings.ToLower(parsed.Host)
 
-		// If an explicit allow-list is configured, the origin must be in it.
+		// If an explicit allow-list is configured, the full scheme+host origin must be in it.
 		if len(allowed) > 0 {
-			if _, ok := allowed[originHost]; !ok {
+			if _, ok := allowed[originSchemeHost]; !ok {
 				slog.Warn("RequireSameOrigin: Origin not in allowed list",
 					"origin", origin,
 					"path", c.Request.URL.Path,

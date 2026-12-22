@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/joho/godotenv"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/config"
 	"github.com/pg-cashflow/pg-go/internal/finance"
@@ -17,6 +18,50 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 	"github.com/pg-cashflow/pg-go/internal/referral"
 )
+
+func buildCashfreePollJob(pool *pgxpool.Pool, cfCfg cashfree.Config) *jobs.CashfreePollJob {
+	intentRepo := postgres.NewPaymentIntentRepo(pool).WithTxRole(postgres.DBRoleWorker)
+	dueRepo := postgres.NewDueRepo(pool)
+	paymentRepo := postgres.NewPaymentRepo(pool).WithTxRole(postgres.DBRoleWorker)
+	tenantRepo := postgres.NewTenantRepo(pool)
+	eventRepo := postgres.NewEventRepo(pool)
+	referralRepo := postgres.NewReferralRepo(pool)
+	referralSvc := referral.NewService(referralRepo)
+	paySvc := payment.NewServiceWithPool(pool, dueRepo, paymentRepo, tenantRepo, eventRepo, payment.NewSQLSummaryRepository(pool))
+	ledgerRepo := postgres.NewLedgerOutboxRepo(pool)
+
+	orderSettler := payment.NewOrderSettlementService(payment.OrderSettlementConfig{
+		Pool:               pool,
+		GatewayPaymentRepo: paymentRepo,
+		IntentStore:        intentRepo,
+		LedgerOutboxRepo:   ledgerRepo,
+		FinanceEnabled:     true,
+		Payments:           paySvc,
+	})
+
+	cfClient := cashfree.NewClient(cfCfg)
+	financeRepo := postgres.NewFinanceRepo(pool).WithTxRole(postgres.DBRoleWorker)
+	financeSvc := finance.NewService(financeRepo, nil)
+	settlementRepo := postgres.NewSettlementRepo(pool)
+	settlementReconciler := finance.NewSettlementReconciler(settlementRepo, intentRepo, dueRepo, paymentRepo, financeSvc)
+	settlementReconciler.OrderFetcher = cfClient
+
+	return &jobs.CashfreePollJob{
+		Intents:           intentRepo,
+		Dues:              dueRepo,
+		Client:            cfClient,
+		Settle:            paySvc,
+		OrderSettler:      orderSettler,
+		Refunds:           paymentRepo,
+		UnmatchedReceipts: paymentRepo,
+		RefundClient:      cfClient,
+		RefundLocker:      postgres.NewRefundOperationLock(pool),
+		RefundCommands:    postgres.NewPaymentCommandRepo(pool),
+		Referrals:         referralSvc,
+		SettlementSyncer:  settlementReconciler,
+		Log:               slog.Default(),
+	}
+}
 
 // Polls stale Cashfree payment_intents and settles successful captures.
 // No-op when CASHFREE_* keys are unset (dormant).
@@ -47,45 +92,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	intentRepo := postgres.NewPaymentIntentRepo(pool)
-	dueRepo := postgres.NewDueRepo(pool)
-	paymentRepo := postgres.NewPaymentRepo(pool)
-	tenantRepo := postgres.NewTenantRepo(pool)
-	eventRepo := postgres.NewEventRepo(pool)
-	referralRepo := postgres.NewReferralRepo(pool)
-	referralSvc := referral.NewService(referralRepo)
-	paySvc := payment.NewServiceWithPool(pool, dueRepo, paymentRepo, tenantRepo, eventRepo, payment.NewSQLSummaryRepository(pool))
-	ledgerRepo := postgres.NewLedgerOutboxRepo(pool)
-
-	orderSettler := payment.NewOrderSettlementService(payment.OrderSettlementConfig{
-		Pool:               pool,
-		GatewayPaymentRepo: paymentRepo,
-		IntentStore:        intentRepo,
-		LedgerOutboxRepo:   ledgerRepo,
-		FinanceEnabled:     true,
-		Payments:           paySvc,
-	})
-
-	cfClient := cashfree.NewClient(cfCfg)
-	financeRepo := postgres.NewFinanceRepo(pool)
-	financeSvc := finance.NewService(financeRepo, nil)
-	settlementRepo := postgres.NewSettlementRepo(pool)
-	settlementReconciler := finance.NewSettlementReconciler(settlementRepo, intentRepo, dueRepo, paymentRepo, financeSvc)
-	settlementReconciler.OrderFetcher = cfClient
-
-	job := &jobs.CashfreePollJob{
-		Intents:          intentRepo,
-		Dues:             dueRepo,
-		Client:           cfClient,
-		Settle:           paySvc,
-		OrderSettler:     orderSettler,
-		Refunds:           paymentRepo,
-		UnmatchedReceipts: paymentRepo,
-		RefundClient:      cfClient,
-		Referrals:        referralSvc,
-		SettlementSyncer: settlementReconciler,
-		Log:              slog.Default(),
-	}
+	job := buildCashfreePollJob(pool, cfCfg)
 	jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, pool, jobs.CashfreePollLockName)
 	if err != nil {
 		log.Fatalf("failed to acquire job lock: %v", err)
