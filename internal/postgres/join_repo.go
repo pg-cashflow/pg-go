@@ -156,3 +156,15 @@ func (r *JoinRepo) RejectStalePending(ctx context.Context, olderThan time.Time) 
 	}
 	return tag.RowsAffected(), nil
 }
+
+// RejectStalePendingForProperty marks abandoned pending join rows for a single property as rejected.
+// Guards status='pending' AND tenant_id IS NULL to prevent racing with concurrent acceptance.
+func (r *JoinRepo) RejectStalePendingForProperty(ctx context.Context, propertyID uuid.UUID, olderThan time.Time) (int64, error) {
+	tag, err := r.db.Exec(ctx, `
+		UPDATE join_requests SET status='rejected', updated_at=NOW()
+		WHERE property_id=$1 AND status='pending' AND tenant_id IS NULL AND created_at < $2`, propertyID, olderThan)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
