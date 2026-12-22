@@ -31,6 +31,23 @@ func (s stubCreateErrDBTX) QueryRow(context.Context, string, ...any) pgx.Row {
 	return errRow{err: s.err}
 }
 
+type stubTxDB struct {
+	pgx.Tx
+	stub DBTX
+}
+
+func (s stubTxDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	return s.stub.Exec(ctx, sql, args...)
+}
+
+func (s stubTxDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	return s.stub.Query(ctx, sql, args...)
+}
+
+func (s stubTxDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return s.stub.QueryRow(ctx, sql, args...)
+}
+
 // F1 regression: PaymentRepo.Create must preserve pgconn.PgError (including ConstraintName)
 // when wrapping SQLSTATE 23505 as domain.ErrDuplicateTxn, so callers can distinguish
 // uq_payments_cf_payment_id from unrelated unique-constraint collisions.
@@ -45,7 +62,7 @@ func TestPaymentRepoCreate_PreservesPgErrorConstraintName(t *testing.T) {
 		ConstraintName: "uq_payments_legacy_utr",
 		Message:        "duplicate key value violates unique constraint \"uq_payments_legacy_utr\"",
 	}
-	repo := NewPaymentRepo(stubCreateErrDBTX{err: pgErr})
+	repo := NewPaymentRepo(stubTxDB{stub: stubCreateErrDBTX{err: pgErr}})
 	p := &domain.Payment{
 		PropertyID:  &propID,
 		DueID:       dueID,
@@ -99,7 +116,7 @@ func TestPaymentRepoCreate_BankMatchPreservesUPITxnIDAndProviderBank(t *testing.
 	tenantID := uuid.New()
 	utr := "UTR_BANK_MATCH_1"
 
-	repo := NewPaymentRepo(stubCreateOKDBTX{id: uuid.New()})
+	repo := NewPaymentRepo(stubTxDB{stub: stubCreateOKDBTX{id: uuid.New()}})
 	p := &domain.Payment{
 		PropertyID: &propID,
 		DueID:      dueID,
@@ -134,5 +151,28 @@ func TestPaymentRepoCreate_RejectsUnknownMatchedBy(t *testing.T) {
 	}
 	if err := repo.Create(context.Background(), p); err == nil {
 		t.Fatal("expected error for unknown matched_by without explicit provider")
+	}
+}
+
+// DB-12: PaymentRepo.Create must fail closed when handed a non-tx, non-pool DBTX handle.
+func TestPaymentRepoCreate_FailsClosedOnNonTxDBTX(t *testing.T) {
+	propID := uuid.New()
+	dueID := uuid.New()
+	tenantID := uuid.New()
+	cfID := "cf_pay_non_tx"
+
+	repo := NewPaymentRepo(stubCreateOKDBTX{id: uuid.New()})
+	p := &domain.Payment{
+		PropertyID:  &propID,
+		DueID:       dueID,
+		TenantID:    tenantID,
+		CFPaymentID: &cfID,
+		Provider:    "cashfree",
+		Amount:      10000,
+		MatchedBy:   domain.MatchedByCashfree,
+	}
+	err := repo.Create(context.Background(), p)
+	if err == nil || err.Error() != "payment create: database handle does not support transactions" {
+		t.Fatalf("expected fail-closed transaction error, got %v", err)
 	}
 }
