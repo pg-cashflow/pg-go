@@ -75,7 +75,7 @@ func TestLivePayoutFencing_And_500ItemCap(t *testing.T) {
 		PropertyID:         propID,
 		PayeeType:          domain.PayeeTypeStaff,
 		Name:               "Fence Staff",
-		AccountNumberHash:  strings.Repeat("a", 64),
+		AccountNumberHash:  domain.ComputeAccountHash(checksumSecret, "fence@upi"),
 		UPIVPA:             ptr("fence@upi"),
 		IsVerified:         true,
 		VerificationStatus: domain.PayeeVerificationProviderVerified,
@@ -252,7 +252,10 @@ func TestLivePayoutFencing_And_500ItemCap(t *testing.T) {
 		if err != nil {
 			t.Fatalf("new approval keyring: %v", err)
 		}
-		dispatcher := NewPayoutDispatcher(repoB, cfClient, "fund_01", encKey)
+		dispatcher, err := NewPayoutDispatcher(repoB, cfClient, "fund_01", checksumSecret, encKey)
+		if err != nil {
+			t.Fatalf("new payout dispatcher: %v", err)
+		}
 		dispatcher.SetApprovalKeyRing(approvalRing)
 
 		if err := dispatcher.DispatchBatch(ctx, batch.ID); err != nil {

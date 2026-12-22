@@ -82,7 +82,8 @@ const (
 	EvtPaymentReconciled        EventType = "PaymentReconciled"
 	EvtTieOutReopened           EventType = "TieOutReopened"
 	EvtReconcilingAlert         EventType = "ReconcilingAlert"
-	EvtPlatformPayoutReconciled EventType = "PlatformPayoutReconciled"
+	EvtPlatformPayoutReconciled    EventType = "PlatformPayoutReconciled"
+	EvtPlatformPayoutBatchApproved EventType = "PlatformPayoutBatchApproved"
 )
 
 type Event struct {

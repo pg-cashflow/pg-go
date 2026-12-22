@@ -61,6 +61,7 @@ func TestLivePayoutDispatcher(t *testing.T) {
 	payoutRepo := postgres.NewPayoutRepo(pool)
 
 	encKey := []byte("01234567890123456789012345678901")
+	accountHashKey := []byte("test-payout-account-hash-key-32b")
 	encAccount, err := crypto.Encrypt(encKey, []byte("111222333444"))
 	if err != nil {
 		t.Fatalf("encrypt account: %v", err)
@@ -72,7 +73,7 @@ func TestLivePayoutDispatcher(t *testing.T) {
 		PayeeType:              domain.PayeeTypeVendor,
 		Name:                   "Vendor One",
 		AccountNumberEncrypted: encAccount,
-		AccountNumberHash:      "hash111111111111111111111111111111111111111111111111111111111111",
+		AccountNumberHash:      domain.ComputeAccountHash(accountHashKey, "111222333444"),
 		IFSC:                   ptr("HDFC0001234"),
 		IsVerified:             true,
 		VerificationStatus:     domain.PayeeVerificationProviderVerified,
@@ -85,7 +86,7 @@ func TestLivePayoutDispatcher(t *testing.T) {
 		PropertyID:         propID,
 		PayeeType:          domain.PayeeTypeStaff,
 		Name:               "Staff Two",
-		AccountNumberHash:  "hash222222222222222222222222222222222222222222222222222222222222",
+		AccountNumberHash:  domain.ComputeAccountHash(accountHashKey, "staff@upi"),
 		UPIVPA:             ptr("staff@upi"),
 		IsVerified:         true,
 		VerificationStatus: domain.PayeeVerificationProviderVerified,
@@ -203,7 +204,10 @@ func TestLivePayoutDispatcher(t *testing.T) {
 		client.SetBaseOverride(srv.URL)
 
 		approvalRing, _ := crypto.NewApprovalKeyRing("v1", approvalKeys)
-		dispatcher := NewPayoutDispatcher(payoutRepo, client, "fund_01", encKey)
+		dispatcher, err := NewPayoutDispatcher(payoutRepo, client, "fund_01", accountHashKey, encKey)
+		if err != nil {
+			t.Fatalf("new dispatcher: %v", err)
+		}
 		dispatcher.SetApprovalKeyRing(approvalRing)
 		if err := dispatcher.DispatchBatch(ctx, batch.ID); err != nil {
 			t.Fatalf("dispatch batch: %v", err)
@@ -265,9 +269,12 @@ func TestLivePayoutDispatcher(t *testing.T) {
 		client.SetBaseOverride(srv.URL)
 
 		approvalRing, _ := crypto.NewApprovalKeyRing("v1", approvalKeys)
-		dispatcher := NewPayoutDispatcher(payoutRepo, client, "fund_01", encKey)
+		dispatcher, err := NewPayoutDispatcher(payoutRepo, client, "fund_01", accountHashKey, encKey)
+		if err != nil {
+			t.Fatalf("new dispatcher: %v", err)
+		}
 		dispatcher.SetApprovalKeyRing(approvalRing)
-		err := dispatcher.DispatchBatch(ctx, ambiguousBatch.ID)
+		err = dispatcher.DispatchBatch(ctx, ambiguousBatch.ID)
 		if err == nil {
 			t.Fatal("expected error on 5xx, got nil")
 		}
@@ -305,7 +312,7 @@ func TestLivePayoutDispatcher(t *testing.T) {
 		defer srv.Close()
 		client := cashfree.NewPayoutClient(cashfree.PayoutConfig{ClientID: "cid", ClientSecret: "csec", FundsourceID: "fund_01"})
 		client.SetBaseOverride(srv.URL)
-		dispatcher := NewPayoutDispatcher(payoutRepo, client, "fund_01", encKey)
+		dispatcher, _ := NewPayoutDispatcher(payoutRepo, client, "fund_01", accountHashKey, encKey)
 		approvalRing, _ := crypto.NewApprovalKeyRing("v1", approvalKeys)
 		dispatcher.SetApprovalKeyRing(approvalRing)
 		if err := dispatcher.DispatchBatch(ctx, authBatch.ID); err == nil {
@@ -377,7 +384,7 @@ func TestLivePayoutDispatcher(t *testing.T) {
 			ClientID: "cid", ClientSecret: "csec", FundsourceID: "fund_01",
 		})
 		client.SetBaseOverride(srv.URL)
-		dispatcher := NewPayoutDispatcher(payoutRepo, client, "fund_01", encKey)
+		dispatcher, _ := NewPayoutDispatcher(payoutRepo, client, "fund_01", accountHashKey, encKey)
 		approvalRing, _ := crypto.NewApprovalKeyRing("v1", approvalKeys)
 		dispatcher.SetApprovalKeyRing(approvalRing)
 
@@ -429,7 +436,7 @@ func TestLivePayoutDispatcher(t *testing.T) {
 		defer srv.Close()
 		client := cashfree.NewPayoutClient(cashfree.PayoutConfig{ClientID: "cid", ClientSecret: "csec", FundsourceID: "fund_01"})
 		client.SetBaseOverride(srv.URL)
-		dispatcher := NewPayoutDispatcher(payoutRepo, client, "fund_01", encKey)
+		dispatcher, _ := NewPayoutDispatcher(payoutRepo, client, "fund_01", accountHashKey, encKey)
 		approvalRing, _ := crypto.NewApprovalKeyRing("v1", approvalKeys)
 		dispatcher.SetApprovalKeyRing(approvalRing)
 
@@ -480,9 +487,12 @@ func TestLivePayoutDispatcher(t *testing.T) {
 			FundsourceID: "fund_01",
 		})
 		approvalRing, _ := crypto.NewApprovalKeyRing("v1", approvalKeys)
-		dispatcher := NewPayoutDispatcher(payoutRepo, client, "fund_01", encKey)
+		dispatcher, err := NewPayoutDispatcher(payoutRepo, client, "fund_01", accountHashKey, encKey)
+		if err != nil {
+			t.Fatalf("new dispatcher: %v", err)
+		}
 		dispatcher.SetApprovalKeyRing(approvalRing)
-		err := dispatcher.DispatchBatch(ctx, batch.ID)
+		err = dispatcher.DispatchBatch(ctx, batch.ID)
 		if err == nil || !strings.Contains(err.Error(), "requires provider verification") {
 			t.Fatalf("expected error containing 'requires provider verification', got: %v", err)
 		}
@@ -503,9 +513,12 @@ func TestLivePayoutDispatcher(t *testing.T) {
 			FundsourceID: "fund_01",
 		})
 		approvalRing, _ := crypto.NewApprovalKeyRing("v1", approvalKeys)
-		dispatcher := NewPayoutDispatcher(payoutRepo, client, "fund_01", encKey)
+		dispatcher, err := NewPayoutDispatcher(payoutRepo, client, "fund_01", accountHashKey, encKey)
+		if err != nil {
+			t.Fatalf("new dispatcher: %v", err)
+		}
 		dispatcher.SetApprovalKeyRing(approvalRing)
-		err := dispatcher.DispatchBatch(ctx, batch.ID)
+		err = dispatcher.DispatchBatch(ctx, batch.ID)
 		if err == nil || !strings.Contains(err.Error(), "requires provider verification") {
 			t.Fatalf("expected error containing 'requires provider verification', got: %v", err)
 		}
@@ -517,7 +530,7 @@ func TestLivePayoutDispatcher(t *testing.T) {
 			ClientSecret: "csec",
 			FundsourceID: "fund_01",
 		})
-		dispatcher := NewPayoutDispatcher(payoutRepo, client, "fund_01", encKey)
+		dispatcher, _ := NewPayoutDispatcher(payoutRepo, client, "fund_01", accountHashKey, encKey)
 		// deliberately omit SetApprovalSigningKeys
 		err := dispatcher.DispatchBatch(ctx, batch.ID)
 		if err == nil || !strings.Contains(err.Error(), "approval signing keys not configured") {
@@ -626,7 +639,10 @@ func TestLivePayoutDispatcher(t *testing.T) {
 			t.Fatalf("tamper signature: %v", err)
 		}
 		approvalRing, _ := crypto.NewApprovalKeyRing("v1", approvalKeys)
-		dispatcher := NewPayoutDispatcher(payoutRepo, client, "fund_01", encKey)
+		dispatcher, err := NewPayoutDispatcher(payoutRepo, client, "fund_01", accountHashKey, encKey)
+		if err != nil {
+			t.Fatalf("new dispatcher: %v", err)
+		}
 		dispatcher.SetApprovalKeyRing(approvalRing)
 		err = dispatcher.DispatchBatch(ctx, batch2.ID)
 		if err == nil || !strings.Contains(err.Error(), "signature verification failed") {
@@ -795,8 +811,11 @@ func TestPayoutDispatcher_NilRepoReturnsError(t *testing.T) {
 		ClientSecret: "sec",
 		FundsourceID: "fund_01",
 	})
-	d := NewPayoutDispatcher(nil, client, "fund_01", nil, nil)
-	err := d.DispatchBatch(context.Background(), uuid.New())
+	d, err := NewPayoutDispatcher(nil, client, "fund_01", []byte("test-hash-key"))
+	if err != nil {
+		t.Fatalf("new dispatcher: %v", err)
+	}
+	err = d.DispatchBatch(context.Background(), uuid.New())
 	if err == nil || !strings.Contains(err.Error(), "repository not configured") {
 		t.Fatalf("expected repository not configured error, got %v", err)
 	}

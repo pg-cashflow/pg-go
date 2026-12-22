@@ -1206,13 +1206,17 @@ func TestPayoutAutoDispatchOnApproval(t *testing.T) {
 	keyRing, _ := crypto.NewApprovalKeyRing("v1", map[string][]byte{
 		"v1": []byte("pg_payout_approval_test_key_32b!"),
 	})
-	dispatcher := finance.NewPayoutDispatcher(payoutRepo, cfPayoutClient, "fund_01")
+	hashKey := []byte("pg_payout_account_hash_test_key!")
+	dispatcher, err := finance.NewPayoutDispatcher(payoutRepo, cfPayoutClient, "fund_01", hashKey)
+	if err != nil {
+		t.Fatalf("new payout dispatcher: %v", err)
+	}
 	dispatcher.SetApprovalKeyRing(keyRing)
 
 	// Insert Payee directly
 	payeeID := uuid.New()
 	vpa := "vendor@upi"
-	hash := "mock_hash_1234"
+	hash := domain.ComputeAccountHash(hashKey, vpa)
 	last4 := "1234"
 	_, err = pool.Exec(ctx, `
 		INSERT INTO payout_payees (id, property_id, payee_type, name, account_number_hash, account_number_last4, upi_vpa, is_verified, verification_status, verification_method, created_at)

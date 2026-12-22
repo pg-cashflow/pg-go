@@ -591,7 +591,11 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 			PublicKey:     pubKey,
 			BatchMaxItems: cfg.CashfreePayoutBatchMaxItems,
 		})
-		payoutDispatcher = finance.NewPayoutDispatcher(payoutRepo, payoutClient, cfg.CashfreePayoutFundsourceID, payoutEncryptionKey)
+		var dispErr error
+		payoutDispatcher, dispErr = finance.NewPayoutDispatcher(payoutRepo, payoutClient, cfg.CashfreePayoutFundsourceID, []byte(payoutSecret), payoutEncryptionKey)
+		if dispErr != nil {
+			return nil, fmt.Errorf("bootstrap payout dispatcher: %w", dispErr)
+		}
 		payoutDispatcher.SetKeyRing(payoutKeyRing)
 		payoutDispatcher.SetApprovalKeyRing(approvalKeyRing)
 		logger.Info("cashfree automated payouts dispatcher enabled", "env", cfg.CashfreePayoutEnv, "auto_dispatch", cfg.CashfreePayoutAutoDispatchEnabled)

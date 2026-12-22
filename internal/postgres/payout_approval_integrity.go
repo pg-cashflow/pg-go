@@ -103,7 +103,6 @@ func (r *PayoutRepo) ApproveBatchSigned(
 	}
 
 	// 4. Lock and resolve all destination instruments from payout_payees
-
 	payeeRows, err := tx.Query(ctx, `
 		SELECT `+payeeCols+`
 		FROM payout_payees
@@ -129,6 +128,9 @@ func (r *PayoutRepo) ApproveBatchSigned(
 			return nil, nil, fmt.Errorf("payee %s (%s) has no account number hash fingerprint", p.ID, p.Name)
 		}
 		payeeMap[p.ID] = p
+	}
+	if err := payeeRows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate payout payees: %w", err)
 	}
 	payeeRows.Close()
 

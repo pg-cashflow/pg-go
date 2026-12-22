@@ -2,6 +2,7 @@ package finance
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,23 +33,31 @@ type PayoutDispatcher struct {
 	client          *cashfree.PayoutClient
 	fundsourceID    string
 	encryptionKey   []byte
+	accountHashKey  []byte
 	keyRing         *crypto.KeyRing
 	approvalKeyRing *crypto.ApprovalKeyRing
 	alerter         PayoutProtectAlerter
 }
 
 // NewPayoutDispatcher creates a new PayoutDispatcher.
-func NewPayoutDispatcher(repo *postgres.PayoutRepo, client *cashfree.PayoutClient, fundsourceID string, encryptionKey ...[]byte) *PayoutDispatcher {
+// accountHashKey is mandatory and must match the HMAC-SHA256 key used to compute
+// payout_payees.account_number_hash during payee creation.
+func NewPayoutDispatcher(repo *postgres.PayoutRepo, client *cashfree.PayoutClient, fundsourceID string, accountHashKey []byte, encryptionKey ...[]byte) (*PayoutDispatcher, error) {
+	if len(accountHashKey) == 0 {
+		return nil, errors.New("payout dispatcher: accountHashKey is required")
+	}
 	var key []byte
-	if len(encryptionKey) > 0 {
-		key = encryptionKey[0]
+	if len(encryptionKey) > 0 && len(encryptionKey[0]) > 0 {
+		key = append([]byte(nil), encryptionKey[0]...)
 	}
+	hashKeyCopy := append([]byte(nil), accountHashKey...)
 	return &PayoutDispatcher{
-		repo:          repo,
-		client:        client,
-		fundsourceID:  fundsourceID,
-		encryptionKey: key,
-	}
+		repo:           repo,
+		client:         client,
+		fundsourceID:   fundsourceID,
+		encryptionKey:  key,
+		accountHashKey: hashKeyCopy,
+	}, nil
 }
 
 // SetKeyRing sets the versioned key ring for decrypting payee account numbers.
@@ -72,7 +81,8 @@ func (d *PayoutDispatcher) WithRepo(repo *postgres.PayoutRepo) *PayoutDispatcher
 		repo:            repo,
 		client:          d.client,
 		fundsourceID:    d.fundsourceID,
-		encryptionKey:   d.encryptionKey,
+		encryptionKey:   append([]byte(nil), d.encryptionKey...),
+		accountHashKey:  append([]byte(nil), d.accountHashKey...),
 		keyRing:         d.keyRing,
 		approvalKeyRing: d.approvalKeyRing,
 		alerter:         d.alerter,
@@ -86,6 +96,9 @@ func (d *PayoutDispatcher) DispatchBatch(ctx context.Context, batchID uuid.UUID)
 	}
 	if d.repo == nil {
 		return fmt.Errorf("payout dispatcher: repository not configured")
+	}
+	if len(d.accountHashKey) == 0 {
+		return errors.New("payout dispatcher: accountHashKey not configured; refusing to dispatch unverified batch")
 	}
 
 	lease, acquired, lockErr := d.repo.TryLockBatchDispatch(ctx, batchID)
@@ -191,6 +204,14 @@ func (d *PayoutDispatcher) DispatchBatch(ctx context.Context, batchID uuid.UUID)
 				return fmt.Errorf("payout dispatcher: TOCTOU detected: item %s reference mismatch (approved: %q, current: %q)",
 					it.ID, appItem.ReferenceNumber, it.ReferenceNumber)
 			}
+			if it.Purpose != appItem.Purpose {
+				return fmt.Errorf("payout dispatcher: TOCTOU detected: item %s purpose mismatch (approved: %q, current: %q)",
+					it.ID, appItem.Purpose, it.Purpose)
+			}
+			if it.PeriodLabel != appItem.PeriodLabel {
+				return fmt.Errorf("payout dispatcher: TOCTOU detected: item %s period_label mismatch (approved: %q, current: %q)",
+					it.ID, appItem.PeriodLabel, it.PeriodLabel)
+			}
 
 			payee := uniquePayees[it.PayeeID]
 			if payee.AccountNumberHash != appItem.AccountNumberHash {
@@ -253,16 +274,27 @@ func (d *PayoutDispatcher) DispatchBatch(ctx context.Context, batchID uuid.UUID)
 		return fmt.Errorf("payout dispatcher: batch %s is in unsupported dispatch state %q", batch.ID, batch.Status)
 	}
 
-	// Step 3: Register / verify beneficiaries with Cashfree Transfers V2
+	// Step 3: Resolve and cryptographically verify ALL beneficiary instruments locally
+	// BEFORE any outbound Cashfree call. A single mismatch aborts with zero provider calls.
+	preparedBeneficiaries := make(map[uuid.UUID]cashfree.CreateBeneficiaryRequest, len(uniquePayees))
+	for _, payee := range uniquePayees {
+		beneID := cashfree.DeriveBeneficiaryID(payee.ID, payee.AccountNumberHash)
+		req, err := d.buildVerifiedBeneficiaryRequest(payee, beneID)
+		if err != nil {
+			return fmt.Errorf("payout dispatcher: refusing batch dispatch: %w", err)
+		}
+		preparedBeneficiaries[payee.ID] = req
+	}
+
+	// Register / verify beneficiaries with Cashfree Transfers V2.
 	// Fail closed: ALL beneficiaries must be verified before a single transfer is submitted.
 	var g errgroup.Group
 	g.SetLimit(8)
 	for _, payee := range uniquePayees {
-		p := payee
-		beneID := cashfree.DeriveBeneficiaryID(p.ID, p.AccountNumberHash)
+		req := preparedBeneficiaries[payee.ID]
 		g.Go(func() error {
-			if err := d.ensureBeneficiary(leaseCtx, p, beneID); err != nil {
-				return fmt.Errorf("register beneficiary %s: %w", beneID, err)
+			if err := d.submitBeneficiary(leaseCtx, req); err != nil {
+				return fmt.Errorf("register beneficiary %s: %w", req.BeneficiaryID, err)
 			}
 			return nil
 		})
@@ -276,6 +308,8 @@ func (d *PayoutDispatcher) DispatchBatch(ctx context.Context, batchID uuid.UUID)
 		payee := uniquePayees[it.PayeeID]
 		accountHash := payee.AccountNumberHash
 		amountPaise := it.AmountPaise
+		purpose := it.Purpose
+		referenceNumber := it.ReferenceNumber
 		mode := "banktransfer"
 		if payee.UPIVPA != nil && strings.TrimSpace(*payee.UPIVPA) != "" {
 			mode = "upi"
@@ -286,6 +320,8 @@ func (d *PayoutDispatcher) DispatchBatch(ctx context.Context, batchID uuid.UUID)
 			appItem := approvedItemsByID[it.ID]
 			accountHash = appItem.AccountNumberHash
 			amountPaise = appItem.AmountPaise
+			purpose = appItem.Purpose
+			referenceNumber = appItem.ReferenceNumber
 			if appItem.UPIVPA != "" {
 				mode = "upi"
 			} else {
@@ -294,7 +330,7 @@ func (d *PayoutDispatcher) DispatchBatch(ctx context.Context, batchID uuid.UUID)
 		}
 
 		beneID := cashfree.DeriveBeneficiaryID(it.PayeeID, accountHash)
-		remarks := SanitizePayoutRemarks(it.Purpose, it.ReferenceNumber)
+		remarks := SanitizePayoutRemarks(purpose, referenceNumber)
 
 		transferID := DerivePayoutTransferID(it)
 
@@ -515,7 +551,13 @@ func (d *PayoutDispatcher) PollStaleBatches(ctx context.Context, lister StaleBat
 	return polled, firstErr
 }
 
-func (d *PayoutDispatcher) ensureBeneficiary(ctx context.Context, payee *domain.PayoutPayee, beneID string) error {
+func (d *PayoutDispatcher) buildVerifiedBeneficiaryRequest(payee *domain.PayoutPayee, beneID string) (cashfree.CreateBeneficiaryRequest, error) {
+	if len(d.accountHashKey) == 0 {
+		return cashfree.CreateBeneficiaryRequest{}, errors.New("payout dispatcher: accountHashKey not configured")
+	}
+	if strings.TrimSpace(payee.AccountNumberHash) == "" {
+		return cashfree.CreateBeneficiaryRequest{}, fmt.Errorf("payee %s: missing account number hash", payee.ID)
+	}
 	req := cashfree.CreateBeneficiaryRequest{
 		BeneficiaryID:   beneID,
 		BeneficiaryName: payee.Name,
@@ -528,8 +570,13 @@ func (d *PayoutDispatcher) ensureBeneficiary(ctx context.Context, payee *domain.
 		}
 	}
 	if payee.UPIVPA != nil && strings.TrimSpace(*payee.UPIVPA) != "" {
+		vpa := strings.TrimSpace(*payee.UPIVPA)
+		computed := domain.ComputeAccountHash(d.accountHashKey, vpa)
+		if subtle.ConstantTimeCompare([]byte(strings.ToLower(computed)), []byte(strings.ToLower(strings.TrimSpace(payee.AccountNumberHash)))) != 1 {
+			return cashfree.CreateBeneficiaryRequest{}, fmt.Errorf("payee %s: UPI VPA does not match stored account hash", payee.ID)
+		}
 		req.BeneficiaryInstrument = cashfree.BeneficiaryInstrumentDetails{
-			VPA: strings.TrimSpace(*payee.UPIVPA),
+			VPA: vpa,
 		}
 	} else if len(payee.AccountNumberEncrypted) > 0 && payee.IFSC != nil {
 		var decrypted []byte
@@ -537,30 +584,53 @@ func (d *PayoutDispatcher) ensureBeneficiary(ctx context.Context, payee *domain.
 		if d.keyRing != nil {
 			decrypted, _, err = crypto.DecryptWithKeyRing(d.keyRing, payee.AccountNumberEncrypted)
 			if err != nil {
-				return fmt.Errorf("payee %s: decrypt account number failed: %w", payee.ID, err)
+				return cashfree.CreateBeneficiaryRequest{}, fmt.Errorf("payee %s: decrypt account number failed: %w", payee.ID, err)
 			}
 		} else if len(d.encryptionKey) == 32 {
 			decrypted, _, err = crypto.Decrypt(d.encryptionKey, payee.AccountNumberEncrypted)
 			if err != nil {
-				return fmt.Errorf("payee %s: decrypt account number failed: %w", payee.ID, err)
+				return cashfree.CreateBeneficiaryRequest{}, fmt.Errorf("payee %s: decrypt account number failed: %w", payee.ID, err)
 			}
 		} else {
-			return fmt.Errorf("payee %s: encryption key or key ring unavailable to decrypt bank account", payee.ID)
+			return cashfree.CreateBeneficiaryRequest{}, fmt.Errorf("payee %s: encryption key or key ring unavailable to decrypt bank account", payee.ID)
 		}
-		accountNum := string(decrypted)
+		defer func() {
+			for i := range decrypted {
+				decrypted[i] = 0
+			}
+		}()
+		accountNum := strings.TrimSpace(string(decrypted))
+		if accountNum == "" {
+			return cashfree.CreateBeneficiaryRequest{}, fmt.Errorf("payee %s: decrypted account number is empty", payee.ID)
+		}
+		computed := domain.ComputeAccountHash(d.accountHashKey, accountNum)
+		if subtle.ConstantTimeCompare([]byte(strings.ToLower(computed)), []byte(strings.ToLower(strings.TrimSpace(payee.AccountNumberHash)))) != 1 {
+			return cashfree.CreateBeneficiaryRequest{}, fmt.Errorf("payee %s: decrypted account number does not match stored account hash", payee.ID)
+		}
 		req.BeneficiaryInstrument = cashfree.BeneficiaryInstrumentDetails{
 			BankAccountNumber: accountNum,
 			BankIFSC:          strings.TrimSpace(*payee.IFSC),
 		}
 	} else {
-		return fmt.Errorf("payee %s has neither account number nor upi vpa", payee.ID)
+		return cashfree.CreateBeneficiaryRequest{}, fmt.Errorf("payee %s has neither account number nor upi vpa", payee.ID)
 	}
+	return req, nil
+}
 
+func (d *PayoutDispatcher) submitBeneficiary(ctx context.Context, req cashfree.CreateBeneficiaryRequest) error {
 	beneResp, err := d.client.CreateBeneficiary(ctx, req)
 	if err != nil {
 		return err
 	}
 	return cashfree.ValidateBeneficiaryReady(req.BeneficiaryID, req.BeneficiaryInstrument, beneResp)
+}
+
+func (d *PayoutDispatcher) ensureBeneficiary(ctx context.Context, payee *domain.PayoutPayee, beneID string) error {
+	req, err := d.buildVerifiedBeneficiaryRequest(payee, beneID)
+	if err != nil {
+		return err
+	}
+	return d.submitBeneficiary(ctx, req)
 }
 
 func (d *PayoutDispatcher) reconcileBatchStatus(
