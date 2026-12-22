@@ -160,8 +160,8 @@ type platformCreateReconciliationCaseRequest struct {
 	SettledAt      *string `json:"settled_at"`
 	FailureReason  *string `json:"failure_reason"`
 	Notes          string  `json:"notes" binding:"required"`
-	EvidenceRef    string  `json:"evidence_ref" binding:"required"`
-	EvidenceHash   string  `json:"evidence_hash" binding:"required"`
+	EvidenceRef    string  `json:"evidence_ref"`
+	EvidenceHash   string  `json:"evidence_hash"`
 }
 
 // PlatformCreatePayoutReconciliationCase handles POST /api/platform/payouts/items/:id/reconcile-case.
