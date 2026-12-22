@@ -56,7 +56,8 @@ if password:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(f"{esc(host)}:{esc(port)}:{esc(db)}:{esc(user)}:{esc(password)}\n")
 
-netloc = f"{u.hostname}:{port}" if u.port else u.hostname
+host_netloc = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+netloc = f"{host_netloc}:{port}" if u.port else host_netloc
 if user:
     netloc = f"{urllib.parse.quote(user, safe='')}@{netloc}"
 safe = urllib.parse.urlunparse((u.scheme, netloc, u.path, u.params, u.query, u.fragment))
