@@ -27,7 +27,46 @@ esac
 UPLOAD_TOOL="${BACKUP_UPLOAD_TOOL:-rclone}"
 STAMP_UTC="$(date -u +%Y%m%dT%H%M%SZ)"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+PGPASS_FILE="${TMP_DIR}/.pgpass"
+trap 'rm -f "$PGPASS_FILE"; rm -rf "$TMP_DIR"' EXIT
+
+# Extract credentials into a 0600 temporary .pgpass file so the database password
+# never appears in /proc/<pid>/cmdline or process listings (WWO-06).
+SAFE_DB_URL="$(python3 - "$PGPASS_FILE" <<'PY'
+import os, sys, urllib.parse
+
+raw = os.environ["BACKUP_DATABASE_URL"]
+pgpass_path = sys.argv[1]
+u = urllib.parse.urlparse(raw)
+if u.scheme not in ("postgres", "postgresql") or not u.hostname:
+    sys.stderr.write("BACKUP_DATABASE_URL must be a valid postgres:// URI\n")
+    sys.exit(1)
+
+host = u.hostname
+port = str(u.port or 5432)
+db = (u.path or "/").lstrip("/") or "*"
+user = urllib.parse.unquote(u.username or "")
+password = urllib.parse.unquote(u.password or "")
+
+def esc(v: str) -> str:
+    return v.replace("\\", "\\\\").replace(":", "\\:")
+
+if password:
+    fd = os.open(pgpass_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(f"{esc(host)}:{esc(port)}:{esc(db)}:{esc(user)}:{esc(password)}\n")
+
+netloc = f"{u.hostname}:{port}" if u.port else u.hostname
+if user:
+    netloc = f"{urllib.parse.quote(user, safe='')}@{netloc}"
+safe = urllib.parse.urlunparse((u.scheme, netloc, u.path, u.params, u.query, u.fragment))
+print(safe)
+PY
+)"
+if [[ -f "$PGPASS_FILE" ]]; then
+  chmod 600 "$PGPASS_FILE"
+  export PGPASSFILE="$PGPASS_FILE"
+fi
 
 DUMP_FILE="${TMP_DIR}/pg_cashflow_${STAMP_UTC}.dump"
 ARTIFACT_FILE="$DUMP_FILE"
@@ -38,7 +77,7 @@ pg_dump \
   --no-owner \
   --no-privileges \
   --file="$DUMP_FILE" \
-  "$BACKUP_DATABASE_URL"
+  "$SAFE_DB_URL"
 
 if [[ -n "${BACKUP_AGE_RECIPIENT:-}" ]]; then
   ARTIFACT_FILE="${DUMP_FILE}.age"
@@ -48,7 +87,9 @@ fi
 
 SHA256_SUM="$(sha256sum "$ARTIFACT_FILE" | awk '{print $1}')"
 BYTE_SIZE="$(wc -c < "$ARTIFACT_FILE" | tr -d '[:space:]')"
-LATEST_MIGRATION="$(psql "$BACKUP_DATABASE_URL" -Atqc "SELECT COALESCE(MAX(version::text), 'unknown') FROM schema_migrations" 2>/dev/null || echo "unknown")"
+LATEST_MIGRATION="$(psql "$SAFE_DB_URL" -Atqc "SELECT COALESCE(MAX(version::text), 'unknown') FROM schema_migrations" 2>/dev/null || echo "unknown")"
+rm -f "$PGPASS_FILE"
+unset PGPASSFILE BACKUP_DATABASE_URL SAFE_DB_URL
 
 cat > "$MANIFEST_FILE" <<EOF
 {

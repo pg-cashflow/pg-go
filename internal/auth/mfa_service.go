@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -106,6 +107,32 @@ func (s *Service) SetMFARepo(repo MFARepository, encryptionKey string) {
 	} else {
 		s.mfaKey = nil
 	}
+}
+
+// SetMFALegacyEncryptionKey configures an optional read-only legacy decryption key
+// (e.g., REFRESH_GRACE_KEY during AUTH-A1 transition) so existing TOTP ciphertexts
+// remain readable while all new enrollments encrypt strictly under mfaKey.
+func (s *Service) SetMFALegacyEncryptionKey(legacyKey string) {
+	if legacyKey != "" {
+		sum := sha256.Sum256([]byte("pg-cashflow-totp-key:" + legacyKey))
+		s.mfaLegacyKey = sum[:]
+	} else {
+		s.mfaLegacyKey = nil
+	}
+}
+
+func (s *Service) decryptTOTPSecret(ciphertext []byte) ([]byte, bool, error) {
+	plain, _, err := crypto.Decrypt(s.mfaKey, ciphertext)
+	if err == nil {
+		return plain, false, nil
+	}
+	if len(s.mfaLegacyKey) > 0 {
+		if legacyPlain, _, legacyErr := crypto.Decrypt(s.mfaLegacyKey, ciphertext); legacyErr == nil {
+			slog.Warn("auth.mfa.legacy_key_decrypt_used", "action", "re-encrypt_or_rotate_totp_secret")
+			return legacyPlain, true, nil
+		}
+	}
+	return nil, false, err
 }
 
 // SetAtomicAudit configures the mandatory transaction-scoped audit recorder for MFA and
@@ -257,7 +284,7 @@ func (s *Service) ConfirmTOTPEnrollment(ctx context.Context, user *domain.User, 
 		return nil, "", ErrMFALocked
 	}
 
-	plainSecret, _, err := crypto.Decrypt(s.mfaKey, rec.SecretCiphertext)
+	plainSecret, _, err := s.decryptTOTPSecret(rec.SecretCiphertext)
 	if err != nil {
 		return nil, "", fmt.Errorf("decrypt totp secret: %w", err)
 	}
@@ -322,7 +349,7 @@ func (s *Service) VerifyTOTPAndElevate(ctx context.Context, user *domain.User, f
 		return "", ErrMFALocked
 	}
 
-	plainSecret, _, err := crypto.Decrypt(s.mfaKey, rec.SecretCiphertext)
+	plainSecret, _, err := s.decryptTOTPSecret(rec.SecretCiphertext)
 	if err != nil {
 		return "", fmt.Errorf("decrypt totp secret: %w", err)
 	}

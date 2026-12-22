@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -184,7 +185,7 @@ func (h *Handlers) PlatformCreatePayoutReconciliationCase(c *gin.Context) {
 
 	var body platformCreateReconciliationCaseRequest
 	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body", "details": err.Error()})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
 
@@ -257,7 +258,8 @@ func (h *Handlers) PlatformCreatePayoutReconciliationCase(c *gin.Context) {
 			return
 		}
 		if strings.Contains(err.Error(), "already exists") || strings.Contains(err.Error(), "cannot transition") || strings.Contains(err.Error(), "required") {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			slog.Warn("platform payout reconciliation conflict", "err", err)
+			c.JSON(http.StatusBadRequest, gin.H{"error": "reconciliation case conflict or invalid request"})
 			return
 		}
 		respondErr(c, err)
@@ -398,11 +400,12 @@ func (h *Handlers) PlatformApprovePayoutReconciliationCase(c *gin.Context) {
 			return
 		}
 		if strings.Contains(err.Error(), "maker cannot approve own reconciliation case") {
-			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			c.JSON(http.StatusForbidden, gin.H{"error": "maker cannot approve own reconciliation case"})
 			return
 		}
 		if strings.Contains(err.Error(), "cannot approve") || strings.Contains(err.Error(), "cannot transition") {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			slog.Warn("platform payout reconciliation approval invalid state", "err", err)
+			c.JSON(http.StatusBadRequest, gin.H{"error": "reconciliation case cannot be approved in current state"})
 			return
 		}
 		respondErr(c, err)
@@ -437,7 +440,7 @@ func (h *Handlers) PlatformRejectPayoutReconciliationCase(c *gin.Context) {
 
 	var body platformRejectReconciliationCaseRequest
 	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body", "details": err.Error()})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
 
@@ -460,11 +463,12 @@ func (h *Handlers) PlatformRejectPayoutReconciliationCase(c *gin.Context) {
 			return
 		}
 		if strings.Contains(err.Error(), "maker cannot reject own reconciliation case") {
-			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			c.JSON(http.StatusForbidden, gin.H{"error": "maker cannot reject own reconciliation case"})
 			return
 		}
 		if strings.Contains(err.Error(), "cannot reject") {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			slog.Warn("platform payout reconciliation rejection invalid state", "err", err)
+			c.JSON(http.StatusBadRequest, gin.H{"error": "reconciliation case cannot be rejected in current state"})
 			return
 		}
 		respondErr(c, err)
@@ -519,7 +523,8 @@ func (h *Handlers) PlatformCreatePayoutBatchApprovalCase(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "payout batch not found"})
 			return
 		}
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		slog.Warn("platform payout batch approval case creation failed", "err", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "unable to create payout batch approval case"})
 		return
 	}
 	c.JSON(http.StatusCreated, gin.H{"case": approvalCase})
@@ -624,11 +629,12 @@ func (h *Handlers) PlatformApprovePayoutBatchApprovalCase(c *gin.Context) {
 			return
 		}
 		if strings.Contains(err.Error(), "maker cannot approve own") {
-			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			c.JSON(http.StatusForbidden, gin.H{"error": "maker cannot approve own batch"})
 			return
 		}
 		if strings.Contains(err.Error(), "snapshot tampered") || strings.Contains(err.Error(), "cannot approve") {
-			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			slog.Warn("platform payout batch approval conflict", "err", err)
+			c.JSON(http.StatusConflict, gin.H{"error": "batch approval conflict or snapshot integrity failure"})
 			return
 		}
 		respondErr(c, err)
@@ -668,11 +674,12 @@ func (h *Handlers) PlatformRejectPayoutBatchApprovalCase(c *gin.Context) {
 			return
 		}
 		if strings.Contains(err.Error(), "maker cannot reject own") {
-			c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
+			c.JSON(http.StatusForbidden, gin.H{"error": "maker cannot reject own batch"})
 			return
 		}
 		if strings.Contains(err.Error(), "cannot reject") {
-			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			slog.Warn("platform payout batch rejection conflict", "err", err)
+			c.JSON(http.StatusConflict, gin.H{"error": "batch cannot be rejected in current state"})
 			return
 		}
 		respondErr(c, err)

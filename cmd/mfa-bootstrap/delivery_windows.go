@@ -18,15 +18,35 @@ func verifyTrustedParentDir(_ string, info os.FileInfo) error {
 	return nil
 }
 
+func verifyWindowsACLOutput(out, principal string) error {
+	aclText := strings.ToLower(out)
+	for _, forbidden := range []string{
+		"everyone",
+		"builtin\\users",
+		"nt authority\\authenticated users",
+		"*s-1-1-0",
+		"*s-1-5-32-545",
+		"*s-1-5-11",
+		"s-1-1-0",
+		"s-1-5-32-545",
+		"s-1-5-11",
+	} {
+		if strings.Contains(aclText, forbidden) {
+			return fmt.Errorf("unexpected broad ACL entry %q on output file", forbidden)
+		}
+	}
+	if !strings.Contains(aclText, strings.ToLower(principal)) {
+		return errors.New("owner principal missing from verified Windows ACL")
+	}
+	return nil
+}
+
 func applyAndVerifyOwnerOnlyPerms(_ *os.File, path string) error {
 	curUser, err := user.Current()
 	if err != nil || strings.TrimSpace(curUser.Username) == "" {
 		return fmt.Errorf("resolve current windows user for ACL: %w", err)
 	}
 	principal := curUser.Username
-	if idx := strings.LastIndex(principal, `\`); idx >= 0 {
-		// Use DOMAIN\User or SID; icacls accepts full DOMAIN\User.
-	}
 	cmd := exec.Command("icacls", path, "/inheritance:r", "/grant:r", principal+":(R,W)")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("apply owner-only Windows ACL failed (%v): %s", err, strings.TrimSpace(string(out)))
@@ -36,16 +56,7 @@ func applyAndVerifyOwnerOnlyPerms(_ *os.File, path string) error {
 	if err != nil {
 		return fmt.Errorf("verify Windows ACL failed: %w", err)
 	}
-	aclText := strings.ToLower(string(out))
-	for _, forbidden := range []string{"everyone", "built-in\\users", "nt authority\\authenticated users"} {
-		if strings.Contains(aclText, forbidden) {
-			return fmt.Errorf("unexpected broad ACL entry %q on output file", forbidden)
-		}
-	}
-	if !strings.Contains(aclText, strings.ToLower(principal)) {
-		return errors.New("owner principal missing from verified Windows ACL")
-	}
-	return nil
+	return verifyWindowsACLOutput(string(out), principal)
 }
 
 func preflightInteractiveTTY() error {

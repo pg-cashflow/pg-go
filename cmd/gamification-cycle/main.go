@@ -12,6 +12,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/events"
 	"github.com/pg-cashflow/pg-go/internal/gamification"
+	"github.com/pg-cashflow/pg-go/internal/jobs"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
@@ -26,7 +27,8 @@ func main() {
 		log.Fatal(err)
 	}
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
 	pool, err := postgres.NewPool(ctx, cfg.DatabaseWorkerURL)
 	if err != nil {
 		log.Fatal(err)
@@ -35,6 +37,19 @@ func main() {
 	if err := postgres.ValidateWorkerRole(ctx, pool, cfg.AppEnv); err != nil {
 		log.Fatal(err)
 	}
+
+	jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, pool, "gamification_cycle")
+	if err != nil {
+		log.Fatalf("gamification-cycle: acquire lock: %v", err)
+	}
+	if !acquired {
+		slog.Info("gamification-cycle: another instance is already running; skipping")
+		return
+	}
+	defer func() {
+		_ = release(context.Background())
+	}()
+	ctx = jobCtx
 
 	logger := slog.Default()
 	propertyRepo := postgres.NewPropertyRepo(pool).WithTxRole(postgres.DBRoleWorker)
@@ -83,10 +98,18 @@ func main() {
 					if t.RoomID == nil {
 						continue
 					}
-					rm, _ := gamificationRepo.GetRoomByID(ctx, *t.RoomID)
+					rm, err := gamificationRepo.GetRoomByID(ctx, *t.RoomID)
+					if err != nil {
+						logger.Warn("gamification-cycle: failed to load room", "room_id", *t.RoomID, "err", err)
+						continue
+					}
 					if rm != nil && rm.FloorId == fl.ID {
 						floorTenants = append(floorTenants, t)
-						viols, _ := gamificationRepo.ListViolationsByTenant(ctx, t.ID)
+						viols, err := gamificationRepo.ListViolationsByTenant(ctx, t.ID)
+						if err != nil {
+							logger.Warn("gamification-cycle: failed to load violations", "tenant_id", t.ID, "err", err)
+							continue
+						}
 						for _, v := range viols {
 							if v.Severity == "safety" && v.CreatedAt.Format("2006-01") == prevMonth {
 								incidentCount++
@@ -99,7 +122,9 @@ func main() {
 					refType := "zero_incident"
 					refID := fl.ID.String() + "-" + prevMonth
 					for _, t := range floorTenants {
-						_, _ = svc.AwardPoints(ctx, t.ID, "NO_INCIDENT_MONTH", &refType, &refID, nil)
+						if _, err := svc.AwardPoints(ctx, t.ID, "NO_INCIDENT_MONTH", &refType, &refID, nil); err != nil {
+							logger.Error("gamification-cycle: failed to award zero-incident bonus", "tenant_id", t.ID, "floor_id", fl.ID, "err", err)
+						}
 					}
 					logger.Info("zero-incident bonus awarded to floor", "floor_id", fl.ID, "tenants", len(floorTenants))
 				}

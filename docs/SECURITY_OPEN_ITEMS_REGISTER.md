@@ -91,3 +91,13 @@ Principle: *Keep verified KYC active for the duration of an active user/tenancy 
 - No automatic KYC approval — all successful DigiLocker retrievals continue to route to `pending_manual_review` (ADR-005).
 - Minor onboarding (`FEATURE_MINOR_ONBOARDING`) remains disabled and rejected by startup validation (DPDP Rule 10).
 - No new authentication architecture introduced.
+
+
+## Offline Security Hardening Update (Phases 2A–2G, 2026-12-22)
+
+- **WWO-01 / WWO-02:** Implemented & offline-tested (`cmd/cashfree-poll` `RefundLocker`/`RefundCommands`; `cmd/kyc-expiry` `KYCPublicKey` parsing & fail-closed startup). `RefundAlerter` remains optional pending standalone SMTP decision.
+- **API-02 / API-03 / AUTH-A3:** Implemented & offline-tested (`RequireSameOrigin` scheme+host check; bounded `RequestIDMiddleware`; staging `AUTH_API_REPLICA_COUNT`/`AUTH_CACHE_MODE` sentinels).
+- **Phase 2B.2 (CI):** All 13 `.github/workflows/*.yml` files pinned to verified 40-char commit SHAs with explicit least-privilege `permissions:`; YAML `13/13` valid. First live Actions run remains a release verification item.
+- **DB-12 / DB-01 / DB-04 / Phase 2D.1:** `PaymentRepo.Create` & `ReconcileRefundTransition` switched to `PoolFromDB`; deterministic 5-GUC helpers (`WithinTx`, `WithinWorkerTx`, `WithinMaintTx`, `WithinPropertyTx`, `WithinPlatformOpsTx`) with live `current_user` re-verification on nested reuse; 47 mixed-pool call sites migrated; `bootstrap.go` (9) and `cmd/*` (8) tagged. `platform_refund_repo.go` (7 outer `WithinTx` sites) intentionally held pending live PG17 verification.
+- **Phase 2G (offline):** `AUTH-A1` (`TOTP_ENCRYPTION_KEY` required & separated + `deploy/.env.example`), `API-01` (4 handlers cleaned; `handlers_platform_payouts.go` follow-up remains), `AUTH-A2` (Windows `icacls` `builtin\users` + SID check), `WWO-06` (`backup-db.sh` temporary `0600` `.pgpass`), `WWO-07` (`parseVersionedKeysStrict`), and `WWO-04` (fenced locks & timeouts in `financial-summary`, `gamification-cycle`, `join-pending-expiry`).
+- **Still Open / Blocked:** **Phase 2E live PG17** (blocked on `TEST_DATABASE_URL`), **Phase 2F (`DB-05` migration)** (blocked on Phase 2E), and external/console gates listed above.

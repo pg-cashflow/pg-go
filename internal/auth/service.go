@@ -94,6 +94,7 @@ type Service struct {
 	phoneLimiter        PhoneLimiter
 	mfaRepo             MFARepository
 	mfaKey              []byte
+	mfaLegacyKey        []byte
 	otpSecret           string
 	jwtSecret           string
 	refreshGraceKey     string

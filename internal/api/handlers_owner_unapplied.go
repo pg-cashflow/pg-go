@@ -177,7 +177,7 @@ func (h *Handlers) OwnerApplyUnappliedReceiptCredit(c *gin.Context) {
 	p, err := h.UnmatchedReceipts.ResolveUnmatchedReceiptAsCredit(c.Request.Context(), receiptID, uid, idempotencyKey, req.Notes)
 	if err != nil {
 		slog.Error("failed to resolve unmatched receipt as credit", "receipt_id", receiptID, "err", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		respondErr(c, err)
 		return
 	}
 

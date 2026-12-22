@@ -327,8 +327,27 @@ func (c *Config) ValidateForRealDeployment() error {
 	if c.AuthAPIReplicaCount > 1 && cacheMode == "local" {
 		errs = append(errs, fmt.Sprintf("AUTH_CACHE_MODE=local is disallowed when AUTH_API_REPLICA_COUNT=%d (>1); set AUTH_CACHE_MODE=disabled or run 1 API replica", c.AuthAPIReplicaCount))
 	}
-	if c.AppEnv == "staging" && strings.TrimSpace(c.TOTPEncryptionKey) != "" && len(strings.TrimSpace(c.TOTPEncryptionKey)) < 32 {
-		errs = append(errs, fmt.Sprintf("TOTP_ENCRYPTION_KEY must be at least 32 characters (got %d)", len(strings.TrimSpace(c.TOTPEncryptionKey))))
+	totpKey := strings.TrimSpace(c.TOTPEncryptionKey)
+	if isDeployedEnv && totpKey == "" {
+		errs = append(errs, fmt.Sprintf("TOTP_ENCRYPTION_KEY is required in %s (must be distinct from REFRESH_GRACE_KEY and other secrets)", c.AppEnv))
+	} else if totpKey != "" {
+		if len(totpKey) < 32 {
+			errs = append(errs, fmt.Sprintf("TOTP_ENCRYPTION_KEY must be at least 32 characters (got %d)", len(totpKey)))
+		}
+		if strings.HasPrefix(totpKey, "change-me") {
+			errs = append(errs, "TOTP_ENCRYPTION_KEY must not use a placeholder value")
+		}
+		for _, other := range []struct{ name, val string }{
+			{"JWT_SECRET", c.JWTSecret},
+			{"REFRESH_GRACE_KEY", c.RefreshGraceKey},
+			{"OTP_HMAC_SECRET", c.OTPHMACSecret},
+			{"MAGIC_LINK_HMAC_SECRET", c.MagicLinkHMACSecret},
+			{"AUTH_AUDIT_HMAC_SECRET", c.AuthAuditHMACSecret},
+		} {
+			if other.val != "" && totpKey == other.val {
+				errs = append(errs, fmt.Sprintf("TOTP_ENCRYPTION_KEY must differ from %s", other.name))
+			}
+		}
 	}
 	if isDeployedEnv {
 		if strings.TrimSpace(c.FirebaseProjectID) == "" {

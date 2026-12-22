@@ -217,7 +217,11 @@ func Load() (*Config, error) {
 		AuthCacheMode:              loadAuthCacheMode(),
 	}
 	if keysStr := os.Getenv("PAYOUT_ENCRYPTION_KEYS"); keysStr != "" {
-		cfg.PayoutEncryptionKeys = parseVersionedKeys(keysStr)
+		parsed, err := parseVersionedKeysStrict(keysStr)
+		if err != nil {
+			return nil, fmt.Errorf("PAYOUT_ENCRYPTION_KEYS: %w", err)
+		}
+		cfg.PayoutEncryptionKeys = parsed
 	}
 	if keysStr := os.Getenv("PAYOUT_APPROVAL_KEYS"); keysStr != "" {
 		parsed, err := parseVersionedApprovalKeysStrict(keysStr)
@@ -455,17 +459,38 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
-func parseVersionedKeys(s string) map[byte]string {
+func parseVersionedKeysStrict(s string) (map[byte]string, error) {
 	out := make(map[byte]string)
-	pairs := strings.Split(s, ",")
-	for _, p := range pairs {
-		parts := strings.SplitN(strings.TrimSpace(p), ":", 2)
-		if len(parts) == 2 {
-			ver, err := strconv.Atoi(parts[0])
-			if err == nil && ver >= 0 && ver <= 255 {
-				out[byte(ver)] = parts[1]
-			}
+	for i, raw := range strings.Split(s, ",") {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			return nil, fmt.Errorf("entry %d is empty", i+1)
 		}
+		parts := strings.SplitN(entry, ":", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("entry %d must be version:secret", i+1)
+		}
+		verStr := strings.TrimSpace(parts[0])
+		secret := parts[1]
+		ver, err := strconv.Atoi(verStr)
+		if err != nil || ver < 0 || ver > 255 {
+			return nil, fmt.Errorf("entry %d has invalid version %q (expected 0-255)", i+1, verStr)
+		}
+		if strings.TrimSpace(secret) == "" {
+			return nil, fmt.Errorf("entry %d has empty secret", i+1)
+		}
+		if _, dup := out[byte(ver)]; dup {
+			return nil, fmt.Errorf("duplicate key version %d", ver)
+		}
+		out[byte(ver)] = secret
+	}
+	return out, nil
+}
+
+func parseVersionedKeys(s string) map[byte]string {
+	out, err := parseVersionedKeysStrict(s)
+	if err != nil {
+		return map[byte]string{}
 	}
 	return out
 }

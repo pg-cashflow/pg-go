@@ -85,7 +85,18 @@ func main() {
 		TemplateDir: tmplDir,
 		Log:         slog.Default(),
 	}
-	if err := job.Run(ctx, *cadence); err != nil {
+	lockName := "financial_summary_" + *cadence
+	jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, pool, lockName)
+	if err != nil {
+		log.Fatalf("financial-summary: acquire lock %s: %v", lockName, err)
+	}
+	if !acquired {
+		slog.Info("financial-summary: another instance is already running; skipping", "cadence", *cadence)
+		os.Exit(0)
+	}
+	err = job.Run(jobCtx, *cadence)
+	_ = release(context.Background())
+	if err != nil {
 		log.Fatal(err)
 	}
 	os.Exit(0)

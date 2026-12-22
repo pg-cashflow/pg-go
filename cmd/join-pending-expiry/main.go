@@ -10,6 +10,7 @@ import (
 
 	"github.com/joho/godotenv"
 	"github.com/pg-cashflow/pg-go/internal/config"
+	"github.com/pg-cashflow/pg-go/internal/jobs"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
@@ -33,12 +34,24 @@ func main() {
 	if err := postgres.ValidateWorkerRole(ctx, pool, cfg.AppEnv); err != nil {
 		log.Fatalf("join-pending-expiry: role: %v", err)
 	}
+	jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, pool, "join_pending_expiry")
+	if err != nil {
+		log.Fatalf("join-pending-expiry: acquire lock: %v", err)
+	}
+	if !acquired {
+		slog.Info("join-pending-expiry: another instance is already running; skipping")
+		return
+	}
+	defer func() {
+		_ = release(context.Background())
+	}()
+
 	settings := postgres.NewOnboardingSettingsRepo(pool)
 	joins := postgres.NewJoinRepo(pool)
 	ttlDays := 30
 	// default cutoff if settings missing
 	cutoff := time.Now().UTC().AddDate(0, 0, -ttlDays)
-	n, err := joins.RejectStalePending(ctx, cutoff)
+	n, err := joins.RejectStalePending(jobCtx, cutoff)
 	if err != nil {
 		slog.Error("join-pending-expiry failed", "err", err)
 		os.Exit(1)

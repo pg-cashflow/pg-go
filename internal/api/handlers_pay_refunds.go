@@ -1088,7 +1088,7 @@ func (h *Handlers) executeResolveReviewRefund(c *gin.Context, pid, uid, paymentI
 
 	if err := cashfree.ValidateRefundResponse(orderID, targetRef, rf.AmountPaise, cfResp); err != nil {
 		slog.Error("gateway refund response validation failed during review resolution", "error", err, "refund_id", rf.ID)
-		c.JSON(http.StatusBadGateway, gin.H{"error": "gateway refund validation failed: " + err.Error()})
+		c.JSON(http.StatusBadGateway, gin.H{"error": "gateway refund validation failed"})
 		return
 	}
 
@@ -1122,7 +1122,7 @@ func (h *Handlers) executeResolveReviewRefund(c *gin.Context, pid, uid, paymentI
 
 	if err := runner.ReconcileRefundTransition(ctx, rf, targetStatus); err != nil {
 		slog.Error("failed reconciling needs_review refund", "refund_id", rf.ID, "action", cleanAction, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed resolving refund: " + err.Error()})
+		respondErr(c, err)
 		return
 	}
 
@@ -1302,7 +1302,7 @@ func (h *Handlers) OwnerCheckRefundProviderStatus(c *gin.Context) {
 	}
 	if err := cashfree.ValidateRefundResponse(orderID, targetRef, rf.AmountPaise, cfResp); err != nil {
 		slog.Error("gateway refund response validation failed", "error", err, "refund_id", rf.ID)
-		c.JSON(http.StatusBadGateway, gin.H{"error": "gateway refund validation failed: " + err.Error()})
+		c.JSON(http.StatusBadGateway, gin.H{"error": "gateway refund validation failed"})
 		return
 	}
 

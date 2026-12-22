@@ -188,11 +188,10 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	authSvc.SetAuditHMACKey(cfg.AuthAuditHMACSecret)
 	authSvc.SetPhoneLimiter(api.NewFirebasePhoneLimiter(maintPool, cfg.OTPHMACSecret))
 	mfaRepo := postgres.NewMFARepo(appPool)
-	totpEncKey := cfg.TOTPEncryptionKey
-	if totpEncKey == "" {
-		totpEncKey = cfg.RefreshGraceKey
+	authSvc.SetMFARepo(mfaRepo, cfg.TOTPEncryptionKey)
+	if cfg.RefreshGraceKey != "" && cfg.RefreshGraceKey != cfg.TOTPEncryptionKey {
+		authSvc.SetMFALegacyEncryptionKey(cfg.RefreshGraceKey)
 	}
-	authSvc.SetMFARepo(mfaRepo, totpEncKey)
 	var appCheckVerifier auth.AppCheckVerifier
 	if cfg.FirebaseProjectID != "" {
 		if cfg.FirebaseCredentials != "" {

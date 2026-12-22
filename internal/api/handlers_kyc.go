@@ -333,7 +333,8 @@ func (h *Handlers) TenantKYCUpload(c *gin.Context) {
 
 	// Parse multipart form with bounded 2MB in-memory buffer (remainder spills to disk)
 	if err := c.Request.ParseMultipartForm(2 * 1024 * 1024); err != nil {
-		apierr.RespondClientErr(c, http.StatusBadRequest, "invalid multipart form: "+err.Error(), apierr.CodeRequestInvalidBody)
+		slog.Warn("kyc upload: invalid multipart form", "err", err)
+		apierr.RespondClientErr(c, http.StatusBadRequest, "invalid multipart form", apierr.CodeRequestInvalidBody)
 		return
 	}
 	if c.Request.MultipartForm != nil {
@@ -1338,7 +1339,7 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 				_, _ = pool.Exec(c.Request.Context(), `UPDATE kyc_webhook_inbox SET processing_status = 'failed', error_message = 'verification_lookup_failed' WHERE id = $1`, inboxID)
 			}
 			if errors.Is(err, domain.ErrVerificationNotFound) {
-				c.JSON(http.StatusOK, gin.H{"status": "ignored", "reason": err.Error()})
+				c.JSON(http.StatusOK, gin.H{"status": "ignored", "reason": "verification_not_found"})
 				return
 			}
 			slog.ErrorContext(c.Request.Context(), "kyc webhook: digilocker callback processing returned error",

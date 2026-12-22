@@ -79,7 +79,8 @@ func (h *Handlers) ImportStatements(c *gin.Context) {
 		FinanceEnabled: h.FinanceEnabled,
 	})
 	if impErr != nil {
-		respondErr(c, clientErr(http.StatusInternalServerError, impErr.Error()))
+		slog.Error("bank import failed", "property_id", pid, "bank_account_id", bankAccountID, "err", impErr)
+		respondErr(c, impErr)
 		return
 	}
 	matched := imported.Matched

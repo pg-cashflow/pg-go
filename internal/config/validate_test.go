@@ -21,6 +21,7 @@ func validConfig() *Config {
 		JWTSecret:             "this-is-a-valid-jwt-secret-that-is-over-32-chars-long",
 		OTPHMACSecret:         "this-is-a-valid-otp-hmac-secret-over-32-chars",
 		MagicLinkHMACSecret:   "this-is-a-valid-magic-link-hmac-secret-over-32",
+		TOTPEncryptionKey:     "this-is-a-valid-totp-encryption-key-over-32-ch",
 		KYCIdentitySecret:     "this-is-a-valid-kyc-identity-secret-over-32-ch",
 		KYCDocCryptoKey:       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		CashfreeAppID:         "",
@@ -908,6 +909,7 @@ func TestDeployEnvExample_HasAllProductionRequiredKeys(t *testing.T) {
 		"PAYOUT_APPROVAL_SECRET",
 		"KYC_IDENTITY_SECRET",
 		"KYC_DOC_CRYPTO_KEY",
+		"TOTP_ENCRYPTION_KEY",
 	}
 	for _, k := range requiredKeys {
 		if _, ok := parsed[k]; !ok {
@@ -921,6 +923,7 @@ func TestDeployEnvExample_HasAllProductionRequiredKeys(t *testing.T) {
 	// Populate blank secrets/placeholders with test values and verify Load + ValidateForRealDeployment passes.
 	t.Setenv("JWT_SECRET", "test-jwt-secret-at-least-32-chars-long")
 	t.Setenv("REFRESH_GRACE_KEY", "test-refresh-grace-key-32-chars-min")
+	t.Setenv("TOTP_ENCRYPTION_KEY", "test-totp-encryption-key-32-chars-min")
 	t.Setenv("OTP_HMAC_SECRET", "test-otp-hmac-secret-at-least-32-chars")
 	t.Setenv("MAGIC_LINK_HMAC_SECRET", "test-magic-link-secret-at-least-32-ch")
 	t.Setenv("AUTH_AUDIT_HMAC_SECRET", "test-auth-audit-hmac-secret-32-chars")
