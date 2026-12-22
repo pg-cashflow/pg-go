@@ -44,6 +44,11 @@ func TestVerifyWindowsACLOutput_AUTHA2(t *testing.T) {
 			output:  "secret.txt HOST\\other:(R,W)\n",
 			wantErr: "owner principal missing",
 		},
+		{
+			name:    "prefix-matching longer principal is rejected",
+			output:  "secret.txt HOST\\operator2:(R,W)\n",
+			wantErr: "owner principal missing",
+		},
 	}
 
 	for _, tc := range cases {

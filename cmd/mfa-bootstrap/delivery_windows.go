@@ -35,7 +35,26 @@ func verifyWindowsACLOutput(out, principal string) error {
 			return fmt.Errorf("unexpected broad ACL entry %q on output file", forbidden)
 		}
 	}
-	if !strings.Contains(aclText, strings.ToLower(principal)) {
+	want := strings.ToLower(strings.TrimSpace(principal))
+	ownerFound := false
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		lowerLine := strings.ToLower(trimmed)
+		colonIdx := strings.LastIndex(lowerLine, ":(")
+		if colonIdx <= 0 {
+			continue
+		}
+		// On the first line icacls prefixes the entry with the file path separated by whitespace.
+		acePrincipal := strings.TrimSpace(lowerLine[:colonIdx])
+		if acePrincipal == want || strings.HasSuffix(acePrincipal, " "+want) {
+			ownerFound = true
+			break
+		}
+	}
+	if !ownerFound {
 		return errors.New("owner principal missing from verified Windows ACL")
 	}
 	return nil
