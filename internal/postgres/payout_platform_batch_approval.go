@@ -31,6 +31,66 @@ func buildBatchApprovalSnapshotTx(ctx context.Context, tx pgx.Tx, batchID uuid.U
 	return b, raw, hash, err
 }
 
+// loadAndValidatePendingBatchItemsTx locks all payout_items belonging to batch.ID
+// (bounded by domain.MaxPayoutBatchItems+1) and enforces complete item-set integrity:
+// every item must be pending, the batch must be non-empty, count must not exceed
+// domain.MaxPayoutBatchItems, and item count + sum must match the locked batch header.
+//
+// Callers must hold the row lock (FOR UPDATE) on payout_batches before invoking this
+// helper to preserve the global lock hierarchy.
+func loadAndValidatePendingBatchItemsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	batch domain.PayoutBatch,
+) ([]domain.PayoutItem, int64, []uuid.UUID, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT id, batch_id, payee_id, departure_id, reference_number, amount_paise, purpose, period_label, status
+		FROM payout_items
+		WHERE batch_id = $1
+		ORDER BY id ASC
+		LIMIT $2
+		FOR UPDATE
+	`, batch.ID, domain.MaxPayoutBatchItems+1)
+	if err != nil {
+		return nil, 0, nil, fmt.Errorf("load payout items for approval snapshot: %w", err)
+	}
+	defer rows.Close()
+
+	var items []domain.PayoutItem
+	var totalPaise int64
+	payeeIDMap := make(map[uuid.UUID]struct{})
+	for rows.Next() {
+		var it domain.PayoutItem
+		if err := rows.Scan(&it.ID, &it.BatchID, &it.PayeeID, &it.DepartureID, &it.ReferenceNumber, &it.AmountPaise, &it.Purpose, &it.PeriodLabel, &it.Status); err != nil {
+			return nil, 0, nil, fmt.Errorf("scan payout item for approval snapshot: %w", err)
+		}
+		if it.Status != domain.PayoutPending {
+			return nil, 0, nil, fmt.Errorf("payout item %s in batch %s is not pending (status: %s); approval blocked", it.ID, batch.ID, it.Status)
+		}
+		totalPaise += it.AmountPaise
+		items = append(items, it)
+		payeeIDMap[it.PayeeID] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, nil, err
+	}
+	if len(items) == 0 {
+		return nil, 0, nil, fmt.Errorf("payout batch %s has no pending items", batch.ID)
+	}
+	if len(items) > domain.MaxPayoutBatchItems {
+		return nil, 0, nil, fmt.Errorf("%w: batch has %d items, maximum is %d", domain.ErrBatchItemLimitExceeded, len(items), domain.MaxPayoutBatchItems)
+	}
+	if len(items) != batch.ItemCount || totalPaise != batch.TotalAmountPaise {
+		return nil, 0, nil, fmt.Errorf("payout batch integrity mismatch: header (%d items, %d paise) vs items (%d items, %d paise)", batch.ItemCount, batch.TotalAmountPaise, len(items), totalPaise)
+	}
+
+	payeeIDs := make([]uuid.UUID, 0, len(payeeIDMap))
+	for pid := range payeeIDMap {
+		payeeIDs = append(payeeIDs, pid)
+	}
+	return items, totalPaise, payeeIDs, nil
+}
+
 func buildBatchApprovalSnapshotWithItemsTx(ctx context.Context, tx pgx.Tx, batchID uuid.UUID) (domain.PayoutBatch, []domain.ApprovedItemSnapshot, []byte, string, error) {
 	var b domain.PayoutBatch
 	err := tx.QueryRow(ctx, `
@@ -50,47 +110,14 @@ func buildBatchApprovalSnapshotWithItemsTx(ctx context.Context, tx pgx.Tx, batch
 		return b, nil, nil, "", fmt.Errorf("load payout batch for approval snapshot: %w", err)
 	}
 
-	rows, err := tx.Query(ctx, `
-		SELECT id, batch_id, payee_id, departure_id, reference_number, amount_paise, purpose, period_label
-		FROM payout_items
-		WHERE batch_id = $1
-		ORDER BY id ASC
-		FOR UPDATE
-	`, batchID)
+	items, totalPaise, payeeIDs, err := loadAndValidatePendingBatchItemsTx(ctx, tx, b)
 	if err != nil {
-		return b, nil, nil, "", fmt.Errorf("load payout items for approval snapshot: %w", err)
-	}
-	defer rows.Close()
-
-	var items []domain.PayoutItem
-	var totalPaise int64
-	payeeIDMap := make(map[uuid.UUID]struct{})
-	for rows.Next() {
-		var it domain.PayoutItem
-		if err := rows.Scan(&it.ID, &it.BatchID, &it.PayeeID, &it.DepartureID, &it.ReferenceNumber, &it.AmountPaise, &it.Purpose, &it.PeriodLabel); err != nil {
-			return b, nil, nil, "", fmt.Errorf("scan payout item for approval snapshot: %w", err)
-		}
-		totalPaise += it.AmountPaise
-		items = append(items, it)
-		payeeIDMap[it.PayeeID] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
 		return b, nil, nil, "", err
-	}
-	if len(items) == 0 {
-		return b, nil, nil, "", fmt.Errorf("payout batch %s has no items", batchID)
-	}
-	if len(items) != b.ItemCount || totalPaise != b.TotalAmountPaise {
-		return b, nil, nil, "", fmt.Errorf("payout batch integrity mismatch: header (%d items, %d paise) vs items (%d items, %d paise)", b.ItemCount, b.TotalAmountPaise, len(items), totalPaise)
 	}
 
 	// Read payee instruments (pgapp_platform_ops has SELECT on payout_payees per migration 145)
 	// and bind bank identity + provider verification status into both the proposal hash and
 	// the immutable signed approval snapshot.
-	payeeIDs := make([]uuid.UUID, 0, len(payeeIDMap))
-	for pid := range payeeIDMap {
-		payeeIDs = append(payeeIDs, pid)
-	}
 	payeeRows, err := tx.Query(ctx, `
 		SELECT `+payeeCols+`
 		FROM payout_payees

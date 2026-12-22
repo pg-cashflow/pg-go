@@ -70,19 +70,20 @@ Principle: *Keep verified KYC active for the duration of an active user/tenancy 
 3. Payouts V2 insufficient-balance rejection (`200 REJECTED INSUFFICIENT_BALANCE`) and low-balance transfer queuing (4-day default, configurable 1h–10d) are **distinct behaviors**; do not assume they are equivalent.
 4. Merchant-specific behavior for both refunds and payouts requires sandbox evidence.
 
-### Master Release-Gate Status (End of Chunks 2–5 Audit)
+### Master Release-Gate Status (Reconciled 2026-12-22)
 
-| Gate | Status |
-|---|---|
-| Chunk 2 — Authentication (`A2-01`–`A2-05`, `A2-07` comment, `AUTH-01` matrix, P3 docs) | Source findings closed; integration gates open |
-| Chunk 3 — KYC (encryption fail-closed, `KYC-02` doc alignment, unit/static tests) | Provisionally accepted; `C3-TEST-01`/`C3-TEST-02` carried |
-| Chunk 4 — Payments (unit/handler/invariant tests, P3 lock-order note) | Provisionally accepted |
-| Chunk 5 — Refunds & Payouts (hybrid architecture accepted, `REF-01` locked, runtime claim-before-dispatch test) | Architecture accepted; `REF-01` closed; `REF-02`/`POUT-01` open |
-| **C3-TEST-01 / C3-TEST-02** | Open |
-| **AUTH-03 / AUTH-02** | Open |
-| **KYC-01 / KYC-02 / KYC-05** | Open |
-| **REF-02 / POUT-01** | Open |
-| **Linux Go 1.26.12 `-race` CI** | Open |
+| Gate | Status | Evidence / Notes |
+|---|---|---|
+| Chunk 2 — Authentication (`A2-01`–`A2-05`, `A2-07` comment, `AUTH-01` matrix, P3 docs) | Source findings closed; external integration gates open | `AUTH-02` live-verified on `pg_test` (8/8 live RLS + 6/6 live route IDOR batches PASS). `AUTH-01` (Firebase Console SMS quotas/App Check/reCAPTCHA) and `AUTH-03` (staging CORS/trusted proxies) remain open. |
+| Chunk 3 — KYC (`KYC-01`, `KYC-02`, `KYC-03`, `KYC-02-R1/R2/R3`, `MIG-175-R1`, `MIG-174-R1`) | Local code & `pg_test` DB checks passed; external sign-off open | `KYC-01` implemented & unit-tested; `KYC-02` applied on `pg_test`, unit- & live-tested (`TestLiveKYCRepo_DigiLockerDocFetchAtomicityAndBoundaries` PASS); `KYC-03` implemented & verified. External Cashfree fixtures (`C3-CF-01`), webhook signing (`KYC-06` / `C3-WH-01`), retention/legal sign-off (`KYC-05` / `C3-RET-02`), and KMS rotation drill remain open. |
+| Chunk 4 — Payments (unit/handler/invariant tests, P3 lock-order note) | Provisionally accepted; final live PG & reconciliation evidence open | Final live PostgreSQL verification, provider timeout/webhook-ordering scenarios, and financial reconciliation evidence remain open. |
+| Chunk 5 — Refunds & Payouts (hybrid architecture accepted, `REF-01` locked, batch approval UI added) | Architecture accepted; `REF-01` closed; frontend implemented; local audit & hardening complete; sandbox/config gates open | Backend migrations `176`/`178` & handlers verified (`TestPlatformPayoutBatchMakerChecker_RegressionSuite`, `TestPlatformApprovePayoutBatch_UsesSignedApprovalWhenSupported` PASS). Chunk 5 first-principles audit found no P0/P1 bypasses; hardened `buildBatchApprovalSnapshotWithItemsTx` (`AND status = 'pending'` + `MaxPayoutBatchItems`). `go vet ./...` PASS, `TestGate07_LockSafetyStaticLinter` PASS, `./internal/finance` & `./internal/postgres` PASS. Platform payout batch approval frontend (`BatchApprovalsTab` in `pg-react/src/routes/platform/finance.tsx` + `@pg/types` + `src/api/platformFinance.ts` + all 4 locales) implemented and hardened; `pg-react` full suite (`oxlint` 0 errors/0 warnings, `tsc -b`, i18n 100% parity ratchet 552, **59/59 Vitest files, 330/330 tests**) PASS. `REF-02` and `POUT-01` remain open. |
+| **AUTH-02** | **Verified on `pg_test`** | 8/8 live RLS + 6/6 live route IDOR batches PASS (reconciled from stale open entry). External password rotation reminder still applies if exposed. |
+| **KYC-01 / KYC-02** | **Implemented / Live-tested** | Code & `pg_test` evidence recorded above (reconciled from stale open entry). Sandbox fixture confirmation remains tracked under `C3-CF-01` / `KYC-06`. |
+| **AUTH-01 / AUTH-03** | Open (External / Staging) | Firebase Console quotas/App Check/reCAPTCHA; staging CORS & trusted proxies. |
+| **KYC-05 / KYC-06 / C3-TEST-01 / C3-TEST-02** | Open (External / Legal / Ops) | Statutory retention sign-off, Secure ID webhook secret provisioning & vectors, KMS rotation drill, and remaining C3 test gates. |
+| **REF-02 / POUT-01** | Open (External / Sandbox) | Cashfree refund uniqueness/retry sandbox verification; merchant low-balance queuing configuration. |
+| **Linux Go 1.26.12 `-race` CI** | Open (CI) | Requires Linux CI execution with `-race`. Windows full suite green after cache cleanup: `cmd/billing-cycle` (`0.204s`), `cmd/mfa-bootstrap` (`0.468s`), `cmd/reminder` (`0.334s`), `internal/jobs` (`143.501s`) all PASS alongside all other `pg-go` packages. |
 
 ## Explicit Boundaries Maintained
 

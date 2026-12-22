@@ -96,51 +96,13 @@ func (r *PayoutRepo) ApproveBatchSigned(
 		}
 	}
 
-	// 3. Lock all payout items belonging to this batch
-	rows, err := tx.Query(ctx, `
-		SELECT id, batch_id, payee_id, departure_id, reference_number,
-		       amount_paise, purpose, period_label, status, utr, settled_at,
-		       failure_reason, cf_transfer_id, retry_of, created_at, updated_at
-		FROM payout_items
-		WHERE batch_id = $1 AND status = 'pending'
-		ORDER BY id ASC
-		FOR UPDATE`, batchID,
-	)
+	// 3. Lock and validate the complete payout item set belonging to this batch
+	items, calculatedTotal, payeeIDs, err := loadAndValidatePendingBatchItemsTx(ctx, tx, batch)
 	if err != nil {
-		return nil, nil, fmt.Errorf("lock payout items: %w", err)
-	}
-	defer rows.Close()
-
-	var items []domain.PayoutItem
-	var calculatedTotal int64
-	payeeIDMap := make(map[uuid.UUID]struct{})
-	for rows.Next() {
-		it, err := scanPayoutItem(rows)
-		if err != nil {
-			return nil, nil, fmt.Errorf("scan payout item: %w", err)
-		}
-		items = append(items, *it)
-		calculatedTotal += it.AmountPaise
-		payeeIDMap[it.PayeeID] = struct{}{}
-	}
-	rows.Close()
-
-	if len(items) == 0 {
-		return nil, nil, fmt.Errorf("payout batch %s has no pending items", batchID)
-	}
-	if len(items) > domain.MaxPayoutBatchItems {
-		return nil, nil, fmt.Errorf("%w: batch has %d items, maximum is %d", domain.ErrBatchItemLimitExceeded, len(items), domain.MaxPayoutBatchItems)
-	}
-	if len(items) != batch.ItemCount || calculatedTotal != batch.TotalAmountPaise {
-		return nil, nil, fmt.Errorf("batch item count or amount mismatch: expected %d items totaling %d paise, got %d items totaling %d paise",
-			batch.ItemCount, batch.TotalAmountPaise, len(items), calculatedTotal)
+		return nil, nil, err
 	}
 
 	// 4. Lock and resolve all destination instruments from payout_payees
-	payeeIDs := make([]uuid.UUID, 0, len(payeeIDMap))
-	for pid := range payeeIDMap {
-		payeeIDs = append(payeeIDs, pid)
-	}
 
 	payeeRows, err := tx.Query(ctx, `
 		SELECT `+payeeCols+`
