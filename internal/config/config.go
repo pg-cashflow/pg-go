@@ -74,6 +74,9 @@ type Config struct {
 	// Aadhaar document bytes (document_bytes, attested_photo_bytes) at rest.
 	// Set via KYC_DOC_CRYPTO_KEY. Empty = encryption disabled (dev/CI safe).
 	KYCDocCryptoKey string
+	// KYCDocCryptoKeyVersion selects the active version byte tagged on newly encrypted
+	// KYC documents (default: 1). Set via KYC_DOC_CRYPTO_KEY_VERSION (1..255).
+	KYCDocCryptoKeyVersion byte
 	// KYCDocCryptoKeys holds versioned keys for document decryption during rotation (version -> 32-byte key).
 	// Format: "1:hexkey1,2:hexkey2".
 	KYCDocCryptoKeys                            map[byte][]byte
@@ -268,6 +271,14 @@ func Load() (*Config, error) {
 			return nil, fmt.Errorf("KYC_IDENTITY_SECRETS: %w", err)
 		}
 		cfg.KYCIdentitySecrets = parsed
+	}
+	cfg.KYCDocCryptoKeyVersion = 1
+	if verStr := strings.TrimSpace(os.Getenv("KYC_DOC_CRYPTO_KEY_VERSION")); verStr != "" {
+		v, err := strconv.Atoi(verStr)
+		if err != nil || v < 1 || v > 255 {
+			return nil, fmt.Errorf("KYC_DOC_CRYPTO_KEY_VERSION must be an integer between 1 and 255, got %q", verStr)
+		}
+		cfg.KYCDocCryptoKeyVersion = byte(v)
 	}
 	if keysStr := os.Getenv("KYC_DOC_CRYPTO_KEYS"); keysStr != "" {
 		parsed, err := parseVersionedHexKeys(keysStr)

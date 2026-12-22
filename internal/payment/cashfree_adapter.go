@@ -32,7 +32,11 @@ func (a *CashfreeAdapter) Name() ProviderName {
 }
 
 func (a *CashfreeAdapter) CreateOrder(ctx context.Context, req CreateOrderRequest) (*ProviderOrder, error) {
-	sessionID, exp, err := a.client.CreateUPIOrder(ctx, req.OrderID, req.AmountPaise, req.CustomerPhone, req.Note)
+	var idempotencyKey []string
+	if req.IdempotencyKey != "" {
+		idempotencyKey = []string{req.IdempotencyKey}
+	}
+	sessionID, exp, err := a.client.CreateUPIOrder(ctx, req.OrderID, req.AmountPaise, req.CustomerPhone, req.Note, idempotencyKey...)
 	if err != nil {
 		return nil, err
 	}

@@ -93,10 +93,14 @@ Every "NO" in the audit matrix above generates a prioritized, sized follow-up ti
 - **Status:** Complete. Migration 085 applied, `CalendarTokenRepo` authored and wired via `ScopedDB`, covered by unit tests.
 - **Size:** S (Small, 0.5 days)
 
-### Ticket R9-F7: Column-Level Protection & Scope Restriction for Sensitive Tenant Identity Fields [COMPLETED]
+### Ticket R9-F7: Column-Level Protection & Scope Restriction for Sensitive Tenant Identity Fields [REMEDIATED — LIVE PG17 PENDING]
 - **Scope:**
   1. Audit usages of `maintTenantRepo` in `cmd/server/main.go` and `internal/app/bootstrap.go` (magic link and background consumers).
   2. Restrict projection of sensitive identity fields (`aadhaar_last4`, `guardian_kyc_reference_id`, `guardian_phone`) in public and owner endpoints.
   3. Ensure `maintPool` is never used for general tenant detail lookups on user request paths.
-- **Status:** Complete. Audited usages of `maintTenantRepo`: restricted strictly to `magiclink` (public pay view with minimal non-sensitive projection of Name/Room/Phone and 0 Aadhaar/Guardian PII) and `waitlistConsumer` (asynchronous background event worker under ADR-030). All interactive user and owner request paths execute via `tenantRepo` backed by `scopedDB` with RLS session variable `app.current_property_id`. Identity fields are masked in `tenantResponse` (`XXXX-XXXX-...`, `ref_***...`, `******...`) and verified by `internal/api/handlers_owner_tenants_masking_test.go`.
+- **Status:** Remediated (implementation-verified, uncommitted; live PG17 RLS execution pending).
+  - **C3-IDP-01:** `GET /owner/join-requests` (`internal/api/handlers_join.go`) now serializes an explicit allowlisted `ownerJoinRequestDTO` masking `aadhaar_last4` and `emergency_phone` and omitting `date_of_birth`, `occupation_details`, `occupation_type`, `profile_schema_version`, and `emergency_contact_name`.
+  - **C3-IDP-02:** `magiclink.Service.ResolveToken` and `waitlist.EventConsumer.ProcessEvent` now prefer narrow SQL projections (`GetMagicLinkTenantDisplay`: `id, name, room_number, phone`; `GetVacatedTenantRoom`: `id, property_id, room_id`) in `internal/postgres/property_repo.go`.
+  - **C3-IDP-03:** Added route-level JSON and narrow-projection regression tests (`internal/api/c3_r9f7_projection_test.go`, `internal/magiclink/projection_test.go`, `internal/waitlist/projection_test.go`).
+  - Core identity fields remain masked in `tenantResponse` (`internal/api/handlers_owner_tenants_masking_test.go`).
 - **Size:** M (Medium, 1 day)

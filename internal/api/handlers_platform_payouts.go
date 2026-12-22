@@ -604,7 +604,20 @@ func (h *Handlers) PlatformApprovePayoutBatchApprovalCase(c *gin.Context) {
 		apierr.Abort(c, http.StatusServiceUnavailable, "payout batch approval store unavailable", apierr.Code("service.unavailable"))
 		return
 	}
-	batch, err := store.ApprovePayoutBatchApprovalCase(c.Request.Context(), caseID, checkerID, strings.TrimSpace(req.Notes))
+	var (
+		batch *domain.PayoutBatch
+		err   error
+	)
+	if signedStore, ok := store.(SignedPayoutBatchApprovalStore); ok {
+		signingKey, keyID := h.getPayoutApprovalSigningKey()
+		if len(signingKey) < domain.MinApprovalSigningKeyLength {
+			apierr.Abort(c, http.StatusServiceUnavailable, "payout approval signing key unavailable", apierr.Code("service.unavailable"))
+			return
+		}
+		batch, err = signedStore.ApprovePayoutBatchApprovalCaseSigned(c.Request.Context(), caseID, checkerID, strings.TrimSpace(req.Notes), signingKey, keyID)
+	} else {
+		batch, err = store.ApprovePayoutBatchApprovalCase(c.Request.Context(), caseID, checkerID, strings.TrimSpace(req.Notes))
+	}
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "batch approval case not found"})

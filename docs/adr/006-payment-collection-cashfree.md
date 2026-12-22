@@ -46,8 +46,8 @@ All three paths execute `getDueForUpdate` (`SELECT ... FOR UPDATE` on `dues`) in
 
 ### 6. Zero-Loss Race-Loser Gateway Settlement & Event Semantics
 - **The Race-Loser Money Resolution**: If cash or manual UTR approval wins the row-lock race and marks a due `paid`, a concurrent Cashfree gateway capture has already moved real money. `GatewaySettle` must **never** abort or discard the payment write.
-- When `GatewaySettle` encounters an already closed due (`due.Status IN ('paid', 'waived')`), it persists the `Payment` row (`matched_by = 'cashfree'`) and converts 100% of the amount into a tenant credit balance via `addTenantCredit(ctx, tenants, due.TenantID, amountPaise)`.
-- **Distinct Event Semantics**: Emits a dedicated `domain.EvtOverpaymentCredited` event carrying `DueID`, `PaymentID`, `AmountPaise`, and `Reason: "due_already_closed"`.
+- **Canonical Multi-Due / Order Settlement Path (`OrderSettlementService`)**: When a late, duplicate, or amount-mismatched capture arrives against an already closed due or settled intent, the service preserves the real-money record in `unapplied_gateway_receipts` (recording the reason and webhook payload atomically with `webhook_events.status = 'unmatched'` via `RecordUnmatchedReceipt`) rather than discarding funds. The legacy single-due `GatewaySettle` path converts 100% of a closed-due race-loser capture into a tenant credit balance via `addTenantCredit(ctx, tenants, due.TenantID, amountPaise)`.
+- **Distinct Event Semantics**: On overpayment credit, emits a dedicated `domain.EvtOverpaymentCredited` event carrying `DueID`, `PaymentID`, `AmountPaise`, and `Reason: "due_already_closed"`.
 - It explicitly **avoids** emitting `EvtPaymentMatched` or `EvtDuePaidOnTime/Late`, preventing accidental gamification streak increments, duplicate reward point awards, or confusing "rent paid" push notifications.
 
 ### 7. PCI DSS Compliance Scope (SAQ-A)

@@ -424,13 +424,20 @@ func (r *PayoutRepo) AddDeduction(ctx context.Context, ded *domain.DepartureDedu
 	if ded.Status == "" {
 		ded.Status = domain.DeductionAgreed
 	}
-	return r.db.QueryRow(ctx, `
+	err := r.db.QueryRow(ctx, `
 		INSERT INTO departure_deductions (
 			departure_id, description, amount_paise, evidence_photo_key, status, tenant_acknowledged_at, created_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7)
+		)
+		SELECT d.id, $2, $3, $4, $5, $6, $7
+		FROM tenant_departures d
+		WHERE d.id = $1 AND d.status IN ('pending', 'inspected')
 		RETURNING id`,
 		ded.DepartureID, ded.Description, ded.AmountPaise, ded.EvidencePhotoKey, ded.Status, ded.TenantAcknowledgedAt, ded.CreatedAt,
 	).Scan(&ded.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("cannot add deduction: departure is not in pending/inspected status")
+	}
+	return err
 }
 
 func (r *PayoutRepo) ListDeductions(ctx context.Context, departureID uuid.UUID) ([]domain.DepartureDeduction, error) {
@@ -2007,6 +2014,9 @@ type SettleDepartureResult struct {
 // 13. payout_payees
 // 15. payout_items
 func (r *PayoutRepo) SettleDepartureUnderLock(ctx context.Context, params SettleDepartureParams) (*SettleDepartureResult, error) {
+	if params.ProratedRentPaise < 0 {
+		return nil, errors.New("prorated_rent_paise must be non-negative")
+	}
 	// Unlocked read to resolve tenant_id and property_id
 	var tenantID, propertyID uuid.UUID
 	err := r.db.QueryRow(ctx, `SELECT tenant_id, property_id FROM tenant_departures WHERE id = $1`, params.DepartureID).Scan(&tenantID, &propertyID)
@@ -2367,8 +2377,8 @@ func (r *PayoutRepo) SettleDepartureUnderLock(ctx context.Context, params Settle
 			if payee.TenantID == nil || *payee.TenantID != dep.TenantID {
 				return nil, fmt.Errorf("payee %s does not belong to tenant %s: %w", targetPayeeID, dep.TenantID, domain.ErrForbidden)
 			}
-			if !payee.IsVerified {
-				return nil, fmt.Errorf("payee %s is not verified", targetPayeeID)
+			if !payee.IsVerified || payee.VerificationStatus != domain.PayeeVerificationProviderVerified {
+				return nil, fmt.Errorf("payee %s is not provider verified (status: %s)", targetPayeeID, payee.VerificationStatus)
 			}
 			if payee.PayeeType != domain.PayeeTypeTenantDeposit && payee.PayeeType != domain.PayeeTypeGuardianDeposit {
 				return nil, fmt.Errorf("payee %s has invalid payee_type %s for deposit refund", targetPayeeID, payee.PayeeType)
@@ -2442,14 +2452,9 @@ func (r *PayoutRepo) SettleDepartureUnderLock(ctx context.Context, params Settle
 		return nil, fmt.Errorf("update departure: %w", err)
 	}
 
-	// Update tenant to vacated
-	_, err = tx.Exec(ctx, `
-		UPDATE tenants
-		SET status = 'vacated', updated_at = $2
-		WHERE id = $1`, tenantID, now,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("update tenant to vacated: %w", err)
+	// C3-RET-01 / C3-RET-03: Update tenant to vacated and purge KYC PII/documents atomically.
+	if err := PurgeTenantKYCOnVacateTx(ctx, tx, tenantID); err != nil {
+		return nil, err
 	}
 
 	// Step 16: Transactional Ledger Outbox Enqueue (before commit)
@@ -2473,10 +2478,11 @@ func (r *PayoutRepo) SettleDepartureUnderLock(ctx context.Context, params Settle
 		IdempotencyKey: fmt.Sprintf("departure_settlement:%s", dep.ID),
 		MaxAttempts:    5,
 	}
-	if r.outbox != nil {
-		if err := r.outbox.InsertLedgerOutboxEventTx(ctx, tx, outboxEvt); err != nil {
-			return nil, fmt.Errorf("enqueue ledger outbox event: %w", err)
-		}
+	if r.outbox == nil {
+		return nil, errors.New("ledger outbox repository is required for departure settlement")
+	}
+	if err := r.outbox.InsertLedgerOutboxEventTx(ctx, tx, outboxEvt); err != nil {
+		return nil, fmt.Errorf("enqueue ledger outbox event: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {

@@ -70,14 +70,31 @@ func run() error {
 	}
 	repo := postgres.NewKYCRepo(pool, kycDocKey)
 	if len(kycDocKey) == 32 {
-		if kr, err := crypto.NewKeyRing(crypto.CurrentKeyVersion, kycDocKey); err == nil {
+		activeDocVersion := cfg.KYCDocCryptoKeyVersion
+		if activeDocVersion == 0 {
+			activeDocVersion = crypto.CurrentKeyVersion
+		}
+		if kr, err := crypto.NewKeyRing(activeDocVersion, kycDocKey); err == nil {
 			for v, k := range cfg.KYCDocCryptoKeys {
-				if v != crypto.CurrentKeyVersion {
+				if v != activeDocVersion {
 					_ = kr.AddKey(v, k)
 				}
 			}
 			repo.SetKeyRing(kr)
 		}
+	}
+	activeIdentitySecret := cfg.KYCIdentitySecret
+	activeHashVersion := int16(1)
+	if len(cfg.KYCIdentitySecrets) > 0 {
+		var maxVer int16
+		for v, s := range cfg.KYCIdentitySecrets {
+			if v > maxVer {
+				maxVer = v
+				activeIdentitySecret = s
+				activeHashVersion = v
+			}
+		}
+		repo.SetIdentitySecrets(cfg.KYCIdentitySecrets)
 	}
 	var poller jobs.DigiLockerPoller
 	if cfg.CashfreeKYCAppID != "" && cfg.CashfreeKYCSecretKey != "" {
@@ -91,8 +108,8 @@ func run() error {
 		})
 		cfAdapter := kyc.NewCashfreeAdapter(cfKYCClient)
 		poller = kyc.NewService(repo, cfAdapter, kyc.Config{
-			IdentitySecret:           cfg.KYCIdentitySecret,
-			HashKeyVersion:           1,
+			IdentitySecret:           activeIdentitySecret,
+			HashKeyVersion:           activeHashVersion,
 			VerificationValidityDays: cfg.KYCVerificationValidityDays,
 		})
 	}

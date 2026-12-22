@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -26,6 +27,11 @@ type batchApprovalSnapshotPayload struct {
 }
 
 func buildBatchApprovalSnapshotTx(ctx context.Context, tx pgx.Tx, batchID uuid.UUID) (domain.PayoutBatch, []byte, string, error) {
+	b, _, raw, hash, err := buildBatchApprovalSnapshotWithItemsTx(ctx, tx, batchID)
+	return b, raw, hash, err
+}
+
+func buildBatchApprovalSnapshotWithItemsTx(ctx context.Context, tx pgx.Tx, batchID uuid.UUID) (domain.PayoutBatch, []domain.ApprovedItemSnapshot, []byte, string, error) {
 	var b domain.PayoutBatch
 	err := tx.QueryRow(ctx, `
 		SELECT id, property_id, batch_number, format_type, status, total_amount_paise, item_count,
@@ -39,9 +45,9 @@ func buildBatchApprovalSnapshotTx(ctx context.Context, tx pgx.Tx, batchID uuid.U
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return b, nil, "", domain.ErrNotFound
+			return b, nil, nil, "", domain.ErrNotFound
 		}
-		return b, nil, "", fmt.Errorf("load payout batch for approval snapshot: %w", err)
+		return b, nil, nil, "", fmt.Errorf("load payout batch for approval snapshot: %w", err)
 	}
 
 	rows, err := tx.Query(ctx, `
@@ -52,36 +58,102 @@ func buildBatchApprovalSnapshotTx(ctx context.Context, tx pgx.Tx, batchID uuid.U
 		FOR UPDATE
 	`, batchID)
 	if err != nil {
-		return b, nil, "", fmt.Errorf("load payout items for approval snapshot: %w", err)
+		return b, nil, nil, "", fmt.Errorf("load payout items for approval snapshot: %w", err)
 	}
 	defer rows.Close()
 
 	var items []domain.PayoutItem
 	var totalPaise int64
+	payeeIDMap := make(map[uuid.UUID]struct{})
 	for rows.Next() {
 		var it domain.PayoutItem
 		if err := rows.Scan(&it.ID, &it.BatchID, &it.PayeeID, &it.DepartureID, &it.ReferenceNumber, &it.AmountPaise, &it.Purpose, &it.PeriodLabel); err != nil {
-			return b, nil, "", fmt.Errorf("scan payout item for approval snapshot: %w", err)
+			return b, nil, nil, "", fmt.Errorf("scan payout item for approval snapshot: %w", err)
 		}
 		totalPaise += it.AmountPaise
 		items = append(items, it)
+		payeeIDMap[it.PayeeID] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {
-		return b, nil, "", err
+		return b, nil, nil, "", err
+	}
+	if len(items) == 0 {
+		return b, nil, nil, "", fmt.Errorf("payout batch %s has no items", batchID)
 	}
 	if len(items) != b.ItemCount || totalPaise != b.TotalAmountPaise {
-		return b, nil, "", fmt.Errorf("payout batch integrity mismatch: header (%d items, %d paise) vs items (%d items, %d paise)", b.ItemCount, b.TotalAmountPaise, len(items), totalPaise)
+		return b, nil, nil, "", fmt.Errorf("payout batch integrity mismatch: header (%d items, %d paise) vs items (%d items, %d paise)", b.ItemCount, b.TotalAmountPaise, len(items), totalPaise)
 	}
 
+	// Read payee instruments (pgapp_platform_ops has SELECT on payout_payees per migration 145)
+	// and bind bank identity + provider verification status into both the proposal hash and
+	// the immutable signed approval snapshot.
+	payeeIDs := make([]uuid.UUID, 0, len(payeeIDMap))
+	for pid := range payeeIDMap {
+		payeeIDs = append(payeeIDs, pid)
+	}
+	payeeRows, err := tx.Query(ctx, `
+		SELECT `+payeeCols+`
+		FROM payout_payees
+		WHERE id = ANY($1) AND property_id = $2
+		ORDER BY id ASC
+	`, payeeIDs, b.PropertyID)
+	if err != nil {
+		return b, nil, nil, "", fmt.Errorf("load payout payees for approval snapshot: %w", err)
+	}
+	defer payeeRows.Close()
+
+	payeeMap := make(map[uuid.UUID]*domain.PayoutPayee, len(payeeIDs))
+	for payeeRows.Next() {
+		p, err := scanPayee(payeeRows)
+		if err != nil {
+			return b, nil, nil, "", fmt.Errorf("scan payee for approval snapshot: %w", err)
+		}
+		if !p.IsVerified || p.VerificationStatus != domain.PayeeVerificationProviderVerified {
+			return b, nil, nil, "", fmt.Errorf("payee %s (%s) is not provider verified (status: %s); approval blocked", p.ID, p.Name, p.VerificationStatus)
+		}
+		if strings.TrimSpace(p.AccountNumberHash) == "" {
+			return b, nil, nil, "", fmt.Errorf("payee %s (%s) has no account number hash fingerprint", p.ID, p.Name)
+		}
+		payeeMap[p.ID] = p
+	}
+	if err := payeeRows.Err(); err != nil {
+		return b, nil, nil, "", err
+	}
+
+	approvedItems := make([]domain.ApprovedItemSnapshot, 0, len(items))
 	itemsDigest := sha256.New()
 	for _, it := range items {
+		p, ok := payeeMap[it.PayeeID]
+		if !ok {
+			return b, nil, nil, "", fmt.Errorf("missing payee record for item %s", it.ID)
+		}
+		ifscStr := ""
+		if p.IFSC != nil {
+			ifscStr = strings.ToUpper(strings.TrimSpace(*p.IFSC))
+		}
+		vpaStr := ""
+		if p.UPIVPA != nil {
+			vpaStr = strings.ToLower(strings.TrimSpace(*p.UPIVPA))
+		}
 		depStr := ""
 		if it.DepartureID != nil {
 			depStr = it.DepartureID.String()
 		}
-		fmt.Fprintf(itemsDigest, "%s|%s|%s|%d|%s|%s|%s\n",
-			it.ID.String(), it.PayeeID.String(), depStr, it.AmountPaise, it.Purpose, it.PeriodLabel, it.ReferenceNumber,
+		fmt.Fprintf(itemsDigest, "%s|%s|%s|%d|%s|%s|%s|%s|%s|%s|%s\n",
+			it.ID.String(), it.PayeeID.String(), depStr, it.AmountPaise, it.Purpose, it.PeriodLabel,
+			it.ReferenceNumber, p.AccountNumberHash, ifscStr, vpaStr, p.VerificationStatus,
 		)
+		approvedItems = append(approvedItems, domain.ApprovedItemSnapshot{
+			ItemID:            it.ID,
+			PayeeID:           it.PayeeID,
+			ReferenceNumber:   it.ReferenceNumber,
+			AmountPaise:       it.AmountPaise,
+			Purpose:           it.Purpose,
+			PeriodLabel:       it.PeriodLabel,
+			AccountNumberHash: p.AccountNumberHash,
+			IFSC:              ifscStr,
+			UPIVPA:            vpaStr,
+		})
 	}
 	payload := batchApprovalSnapshotPayload{
 		SchemaVersion:    payoutBatchApprovalSnapshotSchemaVersion,
@@ -93,10 +165,10 @@ func buildBatchApprovalSnapshotTx(ctx context.Context, tx pgx.Tx, batchID uuid.U
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return b, nil, "", fmt.Errorf("marshal batch approval snapshot: %w", err)
+		return b, nil, nil, "", fmt.Errorf("marshal batch approval snapshot: %w", err)
 	}
 	sum := sha256.Sum256(raw)
-	return b, raw, hex.EncodeToString(sum[:]), nil
+	return b, approvedItems, raw, hex.EncodeToString(sum[:]), nil
 }
 
 // CreatePayoutBatchApprovalCase creates an immutable maker approval proposal under pgapp_platform_ops.
@@ -234,6 +306,28 @@ func (r *PayoutRepo) GetPayoutBatchApprovalCase(ctx context.Context, caseID uuid
 // ApprovePayoutBatchApprovalCase enforces independent checker review, recomputes the canonical
 // snapshot hash under row locks, and transitions the batch to approved.
 func (r *PayoutRepo) ApprovePayoutBatchApprovalCase(ctx context.Context, caseID uuid.UUID, checkerID uuid.UUID, checkerNotes string) (*domain.PayoutBatch, error) {
+	return nil, domain.ErrInvalidSigningKey
+}
+
+// ApprovePayoutBatchApprovalCaseSigned enforces independent checker review, recomputes the
+// canonical snapshot binding payee bank identity and provider verification status under row locks,
+// persists an HMAC-signed payout_approval_snapshots row, and transitions the batch to approved
+// atomically inside WithinPlatformOpsTx.
+func (r *PayoutRepo) ApprovePayoutBatchApprovalCaseSigned(
+	ctx context.Context,
+	caseID uuid.UUID,
+	checkerID uuid.UUID,
+	checkerNotes string,
+	signingKey []byte,
+	keyID string,
+) (*domain.PayoutBatch, error) {
+	if len(signingKey) < domain.MinApprovalSigningKeyLength {
+		return nil, domain.ErrInvalidSigningKey
+	}
+	if strings.TrimSpace(keyID) == "" {
+		keyID = "v1"
+	}
+
 	var batch domain.PayoutBatch
 	err := WithinPlatformOpsTx(ctx, r.platformOpsPoolOrPool(), func(tx pgx.Tx) error {
 		var c domain.PlatformPayoutBatchApprovalCase
@@ -256,29 +350,62 @@ func (r *PayoutRepo) ApprovePayoutBatchApprovalCase(ctx context.Context, caseID 
 			return fmt.Errorf("maker cannot approve own batch approval case")
 		}
 
-		b, _, currentHash, err := buildBatchApprovalSnapshotTx(ctx, tx, c.PayoutBatchID)
+		b, approvedItems, _, currentHash, err := buildBatchApprovalSnapshotWithItemsTx(ctx, tx, c.PayoutBatchID)
 		if err != nil {
 			return err
+		}
+		if b.Status != domain.BatchDraft && b.Status != domain.BatchPendingApproval {
+			return fmt.Errorf("cannot approve batch in status '%s'", b.Status)
 		}
 		if currentHash != c.SnapshotHash {
 			return fmt.Errorf("snapshot tampered or batch contents changed since proposal")
 		}
 
+		now := time.Now().UTC()
+		snapshot := &domain.PayoutApprovalSnapshot{
+			SchemaVersion: domain.CurrentSnapshotSchemaVersion,
+			BatchID:       b.ID,
+			PropertyID:    b.PropertyID,
+			ApprovedBy:    checkerID,
+			ApprovedAt:    now,
+			TotalAmount:   b.TotalAmountPaise,
+			ItemCount:     len(approvedItems),
+			Items:         approvedItems,
+		}
+		signature, err := domain.SignApprovalSnapshot(signingKey, snapshot)
+		if err != nil {
+			return fmt.Errorf("sign approval snapshot: %w", err)
+		}
+		snapshotJSON, err := json.Marshal(snapshot)
+		if err != nil {
+			return fmt.Errorf("marshal approval snapshot: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO payout_approval_snapshots (
+				batch_id, property_id, schema_version, approved_by, approved_at,
+				total_amount_paise, item_count, snapshot_data, signature, key_id
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		`, b.ID, b.PropertyID, snapshot.SchemaVersion, checkerID, now,
+			snapshot.TotalAmount, snapshot.ItemCount, snapshotJSON, signature, keyID,
+		); err != nil {
+			return fmt.Errorf("insert approval snapshot: %w", err)
+		}
+
 		if _, err := tx.Exec(ctx, `
 			UPDATE platform_payout_batch_approval_cases
-			SET status = 'approved', checker_id = $2, reviewed_at = NOW(), updated_at = NOW()
+			SET status = 'approved', checker_id = $2, reviewed_at = $3, updated_at = $3
 			WHERE id = $1 AND status = 'pending'
-		`, c.ID, checkerID); err != nil {
+		`, c.ID, checkerID, now); err != nil {
 			return err
 		}
 
 		if err := tx.QueryRow(ctx, `
 			UPDATE payout_batches
-			SET status = 'approved', approved_by = $2, approved_at = NOW(), updated_at = NOW()
-			WHERE id = $1
+			SET status = 'approved', approved_by = $2, approved_at = $3, updated_at = $3
+			WHERE id = $1 AND status IN ('draft', 'pending_approval')
 			RETURNING id, property_id, batch_number, format_type, status, total_amount_paise, item_count,
 			          created_by, approved_by, approved_at, file_checksum, notes, created_at, updated_at
-		`, b.ID, checkerID).Scan(
+		`, b.ID, checkerID, now).Scan(
 			&batch.ID, &batch.PropertyID, &batch.BatchNumber, &batch.FormatType, &batch.Status,
 			&batch.TotalAmountPaise, &batch.ItemCount, &batch.CreatedBy, &batch.ApprovedBy,
 			&batch.ApprovedAt, &batch.FileChecksum, &batch.Notes, &batch.CreatedAt, &batch.UpdatedAt,

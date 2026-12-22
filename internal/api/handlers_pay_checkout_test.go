@@ -206,6 +206,7 @@ func TestTenantDuePayVerify_MultiDueBatchSettlement(t *testing.T) {
 		intent: &domain.PaymentIntent{
 			ID:              intentID,
 			ProviderOrderID: "order_batch_123",
+			AmountPaise:     500000,
 			Status:          domain.IntentCreated,
 		},
 		snapshot: []domain.PaymentIntentDue{

@@ -332,6 +332,7 @@ func TestEnsureCashfree_RecoversActiveOrderOnCreateTimeout(t *testing.T) {
 		activeOrder: &cashfree.OrderDetails{
 			OrderID:          "test-order-1",
 			OrderStatus:      "ACTIVE",
+			OrderAmountPaise: 120000,
 			PaymentSessionID: "recovered_session_123",
 			ExpiresAt:        &exp,
 		},
@@ -444,6 +445,7 @@ func TestEnsureCashfree_CreateOrder409ReconcilesExistingOrder(t *testing.T) {
 		activeOrder: &cashfree.OrderDetails{
 			OrderID:          "test-order-conflict",
 			OrderStatus:      "ACTIVE",
+			OrderAmountPaise: 200000,
 			PaymentSessionID: "conflict_reconciled_session",
 			ExpiresAt:        &exp,
 		},

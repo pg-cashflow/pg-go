@@ -297,7 +297,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	var maintConcreteKYCSvc *kycsvc.Service
 	var kycRepo *postgres.KYCRepo
 	var cfKYCAdapter kycsvc.CashfreeKYCClient
-	if cfg.KYCIdentitySecret != "" {
+	if cfg.KYCIdentitySecret != "" || len(cfg.KYCIdentitySecrets) > 0 {
 		// Decode AES-256-GCM key for Aadhaar document-bytes encryption.
 		// KYC_DOC_CRYPTO_KEY must be exactly 64 hex chars (= 32 bytes).
 		//
@@ -325,12 +325,16 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		appKYCRepo.SetVerificationValidityDays(validityDays)
 		maintKYCRepo.SetVerificationValidityDays(validityDays)
 		if len(kycDocKey) == 32 {
-			kycKeyRing, err := crypto.NewKeyRing(crypto.CurrentKeyVersion, kycDocKey)
+			activeDocVersion := cfg.KYCDocCryptoKeyVersion
+			if activeDocVersion == 0 {
+				activeDocVersion = crypto.CurrentKeyVersion
+			}
+			kycKeyRing, err := crypto.NewKeyRing(activeDocVersion, kycDocKey)
 			if err != nil {
 				return nil, fmt.Errorf("kyc: failed to initialize key ring: %w", err)
 			}
 			for v, k := range cfg.KYCDocCryptoKeys {
-				if v != crypto.CurrentKeyVersion {
+				if v != activeDocVersion {
 					if addErr := kycKeyRing.AddKey(v, k); addErr != nil {
 						return nil, fmt.Errorf("kyc: failed adding historical doc key (version %d) to keyring: %w", v, addErr)
 					}

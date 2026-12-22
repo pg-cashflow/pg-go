@@ -463,6 +463,12 @@ type PayoutBatchApprovalStore interface {
 	HasApprovedBatchApprovalCase(ctx context.Context, batchID uuid.UUID) (bool, error)
 }
 
+// SignedPayoutBatchApprovalStore extends PayoutBatchApprovalStore so platform-ops approval
+// atomically persists an HMAC-signed payout_approval_snapshots row required by PayoutDispatcher.
+type SignedPayoutBatchApprovalStore interface {
+	ApprovePayoutBatchApprovalCaseSigned(ctx context.Context, caseID uuid.UUID, checkerID uuid.UUID, checkerNotes string, signingKey []byte, keyID string) (*domain.PayoutBatch, error)
+}
+
 // PaymentIntentQuarantineStore defines store operations for reading quarantined payment orders.
 type PaymentIntentQuarantineStore interface {
 	CountNeedsReviewByProperty(ctx context.Context, propertyID uuid.UUID) (int, error)

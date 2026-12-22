@@ -276,6 +276,54 @@ func (h *Handlers) JoinProfile(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+// ownerJoinRequestDTO is the explicit allowlisted projection returned by GET /owner/join-requests.
+// It masks Aadhaar and emergency phone fields and omits DOB, occupation_details (which may contain
+// student IDs and third-party contact phones), and other non-essential applicant identity data.
+type ownerJoinRequestDTO struct {
+	ID               uuid.UUID         `json:"id"`
+	PropertyID       uuid.UUID         `json:"property_id"`
+	UserID           uuid.UUID         `json:"user_id"`
+	Phone            string            `json:"phone"`
+	Name             string            `json:"name"`
+	AadhaarLast4     *string           `json:"aadhaar_last4,omitempty"`
+	PermanentAddress string            `json:"permanent_address,omitempty"`
+	CurrentAddress   string            `json:"current_address,omitempty"`
+	ParentName       string            `json:"parent_name,omitempty"`
+	EmergencyPhone   *string           `json:"emergency_phone,omitempty"`
+	JoinedOn         *time.Time        `json:"joined_on,omitempty"`
+	Status           domain.JoinStatus `json:"status"`
+	TenantID         *uuid.UUID        `json:"tenant_id,omitempty"`
+	SlotInviteID     *uuid.UUID        `json:"slot_invite_id,omitempty"`
+	CreatedAt        time.Time         `json:"created_at"`
+	UpdatedAt        time.Time         `json:"updated_at"`
+}
+
+func toOwnerJoinRequestDTO(j domain.JoinRequest) ownerJoinRequestDTO {
+	var emergPtr *string
+	if strings.TrimSpace(j.EmergencyPhone) != "" {
+		emerg := j.EmergencyPhone
+		emergPtr = maskOptionalPhone(&emerg)
+	}
+	return ownerJoinRequestDTO{
+		ID:               j.ID,
+		PropertyID:       j.PropertyID,
+		UserID:           j.UserID,
+		Phone:            j.Phone,
+		Name:             j.Name,
+		AadhaarLast4:     maskAadhaarLast4(j.AadhaarLast4),
+		PermanentAddress: j.PermanentAddress,
+		CurrentAddress:   j.CurrentAddress,
+		ParentName:       j.ParentName,
+		EmergencyPhone:   emergPtr,
+		JoinedOn:         j.JoinedOn,
+		Status:           j.Status,
+		TenantID:         j.TenantID,
+		SlotInviteID:     j.SlotInviteID,
+		CreatedAt:        j.CreatedAt,
+		UpdatedAt:        j.UpdatedAt,
+	}
+}
+
 // ListJoinRequests handles GET /owner/join-requests.
 func (h *Handlers) ListJoinRequests(c *gin.Context) {
 	pid, ok := propertyIDFromClaims(c)
@@ -293,7 +341,11 @@ func (h *Handlers) ListJoinRequests(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "list failed"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"join_requests": list})
+	out := make([]ownerJoinRequestDTO, 0, len(list))
+	for _, j := range list {
+		out = append(out, toOwnerJoinRequestDTO(j))
+	}
+	c.JSON(http.StatusOK, gin.H{"join_requests": out})
 }
 
 type activateJoinBody struct {

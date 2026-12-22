@@ -224,7 +224,7 @@ func (r *KYCInboxRepo) ApplyVerificationWebhookTx(ctx context.Context, tx pgx.Tx
 				UPDATE kyc_verification
 				SET status = 'pending_manual_review',
 				    updated_at = $2
-				WHERE id = $1 AND status NOT IN ('pending_manual_review', 'verified', 'rejected', 'revoked', 'expired')
+				WHERE id = $1 AND status NOT IN ('pending_manual_review', 'verified', 'failed', 'rejected', 'revoked', 'expired')
 			`, v.ID, now)
 			if err != nil {
 				return fmt.Errorf("kyc inbox: update verification pending_manual_review: %w", err)
@@ -242,7 +242,7 @@ func (r *KYCInboxRepo) ApplyVerificationWebhookTx(ctx context.Context, tx pgx.Tx
 				UPDATE kyc_verification
 				SET status = 'failed',
 				    updated_at = $2
-				WHERE id = $1 AND status NOT IN ('pending_manual_review', 'verified', 'rejected', 'revoked', 'expired')
+				WHERE id = $1 AND status NOT IN ('pending_manual_review', 'verified', 'failed', 'rejected', 'revoked', 'expired')
 			`, v.ID, now)
 			if err != nil {
 				return fmt.Errorf("kyc inbox: update verification failed: %w", err)

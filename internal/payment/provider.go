@@ -27,8 +27,9 @@ type CreateOrderRequest struct {
 	CustomerName  string
 	CustomerID    string
 	Note          string
-	ExpiryTime    *time.Time
-	ReturnURL     string
+	ExpiryTime     *time.Time
+	ReturnURL      string
+	IdempotencyKey string
 }
 
 // ProviderOrder is the normalized response from order creation.

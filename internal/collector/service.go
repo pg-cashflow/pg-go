@@ -105,6 +105,14 @@ func (s *Service) PayIntent(ctx context.Context, due *domain.Due, prop *domain.P
 	return out, png, nil
 }
 
+func isRecoverableActiveOrder(existingOrder *cashfree.OrderDetails, expectedAmountPaise int64) bool {
+	return existingOrder != nil &&
+		existingOrder.OrderStatus == "ACTIVE" &&
+		existingOrder.PaymentSessionID != "" &&
+		expectedAmountPaise > 0 &&
+		existingOrder.OrderAmountPaise == expectedAmountPaise
+}
+
 func (s *Service) ensureCashfree(ctx context.Context, due *domain.Due, customerPhone string) (string, error) {
 	key := due.ID.String()
 	res, err, _ := s.sf.Do(key, func() (any, error) {
@@ -163,7 +171,7 @@ func (s *Service) doEnsureCashfree(ctx context.Context, due *domain.Due, custome
 			}
 			switch existingOrder.OrderStatus {
 			case "ACTIVE":
-				if existingOrder.OrderStatus == "ACTIVE" && existingOrder.PaymentSessionID != "" {
+				if isRecoverableActiveOrder(existingOrder, due.Amount) {
 					if trErr := mgr.TransitionCreated(ctx, claimed.ID, existingOrder.PaymentSessionID, existingOrder.ExpiresAt); trErr == nil {
 						return existingOrder.PaymentSessionID, nil
 					}
@@ -193,7 +201,7 @@ func (s *Service) doEnsureCashfree(ctx context.Context, due *domain.Due, custome
 				// 1. Create Order 409: order already exists at gateway - reconcile existing order
 				if apiErr.StatusCode == 409 {
 					existingOrder, gErr := s.cashfree.GetOrder(ctx, claimed.ProviderOrderID)
-					if gErr == nil && existingOrder != nil && existingOrder.OrderStatus == "ACTIVE" && existingOrder.PaymentSessionID != "" {
+					if gErr == nil && isRecoverableActiveOrder(existingOrder, due.Amount) {
 						if trErr := mgr.TransitionCreated(ctx, claimed.ID, existingOrder.PaymentSessionID, existingOrder.ExpiresAt); trErr == nil {
 							return existingOrder.PaymentSessionID, nil
 						}
@@ -210,7 +218,7 @@ func (s *Service) doEnsureCashfree(ctx context.Context, due *domain.Due, custome
 
 			existingOrder, gErr := s.cashfree.GetOrder(ctx, claimed.ProviderOrderID)
 			if gErr == nil && existingOrder != nil {
-				if existingOrder.OrderStatus == "ACTIVE" && existingOrder.PaymentSessionID != "" {
+				if isRecoverableActiveOrder(existingOrder, due.Amount) {
 					if trErr := mgr.TransitionCreated(ctx, claimed.ID, existingOrder.PaymentSessionID, existingOrder.ExpiresAt); trErr == nil {
 						return existingOrder.PaymentSessionID, nil
 					}
@@ -376,7 +384,7 @@ func (s *Service) doEnsureCashfreeMultiDue(ctx context.Context, dues []*domain.D
 			}
 			switch existingOrder.OrderStatus {
 			case "ACTIVE":
-				if existingOrder.PaymentSessionID != "" {
+				if isRecoverableActiveOrder(existingOrder, totalAmountPaise) {
 					if trErr := mgr.TransitionCreated(ctx, claimed.ID, existingOrder.PaymentSessionID, existingOrder.ExpiresAt); trErr == nil {
 						return cashfreeMultiDueResult{orderID: claimed.ProviderOrderID, sessionID: existingOrder.PaymentSessionID}, nil
 					}
@@ -403,7 +411,7 @@ func (s *Service) doEnsureCashfreeMultiDue(ctx context.Context, dues []*domain.D
 				// 1. Create Order 409: order already exists at gateway - reconcile existing order
 				if apiErr.StatusCode == 409 {
 					existingOrder, gErr := s.cashfree.GetOrder(ctx, claimed.ProviderOrderID)
-					if gErr == nil && existingOrder != nil && existingOrder.OrderStatus == "ACTIVE" && existingOrder.PaymentSessionID != "" {
+					if gErr == nil && isRecoverableActiveOrder(existingOrder, totalAmountPaise) {
 						if trErr := mgr.TransitionCreated(ctx, claimed.ID, existingOrder.PaymentSessionID, existingOrder.ExpiresAt); trErr == nil {
 							return cashfreeMultiDueResult{orderID: claimed.ProviderOrderID, sessionID: existingOrder.PaymentSessionID}, nil
 						}
@@ -420,7 +428,7 @@ func (s *Service) doEnsureCashfreeMultiDue(ctx context.Context, dues []*domain.D
 
 			existingOrder, gErr := s.cashfree.GetOrder(ctx, claimed.ProviderOrderID)
 			if gErr == nil && existingOrder != nil {
-				if existingOrder.OrderStatus == "ACTIVE" && existingOrder.PaymentSessionID != "" {
+				if isRecoverableActiveOrder(existingOrder, totalAmountPaise) {
 					if trErr := mgr.TransitionCreated(ctx, claimed.ID, existingOrder.PaymentSessionID, existingOrder.ExpiresAt); trErr == nil {
 						return cashfreeMultiDueResult{orderID: claimed.ProviderOrderID, sessionID: existingOrder.PaymentSessionID}, nil
 					}

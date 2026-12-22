@@ -8,5 +8,5 @@
 ## Gate 8
 
 - [x] Tenant KYC routes and jobs: document OCR, Secure QR verification, DigiLocker (voluntary, default on), manual review, consent, audit, expiry, and vacate purge. Aadhaar OTP endpoints return 410 by PG Cashflow product policy.
-- [ ] R9-F7 identity projection audit
+- [ ] R9-F7 identity projection audit *(C3-IDP-01..03 code fixes implemented & unit-tested, uncommitted; live PG17 RLS verification pending)*
 - [ ] Cashfree Secure ID live sandbox schema & signed webhook test-vector sign-off (C3-CF-01, C3-WH-01)

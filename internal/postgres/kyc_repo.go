@@ -339,7 +339,7 @@ func (r *KYCRepo) RevokeConsent(ctx context.Context, tenantID uuid.UUID, actor s
 				error_message = 'consent_revoked',
 				claim_token = NULL,
 				lease_expires_at = NULL
-			WHERE processing_status IN ('pending', 'processing', 'failed')
+			WHERE processing_status IN ('received', 'pending', 'processing', 'failed')
 			  AND (
 				verification_id IN (SELECT vendor_reference_id FROM kyc_verification WHERE tenant_id = $1 AND vendor_reference_id <> '')
 				OR reference_id IN (SELECT cf_reference_id FROM kyc_verification WHERE tenant_id = $1 AND cf_reference_id IS NOT NULL)
@@ -691,6 +691,11 @@ func (r *KYCRepo) FailVerificationTx(ctx context.Context, verificationID uuid.UU
 			return fmt.Errorf("kyc: lookup verification tenant: %w", err)
 		}
 
+		// Lock hierarchy (C3-BE-08): tenants -> kyc_in_flight_lock -> kyc_verification
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenantID); err != nil {
+			return fmt.Errorf("kyc: lock tenant before fail: %w", err)
+		}
+
 		if err := r.assertLeaseFencedTx(ctx, tx, tenantID, now, leaseToken...); err != nil {
 			return err
 		}
@@ -729,6 +734,11 @@ func (r *KYCRepo) MarkRequestUnknownTx(ctx context.Context, verificationID uuid.
 			return fmt.Errorf("kyc: lookup verification tenant: %w", err)
 		}
 
+		// Lock hierarchy (C3-BE-08): tenants -> kyc_in_flight_lock -> kyc_verification
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenantID); err != nil {
+			return fmt.Errorf("kyc: lock tenant before mark request_unknown: %w", err)
+		}
+
 		if err := r.assertLeaseFencedTx(ctx, tx, tenantID, now, leaseToken...); err != nil {
 			return err
 		}
@@ -764,6 +774,11 @@ func (r *KYCRepo) ExpireVerificationTx(ctx context.Context, verificationID uuid.
 				return fmt.Errorf("kyc: verification %s not found", verificationID)
 			}
 			return fmt.Errorf("kyc: lookup verification tenant: %w", err)
+		}
+
+		// Lock hierarchy (C3-BE-08): tenants -> kyc_in_flight_lock -> kyc_verification
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenantID); err != nil {
+			return fmt.Errorf("kyc: lock tenant before expire: %w", err)
 		}
 
 		if err := r.assertLeaseFencedTx(ctx, tx, tenantID, now, leaseToken...); err != nil {
@@ -853,7 +868,8 @@ func (r *KYCRepo) ListStalePendingVerifications(ctx context.Context, olderThan t
 }
 
 // RecordReconcileAttemptTx persists durable retry/reconciliation scheduling metadata
-// for an active verification (C3-RETRY-02 / C3-REC-02).
+// for an active verification (C3-RETRY-02 / C3-REC-02). When a lease token is provided,
+// it runs inside a transaction with tenant-first locking and lease fencing (C3-BE-08 / C3-BE P3-2).
 func (r *KYCRepo) RecordReconcileAttemptTx(ctx context.Context, verificationID uuid.UUID, nextAttemptAt time.Time, providerStatus, failureCode string, retryAfter *time.Time, leaseToken ...uuid.UUID) error {
 	now := time.Now().UTC()
 	var fc *string
@@ -864,7 +880,7 @@ func (r *KYCRepo) RecordReconcileAttemptTx(ctx context.Context, verificationID u
 	if providerStatus != "" {
 		ps = &providerStatus
 	}
-	_, err := r.db.Exec(ctx, `
+	const updateSQL = `
 		UPDATE kyc_verification
 		SET attempt_count = attempt_count + 1,
 		    next_attempt_at = $2,
@@ -874,7 +890,30 @@ func (r *KYCRepo) RecordReconcileAttemptTx(ctx context.Context, verificationID u
 		    updated_at = $6
 		WHERE id = $1
 		  AND status IN ('pending', 'request_unknown')
-	`, verificationID, nextAttemptAt.UTC(), ps, fc, retryAfter, now)
+	`
+	if len(leaseToken) > 0 && leaseToken[0] != uuid.Nil {
+		return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+			var tenantID uuid.UUID
+			if err := tx.QueryRow(ctx, `SELECT tenant_id FROM kyc_verification WHERE id = $1`, verificationID).Scan(&tenantID); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return fmt.Errorf("kyc: verification %s not found", verificationID)
+				}
+				return fmt.Errorf("kyc: lookup verification tenant for reconcile attempt: %w", err)
+			}
+			// Lock hierarchy (C3-BE-08): tenants -> kyc_in_flight_lock -> kyc_verification
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenantID); err != nil {
+				return fmt.Errorf("kyc: lock tenant before reconcile attempt: %w", err)
+			}
+			if err := r.assertLeaseFencedTx(ctx, tx, tenantID, now, leaseToken...); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, updateSQL, verificationID, nextAttemptAt.UTC(), ps, fc, retryAfter, now); err != nil {
+				return fmt.Errorf("kyc: record reconcile attempt: %w", err)
+			}
+			return nil
+		})
+	}
+	_, err := r.db.Exec(ctx, updateSQL, verificationID, nextAttemptAt.UTC(), ps, fc, retryAfter, now)
 	if err != nil {
 		return fmt.Errorf("kyc: record reconcile attempt: %w", err)
 	}
@@ -1391,18 +1430,27 @@ func (r *KYCRepo) ClearDuplicateFlag(ctx context.Context, verificationID uuid.UU
 	now := time.Now().UTC()
 
 	return WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+		// Lock hierarchy (C3-BE-08): tenants -> kyc_verification
 		var tenantID uuid.UUID
-		err := tx.QueryRow(ctx, `
-			UPDATE kyc_verification
-			SET duplicate_detected = FALSE, updated_at = $2
-			WHERE id = $1 AND duplicate_detected = TRUE
-			RETURNING tenant_id
-		`, verificationID, now).Scan(&tenantID)
-		if err != nil {
+		if err := tx.QueryRow(ctx, `SELECT tenant_id FROM kyc_verification WHERE id = $1`, verificationID).Scan(&tenantID); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return fmt.Errorf("%w: no flagged verification found for id %s", domain.ErrVerificationNotFound, verificationID)
 			}
+			return fmt.Errorf("kyc: lookup verification tenant for clear duplicate flag: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM tenants WHERE id = $1 FOR UPDATE`, tenantID); err != nil {
+			return fmt.Errorf("kyc: lock tenant before clear duplicate flag: %w", err)
+		}
+		tag, err := tx.Exec(ctx, `
+			UPDATE kyc_verification
+			SET duplicate_detected = FALSE, updated_at = $2
+			WHERE id = $1 AND duplicate_detected = TRUE
+		`, verificationID, now)
+		if err != nil {
 			return fmt.Errorf("kyc: clear duplicate flag: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return fmt.Errorf("%w: no flagged verification found for id %s", domain.ErrVerificationNotFound, verificationID)
 		}
 
 		detail := fmt.Sprintf("duplicate_cleared reason=%s", reason)

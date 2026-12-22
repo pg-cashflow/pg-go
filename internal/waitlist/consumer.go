@@ -26,8 +26,20 @@ func (c *EventConsumer) ProcessEvent(ctx context.Context, e domain.Event) error 
 	if c.svc == nil || c.tenants == nil || e.EventType != domain.EvtTenantVacated || e.TenantID == nil {
 		return nil
 	}
-	t, err := c.tenants.GetByID(ctx, *e.TenantID)
-	if err != nil || t.RoomID == nil {
+	// Prefer narrow projection (id, property_id, room_id) when implemented by repository.
+	type vacatedTenantRoomLookup interface {
+		GetVacatedTenantRoom(ctx context.Context, id uuid.UUID) (*domain.Tenant, error)
+	}
+	var (
+		t   *domain.Tenant
+		err error
+	)
+	if narrow, ok := c.tenants.(vacatedTenantRoomLookup); ok {
+		t, err = narrow.GetVacatedTenantRoom(ctx, *e.TenantID)
+	} else {
+		t, err = c.tenants.GetByID(ctx, *e.TenantID)
+	}
+	if err != nil || t == nil || t.RoomID == nil {
 		return nil
 	}
 	if err := c.svc.TryOfferAfterVacate(ctx, t.PropertyID, *t.RoomID); err != nil {

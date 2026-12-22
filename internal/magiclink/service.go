@@ -119,7 +119,20 @@ func (s *Service) ResolveToken(ctx context.Context, raw string) (*DueView, error
 
 	if s.tenants != nil {
 		// Intentionally no status check — collect final dues after vacate.
-		if tenant, err := s.tenants.GetByID(ctx, due.TenantID); err == nil {
+		// Prefer narrow projection (id, name, room_number, phone) when implemented by repository.
+		type magicLinkTenantDisplayLookup interface {
+			GetMagicLinkTenantDisplay(ctx context.Context, id uuid.UUID) (*domain.Tenant, error)
+		}
+		var (
+			tenant *domain.Tenant
+			tErr   error
+		)
+		if narrow, ok := s.tenants.(magicLinkTenantDisplayLookup); ok {
+			tenant, tErr = narrow.GetMagicLinkTenantDisplay(ctx, due.TenantID)
+		} else {
+			tenant, tErr = s.tenants.GetByID(ctx, due.TenantID)
+		}
+		if tErr == nil && tenant != nil {
 			view.TenantName = tenant.Name
 			view.RoomNumber = tenant.RoomNumber
 			if tenant.Phone != nil {

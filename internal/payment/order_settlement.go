@@ -262,9 +262,32 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 		return s.quarantineNonINR(ctx, orderID, cfPaymentID, intent, amountPaise, storeCurr, reason, rawPayload)
 	}
 
-	if intent.AmountPaise > 0 && amountPaise != intent.AmountPaise {
-		if s.gatewayPaymentRepo != nil {
-			_ = s.gatewayPaymentRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, &intent.ID, amountPaise, "amount_mismatch", rawPayload)
+	if intent.AmountPaise <= 0 {
+		return "", fmt.Errorf("invalid payment intent amount: %d paise", intent.AmountPaise)
+	}
+	if amountPaise != intent.AmountPaise {
+		reason := "amount_mismatch"
+		if s.pool != nil {
+			evtID, hasEvtID := WebhookEventIDFromContext(ctx)
+			txErr := postgres.WithinTx(ctx, s.pool, func(tx pgx.Tx) error {
+				txPayRepo := postgres.NewPaymentRepo(tx)
+				if err := txPayRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, &intent.ID, amountPaise, reason, rawPayload); err != nil {
+					return fmt.Errorf("record unmatched receipt for amount mismatch: %w", err)
+				}
+				if hasEvtID {
+					if err := txPayRepo.UpdateWebhookEventStatus(ctx, evtID, "unmatched", &reason); err != nil {
+						return fmt.Errorf("update webhook event status for amount mismatch: %w", err)
+					}
+				}
+				return nil
+			})
+			if txErr != nil {
+				return "", txErr
+			}
+		} else if s.gatewayPaymentRepo != nil {
+			if err := s.gatewayPaymentRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, &intent.ID, amountPaise, reason, rawPayload); err != nil {
+				return "", fmt.Errorf("record unmatched receipt for amount mismatch: %w", err)
+			}
 		}
 		return "", fmt.Errorf("settle amount mismatch: expected %d paise, got %d paise", intent.AmountPaise, amountPaise)
 	}

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -553,6 +554,53 @@ func (h *Handlers) OwnerListRefundRequests(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"refund_requests": list})
 }
 
+func (h *Handlers) resolveRefundOrderIDTx(ctx context.Context, tx pgx.Tx, p *domain.Payment) (string, error) {
+	if p == nil {
+		return "", errors.New("payment is nil")
+	}
+	txIntentRepo := postgres.NewPaymentIntentRepo(tx)
+	if p.CFPaymentID != nil && *p.CFPaymentID != "" {
+		if intent, err := txIntentRepo.GetByCFPaymentID(ctx, *p.CFPaymentID); err == nil && intent != nil && intent.ProviderOrderID != "" {
+			return intent.ProviderOrderID, nil
+		}
+		if h.IntentStore != nil {
+			if intent, err := h.IntentStore.GetByCFPaymentID(ctx, *p.CFPaymentID); err == nil && intent != nil && intent.ProviderOrderID != "" {
+				return intent.ProviderOrderID, nil
+			}
+		}
+	}
+	if p.ProviderPaymentID != nil && *p.ProviderPaymentID != "" {
+		if intent, err := txIntentRepo.GetByCFPaymentID(ctx, *p.ProviderPaymentID); err == nil && intent != nil && intent.ProviderOrderID != "" {
+			return intent.ProviderOrderID, nil
+		}
+		if h.IntentStore != nil {
+			if intent, err := h.IntentStore.GetByCFPaymentID(ctx, *p.ProviderPaymentID); err == nil && intent != nil && intent.ProviderOrderID != "" {
+				return intent.ProviderOrderID, nil
+			}
+		}
+	}
+	return "", errors.New("cannot resolve gateway order ID for approved refund dispatch")
+}
+
+func resolveRefundRequesterSource(role string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "owner":
+		return "owner", nil
+	case "manager":
+		return "manager", nil
+	default:
+		return "", fmt.Errorf("unsupported refund requester role %q", role)
+	}
+}
+
+func buildApprovedRefundOrderPayload(orderID string) ([]byte, error) {
+	orderID = strings.TrimSpace(orderID)
+	if orderID == "" {
+		return nil, errors.New("cannot build refund order payload with empty order_id")
+	}
+	return json.Marshal(map[string]any{"order_id": orderID})
+}
+
 // dispatchApprovedRefundTx atomically writes the authorized refund record and outbox event
 // inside the caller's database transaction using the authoritative preparation and allocation engine.
 func (h *Handlers) dispatchApprovedRefundTx(ctx context.Context, tx pgx.Tx, pid, approverID uuid.UUID, r *domain.RefundApprovalRequest) error {
@@ -572,6 +620,24 @@ func (h *Handlers) dispatchApprovedRefundTx(ctx context.Context, tx pgx.Tx, pid,
 		return fmt.Errorf("payment %s not found for approved refund dispatch", r.PaymentID)
 	}
 
+	orderID, err := h.resolveRefundOrderIDTx(ctx, tx, p)
+	if err != nil {
+		return err
+	}
+	orderPayload, err := buildApprovedRefundOrderPayload(orderID)
+	if err != nil {
+		return err
+	}
+
+	var requesterRole string
+	if err := tx.QueryRow(ctx, `SELECT role FROM users WHERE id = $1`, r.RequestedBy).Scan(&requesterRole); err != nil {
+		return fmt.Errorf("fetch requester role for approved refund dispatch: %w", err)
+	}
+	source, err := resolveRefundRequesterSource(requesterRole)
+	if err != nil {
+		return err
+	}
+
 	cleanUUID := strings.ReplaceAll(uuid.New().String(), "-", "")
 	refundRef := fmt.Sprintf("rf%s", cleanUUID)
 	now := time.Now().UTC()
@@ -586,9 +652,10 @@ func (h *Handlers) dispatchApprovedRefundTx(ctx context.Context, tx pgx.Tx, pid,
 		IdempotencyKey:  &idempKey,
 		AmountPaise:     r.AmountPaise,
 		Status:          "initiated",
-		Source:          "owner",
+		Source:          source,
 		InitiatedBy:     &r.RequestedBy,
 		Reason:          r.Reason,
+		RawPayload:      orderPayload,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}

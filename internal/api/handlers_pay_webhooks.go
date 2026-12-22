@@ -240,9 +240,22 @@ func (h *Handlers) CashfreeWebhook(c *gin.Context) {
 				}
 				if refID != "" && strings.TrimSpace(v.OrderID) != "" {
 					details, fErr := h.CashfreeClient.FetchRefundStatus(c.Request.Context(), v.OrderID, refID)
-					if fErr == nil && details != nil && details.RefundStatus == v.RefundStatus {
+					if fErr == nil && details != nil &&
+						strings.EqualFold(strings.TrimSpace(details.OrderID), strings.TrimSpace(v.OrderID)) &&
+						details.AmountPaise == v.RefundAmount &&
+						strings.EqualFold(strings.TrimSpace(details.RefundStatus), strings.TrimSpace(v.RefundStatus)) {
 						verifiedByGateway = true
 						slog.Info("cashfree refund webhook timestamp drift verified via live gateway API", "order_id", v.OrderID, "refund_id", refID)
+					} else if fErr == nil && details != nil {
+						slog.Warn("cashfree refund webhook fallback rejected: gateway refund does not match webhook",
+							"order_id", v.OrderID,
+							"gateway_order_id", details.OrderID,
+							"refund_id", refID,
+							"webhook_amount", v.RefundAmount,
+							"gateway_amount", details.AmountPaise,
+							"webhook_status", v.RefundStatus,
+							"gateway_status", details.RefundStatus,
+						)
 					}
 				}
 			}
@@ -424,7 +437,9 @@ func (h *Handlers) handlePaymentSuccessWebhook(c *gin.Context, succ cashfree.Suc
 			}
 			if evtRecord.ID != uuid.Nil {
 				reason := "amount_mismatch"
-				_ = h.GatewayPaymentRepo.UpdateWebhookEventStatus(ctx, evtRecord.ID, "unmatched", &reason)
+				if err := h.GatewayPaymentRepo.UpdateWebhookEventStatus(ctx, evtRecord.ID, "unmatched", &reason); err != nil {
+					slog.Error("PAYMENT_SUCCESS_WEBHOOK: failed updating audit event status for amount mismatch", "order_id", succ.OrderID, "err", err)
+				}
 			}
 		}
 		c.Status(http.StatusOK)
@@ -446,7 +461,9 @@ func (h *Handlers) handlePaymentSuccessWebhook(c *gin.Context, succ cashfree.Suc
 	}
 
 	if idempotencyHeader != "" && h.GatewayPaymentRepo != nil && outcome != payment.OutcomeQuarantined {
-		_, _ = h.GatewayPaymentRepo.RecordProcessedEvent(ctx, "cashfree", "WEBHOOK_IDEMPOTENCY", idempotencyHeader, "")
+		if _, err := h.GatewayPaymentRepo.RecordProcessedEvent(ctx, "cashfree", "WEBHOOK_IDEMPOTENCY", idempotencyHeader, ""); err != nil {
+			slog.Error("PAYMENT_SUCCESS_WEBHOOK: failed recording webhook idempotency key", "order_id", succ.OrderID, "err", err)
+		}
 	}
 
 	// When Pool is nil (e.g. unit-test mocks without a DB transaction), mark the webhook event
@@ -506,6 +523,15 @@ func (h *Handlers) handlePaymentFailedWebhook(c *gin.Context, fail cashfree.Fail
 	ctx := c.Request.Context()
 	if h.Pool == nil || h.GatewayPaymentRepo == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "persistence unavailable"})
+		return
+	}
+	if strings.TrimSpace(fail.CFPaymentID) == "" {
+		reason := "missing cf_payment_id on PAYMENT_FAILED_WEBHOOK"
+		slog.Default().Warn(reason, "order_id", fail.OrderID)
+		if evtRecord != nil && evtRecord.ID != uuid.Nil {
+			_ = h.GatewayPaymentRepo.UpdateWebhookEventStatus(ctx, evtRecord.ID, "dead_letter", &reason)
+		}
+		c.JSON(http.StatusOK, gin.H{"ok": true, "ignored": true, "reason": "missing_cf_payment_id"})
 		return
 	}
 

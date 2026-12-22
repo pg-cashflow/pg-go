@@ -387,6 +387,32 @@ func (r *TenantRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Tenant,
 	return scanTenant(r.db.QueryRow(ctx, `SELECT `+tenantCols+` FROM tenants WHERE id=$1`, id))
 }
 
+// GetMagicLinkTenantDisplay fetches only the minimal tenant display fields needed by magiclink.
+// It intentionally avoids selecting Aadhaar, guardian, DOB, address, or occupation columns.
+func (r *TenantRepo) GetMagicLinkTenantDisplay(ctx context.Context, id uuid.UUID) (*domain.Tenant, error) {
+	var t domain.Tenant
+	err := r.db.QueryRow(ctx, `SELECT id, name, room_number, phone FROM tenants WHERE id=$1`, id).Scan(
+		&t.ID, &t.Name, &t.RoomNumber, &t.Phone,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// GetVacatedTenantRoom fetches only the minimal property/room coordinates needed by the waitlist consumer.
+// It intentionally avoids selecting any tenant PII or identity columns.
+func (r *TenantRepo) GetVacatedTenantRoom(ctx context.Context, id uuid.UUID) (*domain.Tenant, error) {
+	var t domain.Tenant
+	err := r.db.QueryRow(ctx, `SELECT id, property_id, room_id FROM tenants WHERE id=$1`, id).Scan(
+		&t.ID, &t.PropertyID, &t.RoomID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
 // GetByIDs loads many tenants in a single round trip (WHERE id = ANY(...)).
 // IDs with no matching row are simply absent from the returned map. Intended for
 // batch jobs (e.g. reminders) that would otherwise issue one GetByID per row.

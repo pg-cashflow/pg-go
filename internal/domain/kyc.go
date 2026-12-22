@@ -28,7 +28,7 @@ const (
 
 func (s KYCStatus) IsTerminal() bool {
 	switch s {
-	case KYCStatusVerified, KYCStatusRejected, KYCStatusExpired, KYCStatusRevoked:
+	case KYCStatusVerified, KYCStatusFailed, KYCStatusRejected, KYCStatusExpired, KYCStatusRevoked:
 		return true
 	default:
 		return false

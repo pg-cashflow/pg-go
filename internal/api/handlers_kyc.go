@@ -815,6 +815,10 @@ type rejectGuardianConsentBody struct {
 
 // OwnerApproveGuardianConsent handles POST /api/owner/tenants/:id/kyc/guardian-consent/approve.
 func (h *Handlers) OwnerApproveGuardianConsent(c *gin.Context) {
+	if !h.FeatureMinorOnboarding {
+		c.JSON(http.StatusForbidden, gin.H{"error": "minor tenant onboarding is disabled", "code": "MINOR_NOT_SUPPORTED"})
+		return
+	}
 	svc := h.kycSvcOrErr(c)
 	if svc == nil {
 		return
@@ -852,6 +856,10 @@ func (h *Handlers) OwnerApproveGuardianConsent(c *gin.Context) {
 
 // OwnerRejectGuardianConsent handles POST /api/owner/tenants/:id/kyc/guardian-consent/reject.
 func (h *Handlers) OwnerRejectGuardianConsent(c *gin.Context) {
+	if !h.FeatureMinorOnboarding {
+		c.JSON(http.StatusForbidden, gin.H{"error": "minor tenant onboarding is disabled", "code": "MINOR_NOT_SUPPORTED"})
+		return
+	}
 	svc := h.kycSvcOrErr(c)
 	if svc == nil {
 		return
@@ -1045,11 +1053,7 @@ func (h *Handlers) OwnerKYCApprove(c *gin.Context) {
 		return
 	}
 
-	actorRole := "owner"
-	if claims.Role == domain.RoleManager {
-		actorRole = "manager"
-	}
-	actor := fmt.Sprintf("%s:%s", actorRole, claims.UserID)
+	actor := fmt.Sprintf("owner:%s", claims.UserID)
 	v, err := svc.ApproveManualReview(c.Request.Context(), verificationID, propertyID, claims.UserID, actor)
 	if err != nil {
 		respondErr(c, kycClientErr(err))
@@ -1093,11 +1097,7 @@ func (h *Handlers) OwnerKYCReject(c *gin.Context) {
 		return
 	}
 
-	actorRole := "owner"
-	if claims.Role == domain.RoleManager {
-		actorRole = "manager"
-	}
-	actor := fmt.Sprintf("%s:%s", actorRole, claims.UserID)
+	actor := fmt.Sprintf("owner:%s", claims.UserID)
 	v, err := svc.RejectManualReview(c.Request.Context(), verificationID, propertyID, claims.UserID, body.Reason, actor)
 	if err != nil {
 		respondErr(c, kycClientErr(err))
@@ -1389,8 +1389,9 @@ func (h *Handlers) CashfreeKYCWebhook(c *gin.Context) {
 		return
 	}
 
-	// Replay and Monotonicity Guard: Terminal states (verified, rejected, revoked, expired) are immutable.
+	// Replay and Monotonicity Guard: Terminal states (verified, failed, rejected, revoked, expired) are immutable.
 	if v.Status == domain.KYCStatusVerified ||
+		v.Status == domain.KYCStatusFailed ||
 		v.Status == domain.KYCStatusRejected ||
 		v.Status == domain.KYCStatusRevoked ||
 		v.Status == domain.KYCStatusExpired {

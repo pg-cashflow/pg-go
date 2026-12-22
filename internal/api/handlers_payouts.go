@@ -208,6 +208,10 @@ func (h *Handlers) OwnerAddDepartureDeduction(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		return
 	}
+	if dep.Status != domain.DeparturePending && dep.Status != domain.DepartureInspected {
+		c.JSON(http.StatusConflict, gin.H{"error": "cannot add deductions after departure settlement"})
+		return
+	}
 
 	status := domain.DeductionAgreed
 	if body.Status != "" {
@@ -252,6 +256,10 @@ func (h *Handlers) OwnerSettleDeparture(c *gin.Context) {
 	var body settleDepartureBody
 	if err := c.ShouldBindJSON(&body); err != nil {
 		respondErr(c, clientErr(http.StatusBadRequest, "invalid request body"))
+		return
+	}
+	if body.ProratedRentPaise < 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "prorated_rent_paise must be non-negative"})
 		return
 	}
 

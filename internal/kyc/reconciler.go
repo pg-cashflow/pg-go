@@ -300,6 +300,9 @@ func (r *KYCReconciler) reconcileDocumentUpload(ctx context.Context, v *domain.K
 		ocrToStore := `{"ocr_status":"RECONCILER_ESCALATED_MANUAL_REVIEW","reason":"provider outcome unresolved after ambiguity window"}`
 		docURL := fmt.Sprintf("/api/owner/kyc/%s/document", v.ID)
 		docType := domain.DocTypeAadhaar
+		if v.DocumentType != "" {
+			docType = v.DocumentType
+		}
 
 		return r.repo.UpdateVerificationPendingManualReviewTx(
 			ctx,
