@@ -391,13 +391,19 @@ func PoolFromDB(db DBTX) *pgxpool.Pool {
 	return nil
 }
 
-// ExecuteInTx executes fn within an atomic transaction.
-// If an active transaction exists in ctx, fn is executed directly.
-// If db is already a pgx.Tx, fn is executed directly.
+// ExecuteInTx executes fn within an atomic application transaction (pgapp_app).
+// If an active transaction exists in ctx, it verifies role metadata and current_user = 'pgapp_app'
+// before reusing it. If db is already a pgx.Tx, fn is executed directly.
 // If db is or wraps *pgxpool.Pool, it opens a transaction via WithinTx.
 // Otherwise, it returns an explicit error to prevent unguarded non-transactional execution.
 func ExecuteInTx(ctx context.Context, db DBTX, fn func(tx pgx.Tx) error) error {
 	if existingTx, ok := TxFromContext(ctx); ok {
+		if err := checkNestedTxRole(ctx, dbRoleApp, "execute_in_tx"); err != nil {
+			return err
+		}
+		if err := verifyTxCurrentRole(ctx, existingTx, dbRoleApp, "execute_in_tx"); err != nil {
+			return err
+		}
 		return fn(existingTx)
 	}
 	if tx, ok := db.(pgx.Tx); ok {

@@ -335,3 +335,49 @@ func TestWithinRoleTx_FailClosedErrorsAndRoleMismatch(t *testing.T) {
 		}
 	})
 }
+
+func TestExecuteInTx_NestedRoleEnforcement(t *testing.T) {
+	t.Run("rejects nested worker role mismatch", func(t *testing.T) {
+		outerTx := &fakeRoleTx{queryRole: dbRoleWorker}
+		ctx := ContextWithTxRole(ContextWithTx(context.Background(), outerTx), dbRoleWorker)
+
+		called := false
+		err := ExecuteInTx(ctx, nil, func(pgx.Tx) error {
+			called = true
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "role mismatch") {
+			t.Fatalf("expected role mismatch error, got: %v", err)
+		}
+		if called {
+			t.Fatal("callback must not execute on role mismatch")
+		}
+	})
+
+	t.Run("rejects nested tx missing role metadata", func(t *testing.T) {
+		outerTx := &fakeRoleTx{queryRole: dbRoleApp}
+		ctx := ContextWithTx(context.Background(), outerTx)
+
+		err := ExecuteInTx(ctx, nil, func(pgx.Tx) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "missing role metadata") {
+			t.Fatalf("expected missing role metadata error, got: %v", err)
+		}
+	})
+
+	t.Run("reuses outer tx when role metadata and current_user are pgapp_app", func(t *testing.T) {
+		outerTx := &fakeRoleTx{queryRole: dbRoleApp}
+		ctx := ContextWithTxRole(ContextWithTx(context.Background(), outerTx), dbRoleApp)
+
+		called := false
+		err := ExecuteInTx(ctx, nil, func(tx pgx.Tx) error {
+			called = true
+			if tx != outerTx {
+				t.Fatal("expected outer tx reuse")
+			}
+			return nil
+		})
+		if err != nil || !called {
+			t.Fatalf("expected reuse success, got called=%v err=%v", called, err)
+		}
+	})
+}
