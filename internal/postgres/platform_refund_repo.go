@@ -61,6 +61,78 @@ func setStrictPropertyScopeTx(ctx context.Context, tx pgx.Tx, propertyID uuid.UU
 	}, "platform_refund_property")
 }
 
+// WithinRefundRecoveryTx runs a single atomic PostgreSQL transaction across explicit,
+// verified role-scoped phases on one physical connection and commit boundary:
+//  1. lockCmdFn runs as pgapp_platform_ops to lock/validate payment_commands and return authoritative propertyID.
+//  2. refundFn runs as pgapp_app strictly scoped to propertyID to validate/update gateway_refunds.
+//  3. updateCmdFn runs as pgapp_platform_ops to perform the fenced UPDATE on payment_commands.
+//  4. auditFn runs as pgapp_app strictly scoped to propertyID to insert the immutable recovery audit row.
+//
+// All five transaction-local GUCs are reset and current_user is verified at every transition.
+// Any error in any phase rolls back the entire transaction.
+func WithinRefundRecoveryTx(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	lockCmdFn func(tx pgx.Tx) (uuid.UUID, error),
+	refundFn func(tx pgx.Tx) error,
+	updateCmdFn func(tx pgx.Tx) error,
+	auditFn func(tx pgx.Tx) error,
+) error {
+	if pool == nil {
+		return errors.New("platform refund repo: database pool is not configured")
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("platform refund repo: begin recovery tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = tx.Rollback(rbCtx)
+		}
+	}()
+
+	if err := setPlatformOpsCommandScopeTx(ctx, tx); err != nil {
+		return err
+	}
+	propID, err := lockCmdFn(tx)
+	if err != nil {
+		return err
+	}
+	if propID == uuid.Nil {
+		return errors.New("platform refund repo: authoritative property_id from locked command must not be nil")
+	}
+
+	if err := setStrictPropertyScopeTx(ctx, tx, propID); err != nil {
+		return err
+	}
+	if err := refundFn(tx); err != nil {
+		return err
+	}
+
+	if err := setPlatformOpsCommandScopeTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := updateCmdFn(tx); err != nil {
+		return err
+	}
+
+	if err := setStrictPropertyScopeTx(ctx, tx, propID); err != nil {
+		return err
+	}
+	if err := auditFn(tx); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("platform refund repo: commit recovery tx: %w", err)
+	}
+	committed = true
+	return nil
+}
+
 func extractRefundIDsFromCommand(cmd *domain.PaymentCommand) (refundID uuid.UUID, paymentID uuid.UUID) {
 	refundID = cmd.SourceID
 	if len(cmd.Payload) > 0 {
@@ -155,11 +227,7 @@ func (r *PlatformRefundRepo) ListRefundDeadLetters(ctx context.Context, filter d
 		total int
 	)
 
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
-		if err := setPlatformOpsCommandScopeTx(ctx, tx); err != nil {
-			return err
-		}
-
+	err := WithinPlatformOpsTx(ctx, r.pool, func(tx pgx.Tx) error {
 		where := []string{"command_type = $1"}
 		args := []any{domain.PaymentCommandRefundDispatch}
 		argIdx := 2
@@ -239,10 +307,7 @@ func (r *PlatformRefundRepo) ListRefundDeadLetters(ctx context.Context, filter d
 			continue
 		}
 
-		if err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
-			if err := setStrictPropertyScopeTx(ctx, tx, propID); err != nil {
-				return err
-			}
+		if err := WithinPropertyTx(ctx, r.pool, propID, func(tx pgx.Tx) error {
 			rows, err := tx.Query(ctx, `
 				SELECT `+refundCols+`
 				FROM gateway_refunds
@@ -298,28 +363,29 @@ func (r *PlatformRefundRepo) GetRefundDeadLetter(ctx context.Context, commandID 
 		return nil, errors.New("platform refund repo: database pool is not configured")
 	}
 
-	var detail domain.PlatformRefundDeadLetterDetail
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
-		if err := setPlatformOpsCommandScopeTx(ctx, tx); err != nil {
-			return err
-		}
-		cmd, err := scanPaymentCommandRow(tx.QueryRow(ctx, `
+	var cmd *domain.PaymentCommand
+	err := WithinPlatformOpsTx(ctx, r.pool, func(tx pgx.Tx) error {
+		var loadErr error
+		cmd, loadErr = scanPaymentCommandRow(tx.QueryRow(ctx, `
 			SELECT `+paymentCommandSelectCols+`
 			FROM payment_commands
 			WHERE id = $1 AND command_type = $2`,
 			commandID, domain.PaymentCommandRefundDispatch,
 		))
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
+		if loadErr != nil {
+			if errors.Is(loadErr, pgx.ErrNoRows) {
 				return domain.ErrPaymentCommandNotFound
 			}
-			return fmt.Errorf("platform refund repo: load command %d: %w", commandID, err)
+			return fmt.Errorf("platform refund repo: load command %d: %w", commandID, loadErr)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
 
-		if err := setStrictPropertyScopeTx(ctx, tx, cmd.PropertyID); err != nil {
-			return err
-		}
-
+	var detail domain.PlatformRefundDeadLetterDetail
+	err = WithinPropertyTx(ctx, r.pool, cmd.PropertyID, func(tx pgx.Tx) error {
 		refundID, _ := extractRefundIDsFromCommand(cmd)
 		payRepo := NewPaymentRepo(tx)
 
@@ -379,31 +445,32 @@ func (r *PlatformRefundRepo) LoadRefundRecoveryContext(ctx context.Context, comm
 		return nil, errors.New("platform refund repo: database pool is not configured")
 	}
 
-	var out domain.PlatformRefundRecoveryContext
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
-		if err := setPlatformOpsCommandScopeTx(ctx, tx); err != nil {
-			return err
-		}
-		cmd, err := scanPaymentCommandRow(tx.QueryRow(ctx, `
+	var cmd *domain.PaymentCommand
+	err := WithinPlatformOpsTx(ctx, r.pool, func(tx pgx.Tx) error {
+		var loadErr error
+		cmd, loadErr = scanPaymentCommandRow(tx.QueryRow(ctx, `
 			SELECT `+paymentCommandSelectCols+`
 			FROM payment_commands
 			WHERE id = $1 AND command_type = $2`,
 			commandID, domain.PaymentCommandRefundDispatch,
 		))
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
+		if loadErr != nil {
+			if errors.Is(loadErr, pgx.ErrNoRows) {
 				return domain.ErrPaymentCommandNotFound
 			}
-			return fmt.Errorf("platform refund repo: load command %d: %w", commandID, err)
+			return fmt.Errorf("platform refund repo: load command %d: %w", commandID, loadErr)
 		}
 		if cmd.Status != domain.PaymentCommandStatusDeadLetter {
 			return domain.ErrPaymentCommandNotDeadLetter
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
 
-		if err := setStrictPropertyScopeTx(ctx, tx, cmd.PropertyID); err != nil {
-			return err
-		}
-
+	var out domain.PlatformRefundRecoveryContext
+	err = WithinPropertyTx(ctx, r.pool, cmd.PropertyID, func(tx pgx.Tx) error {
 		refundID, _ := extractRefundIDsFromCommand(cmd)
 		payRepo := NewPaymentRepo(tx)
 		rf, err := payRepo.GetRefundByID(ctx, refundID)
@@ -453,171 +520,181 @@ func (r *PlatformRefundRepo) ApplyRefundReconcile(ctx context.Context, params do
 		return nil, errors.New("platform refund repo: database pool is not configured")
 	}
 
-	var result domain.PlatformRefundRecoveryResult
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
-		if err := setPlatformOpsCommandScopeTx(ctx, tx); err != nil {
-			return err
-		}
-
-		cmd, err := scanPaymentCommandRow(tx.QueryRow(ctx, `
-			SELECT `+paymentCommandSelectCols+`
-			FROM payment_commands
-			WHERE id = $1 AND command_type = $2
-			FOR UPDATE`,
-			params.CommandID, domain.PaymentCommandRefundDispatch,
-		))
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return domain.ErrPaymentCommandNotFound
+	var (
+		cmd              *domain.PaymentCommand
+		rf               *domain.GatewayRefund
+		prevCmdStatus    string
+		prevRefundStatus string
+		prevFence        int64
+		newCmdStatus     domain.PaymentCommandStatus
+		orderID          string
+		result           domain.PlatformRefundRecoveryResult
+	)
+	err := WithinRefundRecoveryTx(
+		ctx,
+		r.pool,
+		func(tx pgx.Tx) (uuid.UUID, error) {
+			var lockErr error
+			cmd, lockErr = scanPaymentCommandRow(tx.QueryRow(ctx, `
+				SELECT `+paymentCommandSelectCols+`
+				FROM payment_commands
+				WHERE id = $1 AND command_type = $2
+				FOR UPDATE`,
+				params.CommandID, domain.PaymentCommandRefundDispatch,
+			))
+			if lockErr != nil {
+				if errors.Is(lockErr, pgx.ErrNoRows) {
+					return uuid.Nil, domain.ErrPaymentCommandNotFound
+				}
+				return uuid.Nil, fmt.Errorf("platform refund repo: lock command %d: %w", params.CommandID, lockErr)
 			}
-			return fmt.Errorf("platform refund repo: lock command %d: %w", params.CommandID, err)
-		}
-		if cmd.Status != domain.PaymentCommandStatusDeadLetter {
-			return domain.ErrPaymentCommandNotDeadLetter
-		}
-		if params.ExpectedFenceToken != nil && cmd.FenceToken != *params.ExpectedFenceToken {
-			return domain.ErrPlatformRefundFenceMismatch
-		}
+			if cmd.Status != domain.PaymentCommandStatusDeadLetter {
+				return uuid.Nil, domain.ErrPaymentCommandNotDeadLetter
+			}
+			if params.ExpectedFenceToken != nil && cmd.FenceToken != *params.ExpectedFenceToken {
+				return uuid.Nil, domain.ErrPlatformRefundFenceMismatch
+			}
+			prevCmdStatus = string(cmd.Status)
+			prevFence = cmd.FenceToken
+			return cmd.PropertyID, nil
+		},
+		func(tx pgx.Tx) error {
+			refundID, _ := extractRefundIDsFromCommand(cmd)
+			payRepo := NewPaymentRepo(tx)
+			var rfErr error
+			rf, rfErr = payRepo.GetRefundByID(ctx, refundID)
+			if rfErr != nil {
+				return fmt.Errorf("platform refund repo: load refund %s for reconcile: %w", refundID, rfErr)
+			}
+			if rf.PropertyID != cmd.PropertyID {
+				return fmt.Errorf("platform refund repo: refund %s property mismatch", rf.ID)
+			}
+			prevRefundStatus = rf.Status
 
-		if err := setStrictPropertyScopeTx(ctx, tx, cmd.PropertyID); err != nil {
-			return err
-		}
-
-		refundID, _ := extractRefundIDsFromCommand(cmd)
-		payRepo := NewPaymentRepo(tx)
-		rf, err := payRepo.GetRefundByID(ctx, refundID)
-		if err != nil {
-			return fmt.Errorf("platform refund repo: load refund %s for reconcile: %w", refundID, err)
-		}
-		if rf.PropertyID != cmd.PropertyID {
-			return fmt.Errorf("platform refund repo: refund %s property mismatch", rf.ID)
-		}
-
-		prevCmdStatus := string(cmd.Status)
-		prevRefundStatus := rf.Status
-		prevFence := cmd.FenceToken
-
-		needRefundTransition := params.TargetRefundStatus != "" && params.TargetRefundStatus != rf.Status
-		if params.ProviderCFRefundID != nil && strings.TrimSpace(*params.ProviderCFRefundID) != "" {
-			cfID := strings.TrimSpace(*params.ProviderCFRefundID)
-			if rf.CFRefundID == nil || strings.TrimSpace(*rf.CFRefundID) == "" {
-				rf.CFRefundID = &cfID
-				rf.ProviderRefundID = &cfID
-				if params.TargetRefundStatus != "" {
-					needRefundTransition = true
+			needRefundTransition := params.TargetRefundStatus != "" && params.TargetRefundStatus != rf.Status
+			if params.ProviderCFRefundID != nil && strings.TrimSpace(*params.ProviderCFRefundID) != "" {
+				cfID := strings.TrimSpace(*params.ProviderCFRefundID)
+				if rf.CFRefundID == nil || strings.TrimSpace(*rf.CFRefundID) == "" {
+					rf.CFRefundID = &cfID
+					rf.ProviderRefundID = &cfID
+					if params.TargetRefundStatus != "" {
+						needRefundTransition = true
+					}
 				}
 			}
-		}
 
-		if needRefundTransition {
-			if err := payRepo.ReconcileRefundTransition(ctx, rf, params.TargetRefundStatus); err != nil {
-				return fmt.Errorf("platform refund repo: reconcile refund transition: %w", err)
+			if needRefundTransition {
+				if err := payRepo.ReconcileRefundTransition(ctx, rf, params.TargetRefundStatus); err != nil {
+					return fmt.Errorf("platform refund repo: reconcile refund transition: %w", err)
+				}
 			}
-		}
-
-		var (
-			newCmdStatus     domain.PaymentCommandStatus
-			newFence         int64
-			processedAt      *time.Time
-			lastReconciledAt *time.Time
-		)
-		if params.CompleteCommand {
-			newCmdStatus = domain.PaymentCommandStatusCompleted
-			err = tx.QueryRow(ctx, `
-				UPDATE payment_commands
-				SET status = 'completed',
-				    processed_at = NOW(),
-				    locked_until = NULL,
-				    fence_token = fence_token + 1,
-				    last_reconciled_at = NOW(),
-				    last_reconciled_by = $2,
-				    last_reconcile_outcome = $3,
-				    last_provider_status = $4
-				WHERE id = $1
-				  AND command_type = $5
-				  AND status = 'dead_letter'
-				  AND fence_token = $6
-				RETURNING fence_token, processed_at, last_reconciled_at`,
-				cmd.ID, params.ActorID, params.Outcome, params.ProviderStatus,
-				domain.PaymentCommandRefundDispatch, prevFence,
-			).Scan(&newFence, &processedAt, &lastReconciledAt)
-		} else {
-			newCmdStatus = domain.PaymentCommandStatusDeadLetter
-			err = tx.QueryRow(ctx, `
-				UPDATE payment_commands
-				SET fence_token = fence_token + 1,
-				    last_reconciled_at = NOW(),
-				    last_reconciled_by = $2,
-				    last_reconcile_outcome = $3,
-				    last_provider_status = $4
-				WHERE id = $1
-				  AND command_type = $5
-				  AND status = 'dead_letter'
-				  AND fence_token = $6
-				RETURNING fence_token, last_reconciled_at`,
-				cmd.ID, params.ActorID, params.Outcome, params.ProviderStatus,
-				domain.PaymentCommandRefundDispatch, prevFence,
-			).Scan(&newFence, &lastReconciledAt)
-		}
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return domain.ErrPlatformRefundFenceMismatch
+			orderID = extractOrderIDFromRawPayload(rf.RawPayload)
+			if orderID == "" {
+				if resolved, oErr := payRepo.GetPaymentOrderID(ctx, rf.PaymentID); oErr == nil {
+					orderID = resolved
+				}
 			}
-			return fmt.Errorf("platform refund repo: update reconciled command %d: %w", cmd.ID, err)
-		}
-
-		cmd.Status = newCmdStatus
-		cmd.FenceToken = newFence
-		cmd.ProcessedAt = processedAt
-		cmd.LastReconciledAt = lastReconciledAt
-		cmd.LastReconciledBy = &params.ActorID
-		outcomeCopy := params.Outcome
-		cmd.LastReconcileOutcome = &outcomeCopy
-		cmd.LastProviderStatus = params.ProviderStatus
-
-		xIdemKey := params.XIdempotencyKey
-		if xIdemKey == "" {
-			xIdemKey = domain.CashfreeRefundIdempotencyKey(rf.ID)
-		}
-		auditEntry, err := r.insertAuditEntryTx(ctx, tx, &domain.PlatformRefundRecoveryAuditEntry{
-			CommandID:             cmd.ID,
-			PropertyID:            cmd.PropertyID,
-			RefundID:              rf.ID,
-			ActorID:               params.ActorID,
-			Action:                "reconcile",
-			Outcome:               params.Outcome,
-			Reason:                params.Reason,
-			PreviousCommandStatus: prevCmdStatus,
-			NewCommandStatus:      string(newCmdStatus),
-			PreviousRefundStatus:  prevRefundStatus,
-			NewRefundStatus:       rf.Status,
-			PreviousFenceToken:    prevFence,
-			NewFenceToken:         newFence,
-			ProviderStatus:        params.ProviderStatus,
-			CFRefundID:            rf.CFRefundID,
-			RefundReference:       rf.RefundReference,
-			XIdempotencyKey:       &xIdemKey,
-			EvidencePayload:       params.EvidencePayload,
-		})
-		if err != nil {
-			return err
-		}
-
-		orderID := extractOrderIDFromRawPayload(rf.RawPayload)
-		if orderID == "" {
-			if resolved, oErr := payRepo.GetPaymentOrderID(ctx, rf.PaymentID); oErr == nil {
-				orderID = resolved
+			return nil
+		},
+		func(tx pgx.Tx) error {
+			var (
+				newFence         int64
+				processedAt      *time.Time
+				lastReconciledAt *time.Time
+				updErr           error
+			)
+			if params.CompleteCommand {
+				newCmdStatus = domain.PaymentCommandStatusCompleted
+				updErr = tx.QueryRow(ctx, `
+					UPDATE payment_commands
+					SET status = 'completed',
+					    processed_at = NOW(),
+					    locked_until = NULL,
+					    fence_token = fence_token + 1,
+					    last_reconciled_at = NOW(),
+					    last_reconciled_by = $2,
+					    last_reconcile_outcome = $3,
+					    last_provider_status = $4
+					WHERE id = $1
+					  AND command_type = $5
+					  AND status = 'dead_letter'
+					  AND fence_token = $6
+					RETURNING fence_token, processed_at, last_reconciled_at`,
+					cmd.ID, params.ActorID, params.Outcome, params.ProviderStatus,
+					domain.PaymentCommandRefundDispatch, prevFence,
+				).Scan(&newFence, &processedAt, &lastReconciledAt)
+			} else {
+				newCmdStatus = domain.PaymentCommandStatusDeadLetter
+				updErr = tx.QueryRow(ctx, `
+					UPDATE payment_commands
+					SET fence_token = fence_token + 1,
+					    last_reconciled_at = NOW(),
+					    last_reconciled_by = $2,
+					    last_reconcile_outcome = $3,
+					    last_provider_status = $4
+					WHERE id = $1
+					  AND command_type = $5
+					  AND status = 'dead_letter'
+					  AND fence_token = $6
+					RETURNING fence_token, last_reconciled_at`,
+					cmd.ID, params.ActorID, params.Outcome, params.ProviderStatus,
+					domain.PaymentCommandRefundDispatch, prevFence,
+				).Scan(&newFence, &lastReconciledAt)
 			}
-		}
+			if updErr != nil {
+				if errors.Is(updErr, pgx.ErrNoRows) {
+					return domain.ErrPlatformRefundFenceMismatch
+				}
+				return fmt.Errorf("platform refund repo: update reconciled command %d: %w", cmd.ID, updErr)
+			}
 
-		result = domain.PlatformRefundRecoveryResult{
-			Inconclusive: params.Outcome == "inconclusive_404",
-			Outcome:      params.Outcome,
-			Item:         buildDeadLetterItem(cmd, rf, orderID),
-			AuditEntry:   auditEntry,
-		}
-		return nil
-	})
+			cmd.Status = newCmdStatus
+			cmd.FenceToken = newFence
+			cmd.ProcessedAt = processedAt
+			cmd.LastReconciledAt = lastReconciledAt
+			cmd.LastReconciledBy = &params.ActorID
+			outcomeCopy := params.Outcome
+			cmd.LastReconcileOutcome = &outcomeCopy
+			cmd.LastProviderStatus = params.ProviderStatus
+			return nil
+		},
+		func(tx pgx.Tx) error {
+			xIdemKey := params.XIdempotencyKey
+			if xIdemKey == "" {
+				xIdemKey = domain.CashfreeRefundIdempotencyKey(rf.ID)
+			}
+			auditEntry, err := r.insertAuditEntryTx(ctx, tx, &domain.PlatformRefundRecoveryAuditEntry{
+				CommandID:             cmd.ID,
+				PropertyID:            cmd.PropertyID,
+				RefundID:              rf.ID,
+				ActorID:               params.ActorID,
+				Action:                "reconcile",
+				Outcome:               params.Outcome,
+				Reason:                params.Reason,
+				PreviousCommandStatus: prevCmdStatus,
+				NewCommandStatus:      string(newCmdStatus),
+				PreviousRefundStatus:  prevRefundStatus,
+				NewRefundStatus:       rf.Status,
+				PreviousFenceToken:    prevFence,
+				NewFenceToken:         cmd.FenceToken,
+				ProviderStatus:        params.ProviderStatus,
+				CFRefundID:            rf.CFRefundID,
+				RefundReference:       rf.RefundReference,
+				XIdempotencyKey:       &xIdemKey,
+				EvidencePayload:       params.EvidencePayload,
+			})
+			if err != nil {
+				return err
+			}
+			result = domain.PlatformRefundRecoveryResult{
+				Inconclusive: params.Outcome == "inconclusive_404",
+				Outcome:      params.Outcome,
+				Item:         buildDeadLetterItem(cmd, rf, orderID),
+				AuditEntry:   auditEntry,
+			}
+			return nil
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -637,149 +714,158 @@ func (r *PlatformRefundRepo) ApplyRefundRequeue(ctx context.Context, params doma
 		extraAttempts = 5
 	}
 
-	var result domain.PlatformRefundRecoveryResult
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
-		if err := setPlatformOpsCommandScopeTx(ctx, tx); err != nil {
-			return err
-		}
-
-		cmd, err := scanPaymentCommandRow(tx.QueryRow(ctx, `
-			SELECT `+paymentCommandSelectCols+`
-			FROM payment_commands
-			WHERE id = $1 AND command_type = $2
-			FOR UPDATE`,
-			params.CommandID, domain.PaymentCommandRefundDispatch,
-		))
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return domain.ErrPaymentCommandNotFound
+	var (
+		cmd           *domain.PaymentCommand
+		rf            *domain.GatewayRefund
+		prevCmdStatus string
+		prevFence     int64
+		orderID       string
+		result        domain.PlatformRefundRecoveryResult
+	)
+	err := WithinRefundRecoveryTx(
+		ctx,
+		r.pool,
+		func(tx pgx.Tx) (uuid.UUID, error) {
+			var lockErr error
+			cmd, lockErr = scanPaymentCommandRow(tx.QueryRow(ctx, `
+				SELECT `+paymentCommandSelectCols+`
+				FROM payment_commands
+				WHERE id = $1 AND command_type = $2
+				FOR UPDATE`,
+				params.CommandID, domain.PaymentCommandRefundDispatch,
+			))
+			if lockErr != nil {
+				if errors.Is(lockErr, pgx.ErrNoRows) {
+					return uuid.Nil, domain.ErrPaymentCommandNotFound
+				}
+				return uuid.Nil, fmt.Errorf("platform refund repo: lock command %d for requeue: %w", params.CommandID, lockErr)
 			}
-			return fmt.Errorf("platform refund repo: lock command %d for requeue: %w", params.CommandID, err)
-		}
-		if cmd.Status != domain.PaymentCommandStatusDeadLetter {
-			return domain.ErrPaymentCommandNotDeadLetter
-		}
-		if params.ExpectedFenceToken != nil && cmd.FenceToken != *params.ExpectedFenceToken {
-			return domain.ErrPlatformRefundFenceMismatch
-		}
-
-		if err := setStrictPropertyScopeTx(ctx, tx, cmd.PropertyID); err != nil {
-			return err
-		}
-
-		refundID, _ := extractRefundIDsFromCommand(cmd)
-		payRepo := NewPaymentRepo(tx)
-		rf, err := payRepo.GetRefundByID(ctx, refundID)
-		if err != nil {
-			return fmt.Errorf("platform refund repo: load refund %s for requeue: %w", refundID, err)
-		}
-		if rf.PropertyID != cmd.PropertyID {
-			return fmt.Errorf("platform refund repo: refund %s property mismatch", rf.ID)
-		}
-
-		if domain.NormalizeRefundStatus(rf.Status) != domain.RefundStatusInitiated ||
-			(rf.CFRefundID != nil && strings.TrimSpace(*rf.CFRefundID) != "") ||
-			(rf.ProviderRefundID != nil && strings.TrimSpace(*rf.ProviderRefundID) != "") {
-			return domain.ErrPlatformRefundInvalidStateForRequeue
-		}
-
-		prevCmdStatus := string(cmd.Status)
-		prevFence := cmd.FenceToken
-		var (
-			newFence       int64
-			newMaxAttempts int
-			newRequeueCnt  int
-			lastRequeuedAt *time.Time
-		)
-		err = tx.QueryRow(ctx, `
-			UPDATE payment_commands
-			SET status = 'pending',
-			    next_retry_at = NOW(),
-			    locked_until = NULL,
-			    failed_at = NULL,
-			    last_error = NULL,
-			    max_attempts = GREATEST(max_attempts, attempt_count + $2),
-			    fence_token = fence_token + 1,
-			    requeue_count = requeue_count + 1,
-			    last_requeued_at = NOW(),
-			    last_requeued_by = $3,
-			    last_requeue_reason = $4
-			WHERE id = $1
-			  AND command_type = $5
-			  AND status = 'dead_letter'
-			  AND fence_token = $6
-			  AND requeue_count = 0
-			RETURNING fence_token, max_attempts, requeue_count, last_requeued_at`,
-			cmd.ID, extraAttempts, params.ActorID, params.Reason,
-			domain.PaymentCommandRefundDispatch, prevFence,
-		).Scan(&newFence, &newMaxAttempts, &newRequeueCnt, &lastRequeuedAt)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return domain.ErrPlatformRefundFenceMismatch
+			if cmd.Status != domain.PaymentCommandStatusDeadLetter {
+				return uuid.Nil, domain.ErrPaymentCommandNotDeadLetter
 			}
-			return fmt.Errorf("platform refund repo: update requeued command %d: %w", cmd.ID, err)
-		}
-
-		cmd.Status = domain.PaymentCommandStatusPending
-		cmd.FenceToken = newFence
-		cmd.MaxAttempts = newMaxAttempts
-		cmd.RequeueCount = newRequeueCnt
-		cmd.LastRequeuedAt = lastRequeuedAt
-		cmd.LastRequeuedBy = &params.ActorID
-		reasonCopy := params.Reason
-		cmd.LastRequeueReason = &reasonCopy
-		cmd.FailedAt = nil
-		cmd.LastError = nil
-
-		xIdemKey := params.XIdempotencyKey
-		if xIdemKey == "" {
-			xIdemKey = domain.CashfreeRefundIdempotencyKey(rf.ID)
-		}
-		var provStatusPtr *string
-		if params.ProviderStatus != "" {
-			ps := params.ProviderStatus
-			provStatusPtr = &ps
-		}
-
-		auditEntry, err := r.insertAuditEntryTx(ctx, tx, &domain.PlatformRefundRecoveryAuditEntry{
-			CommandID:             cmd.ID,
-			PropertyID:            cmd.PropertyID,
-			RefundID:              rf.ID,
-			ActorID:               params.ActorID,
-			Action:                "requeue",
-			Outcome:               "requeued",
-			Reason:                params.Reason,
-			PreviousCommandStatus: prevCmdStatus,
-			NewCommandStatus:      string(domain.PaymentCommandStatusPending),
-			PreviousRefundStatus:  rf.Status,
-			NewRefundStatus:       rf.Status,
-			PreviousFenceToken:    prevFence,
-			NewFenceToken:         newFence,
-			ProviderStatus:        provStatusPtr,
-			CFRefundID:            rf.CFRefundID,
-			RefundReference:       rf.RefundReference,
-			XIdempotencyKey:       &xIdemKey,
-			EvidencePayload:       params.EvidencePayload,
-		})
-		if err != nil {
-			return err
-		}
-
-		orderID := extractOrderIDFromRawPayload(rf.RawPayload)
-		if orderID == "" {
-			if resolved, oErr := payRepo.GetPaymentOrderID(ctx, rf.PaymentID); oErr == nil {
-				orderID = resolved
+			if params.ExpectedFenceToken != nil && cmd.FenceToken != *params.ExpectedFenceToken {
+				return uuid.Nil, domain.ErrPlatformRefundFenceMismatch
 			}
-		}
+			prevCmdStatus = string(cmd.Status)
+			prevFence = cmd.FenceToken
+			return cmd.PropertyID, nil
+		},
+		func(tx pgx.Tx) error {
+			refundID, _ := extractRefundIDsFromCommand(cmd)
+			payRepo := NewPaymentRepo(tx)
+			var rfErr error
+			rf, rfErr = payRepo.GetRefundByID(ctx, refundID)
+			if rfErr != nil {
+				return fmt.Errorf("platform refund repo: load refund %s for requeue: %w", refundID, rfErr)
+			}
+			if rf.PropertyID != cmd.PropertyID {
+				return fmt.Errorf("platform refund repo: refund %s property mismatch", rf.ID)
+			}
 
-		result = domain.PlatformRefundRecoveryResult{
-			Inconclusive: false,
-			Outcome:      "requeued",
-			Item:         buildDeadLetterItem(cmd, rf, orderID),
-			AuditEntry:   auditEntry,
-		}
-		return nil
-	})
+			if domain.NormalizeRefundStatus(rf.Status) != domain.RefundStatusInitiated ||
+				(rf.CFRefundID != nil && strings.TrimSpace(*rf.CFRefundID) != "") ||
+				(rf.ProviderRefundID != nil && strings.TrimSpace(*rf.ProviderRefundID) != "") {
+				return domain.ErrPlatformRefundInvalidStateForRequeue
+			}
+			orderID = extractOrderIDFromRawPayload(rf.RawPayload)
+			if orderID == "" {
+				if resolved, oErr := payRepo.GetPaymentOrderID(ctx, rf.PaymentID); oErr == nil {
+					orderID = resolved
+				}
+			}
+			return nil
+		},
+		func(tx pgx.Tx) error {
+			var (
+				newFence       int64
+				newMaxAttempts int
+				newRequeueCnt  int
+				lastRequeuedAt *time.Time
+			)
+			updErr := tx.QueryRow(ctx, `
+				UPDATE payment_commands
+				SET status = 'pending',
+				    next_retry_at = NOW(),
+				    locked_until = NULL,
+				    failed_at = NULL,
+				    last_error = NULL,
+				    max_attempts = GREATEST(max_attempts, attempt_count + $2),
+				    fence_token = fence_token + 1,
+				    requeue_count = requeue_count + 1,
+				    last_requeued_at = NOW(),
+				    last_requeued_by = $3,
+				    last_requeue_reason = $4
+				WHERE id = $1
+				  AND command_type = $5
+				  AND status = 'dead_letter'
+				  AND fence_token = $6
+				  AND requeue_count = 0
+				RETURNING fence_token, max_attempts, requeue_count, last_requeued_at`,
+				cmd.ID, extraAttempts, params.ActorID, params.Reason,
+				domain.PaymentCommandRefundDispatch, prevFence,
+			).Scan(&newFence, &newMaxAttempts, &newRequeueCnt, &lastRequeuedAt)
+			if updErr != nil {
+				if errors.Is(updErr, pgx.ErrNoRows) {
+					return domain.ErrPlatformRefundFenceMismatch
+				}
+				return fmt.Errorf("platform refund repo: update requeued command %d: %w", cmd.ID, updErr)
+			}
+
+			cmd.Status = domain.PaymentCommandStatusPending
+			cmd.FenceToken = newFence
+			cmd.MaxAttempts = newMaxAttempts
+			cmd.RequeueCount = newRequeueCnt
+			cmd.LastRequeuedAt = lastRequeuedAt
+			cmd.LastRequeuedBy = &params.ActorID
+			reasonCopy := params.Reason
+			cmd.LastRequeueReason = &reasonCopy
+			cmd.FailedAt = nil
+			cmd.LastError = nil
+			return nil
+		},
+		func(tx pgx.Tx) error {
+			xIdemKey := params.XIdempotencyKey
+			if xIdemKey == "" {
+				xIdemKey = domain.CashfreeRefundIdempotencyKey(rf.ID)
+			}
+			var provStatusPtr *string
+			if params.ProviderStatus != "" {
+				ps := params.ProviderStatus
+				provStatusPtr = &ps
+			}
+
+			auditEntry, err := r.insertAuditEntryTx(ctx, tx, &domain.PlatformRefundRecoveryAuditEntry{
+				CommandID:             cmd.ID,
+				PropertyID:            cmd.PropertyID,
+				RefundID:              rf.ID,
+				ActorID:               params.ActorID,
+				Action:                "requeue",
+				Outcome:               "requeued",
+				Reason:                params.Reason,
+				PreviousCommandStatus: prevCmdStatus,
+				NewCommandStatus:      string(domain.PaymentCommandStatusPending),
+				PreviousRefundStatus:  rf.Status,
+				NewRefundStatus:       rf.Status,
+				PreviousFenceToken:    prevFence,
+				NewFenceToken:         cmd.FenceToken,
+				ProviderStatus:        provStatusPtr,
+				CFRefundID:            rf.CFRefundID,
+				RefundReference:       rf.RefundReference,
+				XIdempotencyKey:       &xIdemKey,
+				EvidencePayload:       params.EvidencePayload,
+			})
+			if err != nil {
+				return err
+			}
+			result = domain.PlatformRefundRecoveryResult{
+				Inconclusive: false,
+				Outcome:      "requeued",
+				Item:         buildDeadLetterItem(cmd, rf, orderID),
+				AuditEntry:   auditEntry,
+			}
+			return nil
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -793,10 +879,7 @@ func (r *PlatformRefundRepo) RecordRejectedRecoveryAudit(ctx context.Context, pa
 	}
 
 	var entry *domain.PlatformRefundRecoveryAuditEntry
-	err := WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
-		if err := setStrictPropertyScopeTx(ctx, tx, params.PropertyID); err != nil {
-			return err
-		}
+	err := WithinPropertyTx(ctx, r.pool, params.PropertyID, func(tx pgx.Tx) error {
 		xIdemKey := params.XIdempotencyKey
 		if xIdemKey == "" && params.RefundID != uuid.Nil {
 			xIdemKey = domain.CashfreeRefundIdempotencyKey(params.RefundID)

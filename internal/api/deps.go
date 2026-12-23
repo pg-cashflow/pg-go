@@ -328,6 +328,13 @@ type GatewayPaymentRepo interface {
 	ListStaleNonTerminalRefunds(ctx context.Context, olderThan time.Time) ([]domain.GatewayRefund, error)
 }
 
+// WebhookIdempotencyStore coordinates atomic lease-backed webhook idempotency claims.
+type WebhookIdempotencyStore interface {
+	Claim(ctx context.Context, provider, idempotencyKey, payloadHash string, leaseDuration time.Duration) (postgres.WebhookClaimResult, error)
+	Complete(ctx context.Context, provider, idempotencyKey string, fenceToken uuid.UUID, responseStatus int) error
+	ReleaseFailed(ctx context.Context, provider, idempotencyKey string, fenceToken uuid.UUID, errMsg string) error
+}
+
 // UnmatchedReceiptStore manages unmatched and unapplied gateway receipts requiring owner resolution.
 type UnmatchedReceiptStore interface {
 	GetUnmatchedReceiptByID(ctx context.Context, id uuid.UUID) (*domain.UnmatchedGatewayReceipt, error)

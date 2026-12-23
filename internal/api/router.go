@@ -48,29 +48,30 @@ type Deps struct {
 	UserStore        UserStore
 	PreferencesStore PreferencesStore
 
-	Joins                JoinService
-	InviteResolver       InviteResolver
-	SlotInvites          SlotInviteService
-	Referrals            ReferralAdmissionService
-	Waitlist             WaitlistAdmissionService
-	OnboardingSettings   OnboardingSettingsStore
-	JoinIdempotency      JoinIdempotencyStore
-	ReportStore          ReportStore
-	IntentStore          IntentStore
-	WebhookIntentLookup  WebhookIntentLookup
-	WebhookDueLookup     WebhookDueLookup
-	IntentLifecycle      IntentLifecycle
+	Joins                  JoinService
+	InviteResolver         InviteResolver
+	SlotInvites            SlotInviteService
+	Referrals              ReferralAdmissionService
+	Waitlist               WaitlistAdmissionService
+	OnboardingSettings     OnboardingSettingsStore
+	JoinIdempotency        JoinIdempotencyStore
+	ReportStore            ReportStore
+	IntentStore            IntentStore
+	WebhookIntentLookup    WebhookIntentLookup
+	WebhookDueLookup       WebhookDueLookup
+	IntentLifecycle        IntentLifecycle
 	FeatureKYCDigiLocker   bool
 	FeatureMinorOnboarding bool
-	PaymentLookup        PaymentLookup
-	Collector            *collector.Service
-	CashfreeSecret       string
-	CashfreeSecrets      map[string]string
-	CashfreeEnv          string
-	CashfreeClient       CashfreeClient
-	BankVerifier         BankAccountVerifier
+	PaymentLookup          PaymentLookup
+	Collector              *collector.Service
+	CashfreeSecret         string
+	CashfreeSecrets        map[string]string
+	CashfreeEnv            string
+	CashfreeClient         CashfreeClient
+	BankVerifier           BankAccountVerifier
 
 	GatewayPaymentRepo              GatewayPaymentRepo
+	WebhookIdempotency              WebhookIdempotencyStore
 	OrderSettler                    payment.OrderGatewaySettler
 	UnmatchedReceipts               UnmatchedReceiptStore
 	PaymentIntentQuarantine         PaymentIntentQuarantineStore

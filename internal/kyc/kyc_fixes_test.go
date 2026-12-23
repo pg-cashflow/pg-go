@@ -95,7 +95,21 @@ func (r *durableFetchFakeRepo) SubmitManualReviewAndMarkFetchedTx(
 	r.verification.OCRData = &ocrData
 	r.fetchStatus = domain.DocFetchFetched
 	r.failureCode = ""
-	return r.verification, nil
+	cp := *r.verification
+	return &cp, nil
+}
+
+func (r *durableFetchFakeRepo) GetVerificationByVendorRefID(_ context.Context, vendorRefID string) (*domain.KYCVerification, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.getByVendorRefErr != nil {
+		return nil, r.getByVendorRefErr
+	}
+	if r.verification == nil || r.verification.VendorReferenceID != vendorRefID {
+		return nil, domain.ErrVerificationNotFound
+	}
+	cp := *r.verification
+	return &cp, nil
 }
 
 func newDurableFetchFakeRepo(v *domain.KYCVerification) *durableFetchFakeRepo {
@@ -143,10 +157,10 @@ func (r *durableFetchFakeRepo) state() (domain.DigiLockerDocFetchStatus, string,
 // KYC-01: Missing consent, non-Aadhaar consent, and eaadhaar=N must issue ZERO document requests.
 func TestKYC01_ConsentAndEAadhaarGate_ZeroDocRequests(t *testing.T) {
 	tests := []struct {
-		name         string
-		status       *cashfree.DigiLockerStatusResult
-		wantStatus   domain.KYCStatus
-		wantReason   string
+		name       string
+		status     *cashfree.DigiLockerStatusResult
+		wantStatus domain.KYCStatus
+		wantReason string
 	}{
 		{
 			name: "missing document_consent",

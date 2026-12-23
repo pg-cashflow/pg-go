@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"testing"
 
@@ -111,5 +112,46 @@ func TestRespondClientErr(t *testing.T) {
 	}
 	if env.Error != "overpay not allowed" || env.Code != CodeFinanceOverpay {
 		t.Errorf("unexpected envelope content: %+v", env)
+	}
+}
+
+func TestAllCodes_MatchesErrorCodesJSONAndIncludesPushCodes(t *testing.T) {
+	raw, err := os.ReadFile("error-codes.json")
+	if err != nil {
+		t.Fatalf("read error-codes.json: %v", err)
+	}
+	var jsonCodes []string
+	if err := json.Unmarshal(raw, &jsonCodes); err != nil {
+		t.Fatalf("unmarshal error-codes.json: %v", err)
+	}
+
+	jsonSet := make(map[string]bool, len(jsonCodes))
+	for _, s := range jsonCodes {
+		if jsonSet[s] {
+			t.Errorf("duplicate code in error-codes.json: %q", s)
+		}
+		jsonSet[s] = true
+	}
+
+	goSet := make(map[string]bool, len(AllCodes))
+	for _, c := range AllCodes {
+		s := string(c)
+		goSet[s] = true
+		if !jsonSet[s] {
+			t.Errorf("code %q in AllCodes missing from error-codes.json", s)
+		}
+	}
+	for _, s := range jsonCodes {
+		if !goSet[s] {
+			t.Errorf("code %q in error-codes.json missing from AllCodes", s)
+		}
+	}
+	for _, required := range []string{"push.endpointInvalid", "push.endpointConflict"} {
+		if !goSet[required] {
+			t.Errorf("required code %q missing from AllCodes", required)
+		}
+		if !jsonSet[required] {
+			t.Errorf("required code %q missing from error-codes.json", required)
+		}
 	}
 }

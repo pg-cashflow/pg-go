@@ -24,7 +24,7 @@
 
 | Priority | ID | Item | Status | Owner | Unblock / Closure Condition |
 |---|---|---|---|---|---|
-| **P2 (New)** | `ERR-PARITY-01` | Cross-repo error-code drift: `push.endpointInvalid` & `push.endpointConflict` in `pg-react` (100) missing from `pg-go` (98) | **FAIL** | Backend / Frontend | Reconcile `pg-go/internal/apierr/error-codes.json` and `pg-react` so `npm run check:error-codes` exits `0`. |
+| **P2 (Fixed)** | `ERR-PARITY-01` | Cross-repo error-code drift: `push.endpointInvalid` & `push.endpointConflict` added to `pg-go/internal/apierr/codes.go`, `pg-go/internal/apierr/error-codes.json`, `pg-react/src/i18n/error-codes.json`, and mapped in `TenantPushSubscribe` (`400`/`409`). | **FIXED (Offline Verified)** | Backend / Frontend | `npm run check:error-codes` exits `0` (`100 codes match byte-for-byte`), `TestAllCodes_MatchesErrorCodesJSONAndIncludesPushCodes` PASS, `TestTenantPushSubscribe_MapsErrorCodes` PASS, `TestAPIContract_ErrorEnvelopeSchema` PASS. Pre-existing `en-IN.ts` drift on unrelated `kyc.*`/`slot.*`/`onboarding.*`/`auth.mfa*`/`payment.refund*` keys noted separately. |
 | **P1** | `PG17-2E` | Phase 2E live PostgreSQL 17 (`pg_test`) verification | **BLOCKED** | Backend / Infra | Provide isolated `TEST_DATABASE_URL` and run `scripts/verify-live-db.sh`. |
 | **P1** | `PG17-2F` | Phase 2F `DB-05` migration | **BLOCKED** | Backend | Complete `PG17-2E` first. |
 | **P1** | `C3-CF-01` | Cashfree Secure ID sandbox request/response fixtures | **OPEN** | Backend / Platform | Capture redacted fixtures per `CHUNK2_5_EXTERNAL_RUNBOOK.md` §2.1. |
@@ -39,7 +39,7 @@
 | **P2** | `C3-KMS` | `KYC_DOC_CRYPTO_KEY` rotation drill & backup decrypt | **OPEN** | Platform / Ops | Execute rotation drill & `scripts/restore-test.sh` with `age` key. |
 | **P2** | `POUT-01` | Merchant low-balance payout queuing configuration | **OPEN** | Ops / Finance | Confirm Payouts V2 queuing vs `REJECTED INSUFFICIENT_BALANCE` in sandbox. |
 | **P2** | `C5-RECON` | Chunk 5 provider/settlement reconciliation & M7 checklist | **OPEN** | Finance / Ops | Signed reconciliation tie-out + M7 env/maker-checker confirmation. |
-| **P2** | `CI-RACE-LINUX` | Hosted GitHub Actions Linux Go `-race ./...` + PG17 + 13 SHA-pinned workflows | **OPEN** | Platform / CI | Run `.github/workflows/ci.yml` on `ubuntu-latest` (after fixing `ERR-PARITY-01`). |
+| **P2** | `CI-RACE-LINUX` | Hosted GitHub Actions Linux Go `-race ./...` + PG17 + 13 SHA-pinned workflows | **OPEN** | Platform / CI | Run `.github/workflows/ci.yml` on `ubuntu-latest` (including `internal/app` bootstrap fixes). |
 | **Deferred** | `C3-MINOR-01` | DPDP Rule 10 guardian-consent controls | **DEFERRED (Launch-Safe)** | Product / Legal | Keep `FEATURE_MINOR_ONBOARDING=false` until implemented & legally approved. |
 | **Blocked** | `CI-RACE-WIN` | Windows `go test -race` (`cgo.exe: exit status 2`) | **BLOCKED (Toolchain)** | Toolchain | Use WSL Ubuntu / hosted Linux CI for `-race`. |
 | **Hold** | `DEPLOY` | Production deployment | **NOT EXECUTED** | Release Owner | Remain `NO-GO` until all P1/P2 gates pass. |
@@ -48,7 +48,7 @@
 
 ## 3. Recommended Closure Order
 
-1. **Fix `ERR-PARITY-01`** (`push.endpointInvalid`, `push.endpointConflict` parity) so `pg-react` / CI `frontend` gate goes green.
+1. **Bootstrap remediation (`internal/app/bootstrap.go`)** is code-level complete (offline `gofmt`, `go vet`, `go test`); keep overall bootstrap security verification open until `CI-RACE-LINUX` and `PG17-2E` pass.
 2. **Trigger hosted Linux CI** (`.github/workflows/ci.yml`) for full `go test -race ./...` + PG17 service container.
 3. **Provision isolated `TEST_DATABASE_URL`** to unblock `PG17-2E` and `PG17-2F` (`DB-05`).
 4. **Close Chunk 2 external checks** (`AUTH-01`/`05`, `AUTH-03`, `AUTH-06`, 3-role login journey).

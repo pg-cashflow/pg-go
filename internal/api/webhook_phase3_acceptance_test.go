@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
 func signTestHMAC(secret, message string) string {
@@ -644,11 +645,12 @@ func TestPhase3_PaymentGateway_AmountAndCurrencyMismatchQuarantine(t *testing.T)
 
 // TestPhase3_ConcurrentDuplicateStampedeWithIdempotencyHeader verifies that when multiple
 // concurrent deliveries with the identical x-idempotency-header arrive simultaneously,
-// exactly one execution registers the event and duplicate state mutation is prevented.
+// exactly one execution acquires the atomic claim and duplicate settlement is prevented.
 func TestPhase3_ConcurrentDuplicateStampedeWithIdempotencyHeader(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const secret = "whsec_stampede"
 	repo := newPhase3MockGatewayRepo()
+	idemp := newInMemoryWebhookIdempotency()
 	settler := &phase3MockOrderSettler{}
 
 	intent := &domain.PaymentIntent{
@@ -661,6 +663,7 @@ func TestPhase3_ConcurrentDuplicateStampedeWithIdempotencyHeader(t *testing.T) {
 	h := &Handlers{Deps: Deps{
 		CashfreeSecret:      secret,
 		GatewayPaymentRepo:  repo,
+		WebhookIdempotency:  idemp,
 		OrderSettler:        settler,
 		IntentStore:         &phase3MockIntentStore{intent: intent},
 		WebhookToleranceSec: 300,
@@ -675,7 +678,7 @@ func TestPhase3_ConcurrentDuplicateStampedeWithIdempotencyHeader(t *testing.T) {
 
 	const concurrency = 10
 	var wg sync.WaitGroup
-	var successCount int64
+	var okCount, deferredCount, otherCount int64
 
 	wg.Add(concurrency)
 	for i := 0; i < concurrency; i++ {
@@ -687,19 +690,248 @@ func TestPhase3_ConcurrentDuplicateStampedeWithIdempotencyHeader(t *testing.T) {
 			req.Header.Set("x-idempotency-header", idempHeader)
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, req)
-			if w.Code == http.StatusOK {
-				atomic.AddInt64(&successCount, 1)
+			switch w.Code {
+			case http.StatusOK:
+				atomic.AddInt64(&okCount, 1)
+			case http.StatusServiceUnavailable:
+				atomic.AddInt64(&deferredCount, 1)
+			default:
+				atomic.AddInt64(&otherCount, 1)
 			}
 		}()
 	}
 	wg.Wait()
 
-	if successCount != concurrency {
-		t.Fatalf("expected all %d requests to return 200 OK, got %d", concurrency, successCount)
+	if otherCount != 0 || okCount == 0 {
+		t.Fatalf("unexpected statuses: ok=%d deferred=%d other=%d", okCount, deferredCount, otherCount)
 	}
 	// Exactly 1 settlement call occurred
 	if settler.settleCalls != 1 {
 		t.Fatalf("expected exactly 1 settlement call under concurrent stampede, got %d", settler.settleCalls)
+	}
+}
+
+type memClaimRow struct {
+	hash           string
+	status         string
+	fence          uuid.UUID
+	leaseExpiresAt time.Time
+	responseStatus int
+	lastError      string
+}
+
+type inMemoryWebhookIdempotency struct {
+	mu   sync.Mutex
+	now  func() time.Time
+	rows map[string]*memClaimRow
+}
+
+func newInMemoryWebhookIdempotency() *inMemoryWebhookIdempotency {
+	return &inMemoryWebhookIdempotency{
+		now:  func() time.Time { return time.Now().UTC() },
+		rows: make(map[string]*memClaimRow),
+	}
+}
+
+func (m *inMemoryWebhookIdempotency) Claim(_ context.Context, provider, key, hash string, lease time.Duration) (postgres.WebhookClaimResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := provider + ":" + key
+	now := m.now()
+	row, ok := m.rows[k]
+	if !ok {
+		fence := uuid.New()
+		m.rows[k] = &memClaimRow{
+			hash:           hash,
+			status:         "processing",
+			fence:          fence,
+			leaseExpiresAt: now.Add(lease),
+		}
+		return postgres.WebhookClaimResult{State: postgres.WebhookClaimAcquired, FenceToken: fence, StoredHash: hash, IncomingHash: hash}, nil
+	}
+	if row.hash != hash {
+		return postgres.WebhookClaimResult{State: postgres.WebhookClaimConflict, StoredHash: row.hash, IncomingHash: hash}, nil
+	}
+	if row.status == "completed" {
+		code := row.responseStatus
+		if code <= 0 {
+			code = http.StatusOK
+		}
+		return postgres.WebhookClaimResult{State: postgres.WebhookClaimCompleted, StoredHash: row.hash, IncomingHash: hash, ResponseStatus: code}, nil
+	}
+	if row.status == "failed" || !row.leaseExpiresAt.After(now) {
+		fence := uuid.New()
+		row.status = "processing"
+		row.fence = fence
+		row.leaseExpiresAt = now.Add(lease)
+		row.lastError = ""
+		return postgres.WebhookClaimResult{State: postgres.WebhookClaimAcquired, FenceToken: fence, StoredHash: hash, IncomingHash: hash}, nil
+	}
+	return postgres.WebhookClaimResult{State: postgres.WebhookClaimInFlight, StoredHash: row.hash, IncomingHash: hash}, nil
+}
+
+func (m *inMemoryWebhookIdempotency) Complete(_ context.Context, provider, key string, fence uuid.UUID, status int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row, ok := m.rows[provider+":"+key]
+	if !ok || row.status != "processing" || row.fence != fence {
+		return postgres.ErrStaleWebhookClaim
+	}
+	row.status = "completed"
+	row.responseStatus = status
+	return nil
+}
+
+func (m *inMemoryWebhookIdempotency) ReleaseFailed(_ context.Context, provider, key string, fence uuid.UUID, errMsg string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row, ok := m.rows[provider+":"+key]
+	if !ok || row.status != "processing" || row.fence != fence {
+		return postgres.ErrStaleWebhookClaim
+	}
+	row.status = "failed"
+	row.lastError = errMsg
+	row.leaseExpiresAt = m.now()
+	return nil
+}
+
+func TestPhase3_WebhookIdempotency_100ConcurrentConflictRetryAndLeaseFencing(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const secret = "whsec_idemp_suite"
+	repo := newPhase3MockGatewayRepo()
+	idemp := newInMemoryWebhookIdempotency()
+	settler := &phase3MockOrderSettler{}
+
+	intent := &domain.PaymentIntent{
+		ID:              uuid.New(),
+		ProviderOrderID: "order_idemp_suite_1",
+		AmountPaise:     100000,
+		Status:          domain.IntentCreated,
+	}
+
+	h := &Handlers{Deps: Deps{
+		CashfreeSecret:      secret,
+		GatewayPaymentRepo:  repo,
+		WebhookIdempotency:  idemp,
+		OrderSettler:        settler,
+		IntentStore:         &phase3MockIntentStore{intent: intent},
+		WebhookToleranceSec: 300,
+	}}
+	r := gin.New()
+	r.POST("/webhooks/cashfree", h.CashfreeWebhook)
+
+	body := `{"type":"PAYMENT_SUCCESS_WEBHOOK","data":{"order":{"order_id":"order_idemp_suite_1","order_currency":"INR"},"payment":{"cf_payment_id":777888,"payment_status":"SUCCESS","payment_amount":1000.00,"payment_currency":"INR"}}}`
+	ts := fmt.Sprintf("%d", time.Now().Unix())
+	sig := signTestHMAC(secret, ts+body)
+	key := "idemp_suite_" + uuid.New().String()
+
+	// 1. 100 concurrent identical deliveries -> 1 settlement, no 500s.
+	const concurrency = 100
+	var wg sync.WaitGroup
+	var badStatus int64
+	wg.Add(concurrency)
+	for i := 0; i < concurrency; i++ {
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree", bytes.NewBufferString(body))
+			req.Header.Set("x-webhook-timestamp", ts)
+			req.Header.Set("x-webhook-signature", sig)
+			req.Header.Set("x-idempotency-header", key)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusOK && w.Code != http.StatusServiceUnavailable {
+				atomic.AddInt64(&badStatus, 1)
+			}
+		}()
+	}
+	wg.Wait()
+	if badStatus != 0 {
+		t.Fatalf("expected only 200/503 under 100-way stampede, got %d unexpected statuses", badStatus)
+	}
+	if settler.settleCalls != 1 {
+		t.Fatalf("expected 1 settlement call under 100-way stampede, got %d", settler.settleCalls)
+	}
+
+	// 2. Duplicate after completion -> stored 200, no extra settlement.
+	dupReq := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree", bytes.NewBufferString(body))
+	dupReq.Header.Set("x-webhook-timestamp", ts)
+	dupReq.Header.Set("x-webhook-signature", sig)
+	dupReq.Header.Set("x-idempotency-header", key)
+	dupW := httptest.NewRecorder()
+	r.ServeHTTP(dupW, dupReq)
+	if dupW.Code != http.StatusOK || settler.settleCalls != 1 {
+		t.Fatalf("duplicate after completion: status=%d settleCalls=%d", dupW.Code, settler.settleCalls)
+	}
+
+	// 3. Same key with different payload -> 409 Conflict, original claim unchanged, no settlement.
+	conflictBody := `{"type":"PAYMENT_SUCCESS_WEBHOOK","data":{"order":{"order_id":"order_idemp_suite_1","order_currency":"INR"},"payment":{"cf_payment_id":777888,"payment_status":"SUCCESS","payment_amount":2000.00,"payment_currency":"INR"}}}`
+	conflictReq := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree", bytes.NewBufferString(conflictBody))
+	conflictReq.Header.Set("x-webhook-timestamp", ts)
+	conflictReq.Header.Set("x-webhook-signature", signTestHMAC(secret, ts+conflictBody))
+	conflictReq.Header.Set("x-idempotency-header", key)
+	conflictW := httptest.NewRecorder()
+	r.ServeHTTP(conflictW, conflictReq)
+	if conflictW.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for payload mismatch, got %d: %s", conflictW.Code, conflictW.Body.String())
+	}
+	if settler.settleCalls != 1 {
+		t.Fatalf("expected no settlement on conflict, got %d", settler.settleCalls)
+	}
+
+	// 4. Transient settlement failure releases claim so retry succeeds.
+	retrySettler := &phase3MockOrderSettler{failErr: errors.New("transient failure")}
+	h.OrderSettler = retrySettler
+	retryKey := "idemp_retry_" + uuid.New().String()
+	failReq := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree", bytes.NewBufferString(body))
+	failReq.Header.Set("x-webhook-timestamp", ts)
+	failReq.Header.Set("x-webhook-signature", sig)
+	failReq.Header.Set("x-idempotency-header", retryKey)
+	failW := httptest.NewRecorder()
+	r.ServeHTTP(failW, failReq)
+	if failW.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on transient settlement failure, got %d", failW.Code)
+	}
+	retrySettler.failErr = nil
+	okReq := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree", bytes.NewBufferString(body))
+	okReq.Header.Set("x-webhook-timestamp", ts)
+	okReq.Header.Set("x-webhook-signature", sig)
+	okReq.Header.Set("x-idempotency-header", retryKey)
+	okW := httptest.NewRecorder()
+	r.ServeHTTP(okW, okReq)
+	if okW.Code != http.StatusOK || retrySettler.settleCalls != 2 {
+		t.Fatalf("expected retry to recover with 200 (2 total attempts), got status=%d calls=%d", okW.Code, retrySettler.settleCalls)
+	}
+
+	// 5. Expired lease takeover enforces fence token against stale worker.
+	fakeNow := time.Now().UTC()
+	leaseIdemp := newInMemoryWebhookIdempotency()
+	leaseIdemp.now = func() time.Time { return fakeNow }
+	c1, err := leaseIdemp.Claim(context.Background(), "cashfree", "lease_key", "hash_a", time.Minute)
+	if err != nil || c1.State != postgres.WebhookClaimAcquired {
+		t.Fatalf("initial claim failed: %+v %v", c1, err)
+	}
+	fakeNow = fakeNow.Add(2 * time.Minute)
+	c2, err := leaseIdemp.Claim(context.Background(), "cashfree", "lease_key", "hash_a", time.Minute)
+	if err != nil || c2.State != postgres.WebhookClaimAcquired || c2.FenceToken == c1.FenceToken {
+		t.Fatalf("lease takeover failed: c1=%+v c2=%+v err=%v", c1, c2, err)
+	}
+	if err := leaseIdemp.Complete(context.Background(), "cashfree", "lease_key", c1.FenceToken, http.StatusOK); !errors.Is(err, postgres.ErrStaleWebhookClaim) {
+		t.Fatalf("expected ErrStaleWebhookClaim for stale worker completion, got %v", err)
+	}
+	if err := leaseIdemp.Complete(context.Background(), "cashfree", "lease_key", c2.FenceToken, http.StatusOK); err != nil {
+		t.Fatalf("expected active worker completion to succeed, got %v", err)
+	}
+
+	// 6. Different idempotency header for same cf_payment_id suppressed by PAYMENT_SETTLED natural key.
+	_, _ = repo.RecordProcessedEvent(context.Background(), "cashfree", "PAYMENT_SETTLED", "777888", "")
+	altKeyReq := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree", bytes.NewBufferString(body))
+	altKeyReq.Header.Set("x-webhook-timestamp", ts)
+	altKeyReq.Header.Set("x-webhook-signature", sig)
+	altKeyReq.Header.Set("x-idempotency-header", "idemp_alt_"+uuid.New().String())
+	altKeyW := httptest.NewRecorder()
+	r.ServeHTTP(altKeyW, altKeyReq)
+	if altKeyW.Code != http.StatusOK || retrySettler.settleCalls != 2 {
+		t.Fatalf("expected natural-key dedup to suppress settlement, got status=%d calls=%d", altKeyW.Code, retrySettler.settleCalls)
 	}
 }
 

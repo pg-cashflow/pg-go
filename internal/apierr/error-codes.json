@@ -96,5 +96,7 @@
   "payment.refundCancellationUnsupported",
   "payment.bankAccountInvalid",
   "payment.bankNameMismatch",
-  "payment.bankVerifierUnavailable"
+  "payment.bankVerifierUnavailable",
+  "push.endpointInvalid",
+  "push.endpointConflict"
 ]

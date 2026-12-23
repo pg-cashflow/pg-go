@@ -293,6 +293,9 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 	}
 
 	if s.pool != nil && s.gatewayPaymentRepo != nil {
+		if intent.PropertyID != uuid.Nil {
+			ctx = requestscope.WithPropertyID(ctx, intent.PropertyID)
+		}
 		evtID, hasEvtID := WebhookEventIDFromContext(ctx)
 		outcome := OutcomeSettled
 		txErr := postgres.WithinTx(ctx, s.pool, func(tx pgx.Tx) error {

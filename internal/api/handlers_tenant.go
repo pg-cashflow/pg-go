@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"regexp"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/localization"
+	"github.com/pg-cashflow/pg-go/internal/postgres"
+	"github.com/pg-cashflow/pg-go/internal/push"
 )
 
 // aadhaarLast4Pattern allows exactly four ASCII digits.
@@ -306,7 +309,14 @@ func (h *Handlers) TenantPushSubscribe(c *gin.Context) {
 		return
 	}
 	if err := h.Push.Subscribe(c.Request.Context(), t.ID, body.Endpoint, body.Keys.P256dh, body.Keys.Auth); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "subscribe failed"})
+		switch {
+		case errors.Is(err, push.ErrInvalidPushEndpoint):
+			apierr.RespondClientErr(c, http.StatusBadRequest, "invalid push endpoint", apierr.CodePushEndpointInvalid)
+		case errors.Is(err, postgres.ErrPushEndpointOwned):
+			apierr.RespondClientErr(c, http.StatusConflict, "push endpoint already registered", apierr.CodePushEndpointConflict)
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "subscribe failed"})
+		}
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})

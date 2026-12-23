@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,7 +23,15 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
-const maxWebhookBody = 1 << 20
+const (
+	maxWebhookBody          = 1 << 20
+	webhookIdempotencyLease = 2 * time.Minute
+)
+
+func webhookPayloadSHA256(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
 
 // buildAllowedPaymentAuditPayload extracts allow-listed operational fields from payment webhooks
 // for audit persistence, stripping payer phone/email, card numbers, and authorization headers.
@@ -141,6 +151,52 @@ func (h *Handlers) CashfreeWebhook(c *gin.Context) {
 	idempotencyHeader := strings.TrimSpace(c.GetHeader("x-idempotency-header"))
 	if idempotencyHeader == "" {
 		idempotencyHeader = strings.TrimSpace(c.GetHeader("x-idempotency-key"))
+	}
+	if idempotencyHeader != "" && h.WebhookIdempotency != nil {
+		payloadHash := webhookPayloadSHA256(raw)
+		claim, err := h.WebhookIdempotency.Claim(c.Request.Context(), "cashfree", idempotencyHeader, payloadHash, webhookIdempotencyLease)
+		if err != nil {
+			slog.Error("cashfree webhook idempotency claim failed", "idempotency_key", idempotencyHeader, "err", err)
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "idempotency service unavailable"})
+			return
+		}
+		switch claim.State {
+		case postgres.WebhookClaimConflict:
+			slog.Warn("security.webhook.idempotency_payload_conflict",
+				"provider", "cashfree",
+				"idempotency_key", idempotencyHeader,
+				"stored_hash", claim.StoredHash,
+				"incoming_hash", claim.IncomingHash,
+			)
+			c.JSON(http.StatusConflict, gin.H{"error": "idempotency key payload conflict"})
+			return
+		case postgres.WebhookClaimCompleted:
+			status := claim.ResponseStatus
+			if status <= 0 {
+				status = http.StatusOK
+			}
+			slog.Info("cashfree payment webhook duplicate delivery suppressed by completed claim", "idempotency_header", idempotencyHeader, "status", status)
+			c.Status(status)
+			return
+		case postgres.WebhookClaimInFlight:
+			slog.Info("cashfree payment webhook duplicate delivery deferred (claim in flight)", "idempotency_header", idempotencyHeader)
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "webhook delivery in progress"})
+			return
+		case postgres.WebhookClaimAcquired:
+			fence := claim.FenceToken
+			defer func() {
+				status := c.Writer.Status()
+				if status >= 500 || status == 0 || status == http.StatusUnauthorized || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests {
+					if rErr := h.WebhookIdempotency.ReleaseFailed(c.Request.Context(), "cashfree", idempotencyHeader, fence, fmt.Sprintf("http_status_%d", status)); rErr != nil {
+						slog.Error("cashfree webhook idempotency release failed", "idempotency_key", idempotencyHeader, "fence", fence, "err", rErr)
+					}
+					return
+				}
+				if cErr := h.WebhookIdempotency.Complete(c.Request.Context(), "cashfree", idempotencyHeader, fence, status); cErr != nil {
+					slog.Error("cashfree webhook idempotency complete failed", "idempotency_key", idempotencyHeader, "fence", fence, "err", cErr)
+				}
+			}()
+		}
 	}
 	if idempotencyHeader != "" && h.GatewayPaymentRepo != nil {
 		alreadyProcessed, err := h.GatewayPaymentRepo.HasProcessedEvent(c.Request.Context(), "cashfree", "WEBHOOK_IDEMPOTENCY", idempotencyHeader, "")

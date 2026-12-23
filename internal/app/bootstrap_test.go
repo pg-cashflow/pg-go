@@ -18,7 +18,7 @@ var _ auth.MFAElevationLookup = (*postgres.AuthIdentityRepo)(nil)
 
 func TestInitAuthAuditOutbox(t *testing.T) {
 	t.Run("missing spool path fails in staging and production", func(t *testing.T) {
-		for _, env := range []string{"staging", "production"} {
+		for _, env := range []string{"staging", "production", "STAGING", " Production "} {
 			if _, err := initAuthAuditOutbox(env, ""); err == nil {
 				t.Fatalf("expected initAuthAuditOutbox(%q, \"\") to fail", env)
 			}
@@ -155,4 +155,55 @@ func TestAuthAuditOutbox_PeriodicWorkerAndShutdownFlushLifecycle(t *testing.T) {
 			t.Fatalf("expected event to remain in outbox when flush skipped, got %d", outbox.PendingCount())
 		}
 	})
+}
+
+func TestAppCheckEnabled(t *testing.T) {
+	cases := []struct {
+		env      string
+		explicit bool
+		want     bool
+	}{
+		{"development", false, false},
+		{"development", true, true},
+		{"staging", false, true},
+		{"STAGING", false, true},
+		{"production", false, true},
+		{" Production ", false, true},
+	}
+	for _, tc := range cases {
+		if got := appCheckEnabled(tc.env, tc.explicit); got != tc.want {
+			t.Fatalf("appCheckEnabled(%q, %v) = %v, want %v", tc.env, tc.explicit, got, tc.want)
+		}
+	}
+}
+
+func TestAuthAuditLifecycle_SingleStartAndSafeSnapshot(t *testing.T) {
+	lc := newAuthAuditLifecycle()
+	started, done := lc.snapshot()
+	if started {
+		t.Fatal("expected started=false before start")
+	}
+	select {
+	case <-done:
+	default:
+		t.Fatal("expected default done channel to be closed before start")
+	}
+
+	firstDone, firstStart := lc.markStarted()
+	if !firstStart || firstDone == nil {
+		t.Fatal("expected first markStarted to succeed with non-nil channel")
+	}
+	secondDone, secondStart := lc.markStarted()
+	if secondStart {
+		t.Fatal("expected second markStarted to report already started")
+	}
+	if secondDone != firstDone {
+		t.Fatal("expected second markStarted to preserve original done channel")
+	}
+
+	started, done = lc.snapshot()
+	if !started || done != firstDone {
+		t.Fatalf("expected snapshot started=true with firstDone, got started=%v", started)
+	}
+	close(firstDone)
 }

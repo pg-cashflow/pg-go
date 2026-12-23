@@ -135,6 +135,8 @@ The full canonical registry of domain-qualified error codes is documented below:
 | `kyc.qr_incomplete`             | 422         | KYC         | Aadhaar demographic fields missing (Name, UID last 4) in QR or OCR               |
 | `kyc.digilocker_unavailable`    | 503         | KYC         | Cashfree Secure ID service or credentials not configured                         |
 | `kyc.not_found`                 | 404         | KYC         | KYC verification record not found for tenant                                     |
+| `push.endpointInvalid`          | 400         | Push        | Push subscription endpoint URL failed security validation                        |
+| `push.endpointConflict`         | 409         | Push        | Push subscription endpoint is already registered to a different tenant           |
 
 <!-- ERROR_CODES_END -->
 
@@ -1078,6 +1080,8 @@ Validation & error responses:
 | **KYC**         | `kyc.qr_incomplete`             | 422         | Aadhaar demographic fields missing (Name, UID last 4, DOB/YOB) in QR or Smart OCR             |
 | **KYC**         | `kyc.digilocker_unavailable`    | 503         | Cashfree Secure ID service or credentials not configured / upstream service unavailable       |
 | **KYC**         | `kyc.not_found`                 | 404         | KYC verification record not found for tenant                                                  |
+| **Push**        | `push.endpointInvalid`          | 400         | Push subscription endpoint URL failed security validation                                     |
+| **Push**        | `push.endpointConflict`         | 409         | Push subscription endpoint is already registered to a different tenant                        |
 
 <!-- ERROR_CODES_DETAIL_END -->
 

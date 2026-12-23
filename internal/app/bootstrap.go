@@ -61,10 +61,27 @@ type Server struct {
 	Cleanup        func()
 }
 
+func normalizeAppEnv(appEnv string) string {
+	return strings.ToLower(strings.TrimSpace(appEnv))
+}
+
+func isProductionEnv(appEnv string) bool {
+	return normalizeAppEnv(appEnv) == "production"
+}
+
+func isDeployedEnv(appEnv string) bool {
+	env := normalizeAppEnv(appEnv)
+	return env == "production" || env == "staging"
+}
+
+func appCheckEnabled(appEnv string, explicit bool) bool {
+	return isDeployedEnv(appEnv) || explicit
+}
+
 func initAuthAuditOutbox(appEnv, spoolPath string) (*api.AuthAuditDurableOutbox, error) {
 	trimmed := strings.TrimSpace(spoolPath)
-	if (appEnv == "production" || appEnv == "staging") && trimmed == "" {
-		return nil, fmt.Errorf("auth audit outbox: AUTH_AUDIT_SPOOL_PATH is required in %s", appEnv)
+	if isDeployedEnv(appEnv) && trimmed == "" {
+		return nil, fmt.Errorf("auth audit outbox: AUTH_AUDIT_SPOOL_PATH is required in %s", normalizeAppEnv(appEnv))
 	}
 	outbox, err := api.NewAuthAuditDurableOutbox(trimmed)
 	if err != nil {
@@ -105,11 +122,39 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		appPool = p
 	}
 
-	if err := postgres.ValidateStartupRoles(ctx, maintPool, appPool, cfg.DatabaseMaintURL, cfg.DatabaseURL, cfg.AppEnv); err != nil {
-		if !appPoolSameAsMaint {
-			appPool.Close()
+	var searchPool *pgxpool.Pool
+	var searchPoolOwned bool
+	var platformOpsPool *pgxpool.Pool
+	var platformOpsPoolOwned bool
+	var closeOnce sync.Once
+	closePools := func() {
+		closeOnce.Do(func() {
+			if platformOpsPoolOwned && platformOpsPool != nil {
+				platformOpsPool.Close()
+			}
+			if searchPoolOwned && searchPool != nil {
+				searchPool.Close()
+			}
+			if !appPoolSameAsMaint && appPool != nil {
+				appPool.Close()
+			}
+			if maintPool != nil {
+				maintPool.Close()
+			}
+		})
+	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			closePools()
 		}
-		maintPool.Close()
+	}()
+
+	deployedEnv := isDeployedEnv(cfg.AppEnv)
+	prodEnv := isProductionEnv(cfg.AppEnv)
+	requireAppCheck := appCheckEnabled(cfg.AppEnv, cfg.AppCheckEnabled)
+
+	if err := postgres.ValidateStartupRoles(ctx, maintPool, appPool, cfg.DatabaseMaintURL, cfg.DatabaseURL, cfg.AppEnv); err != nil {
 		return nil, fmt.Errorf("startup refused: %w", err)
 	}
 
@@ -122,10 +167,6 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 			}
 		}
 		if err := postgres.Migrate(ctx, maintPool, dir); err != nil {
-			if !appPoolSameAsMaint {
-				appPool.Close()
-			}
-			maintPool.Close()
 			return nil, fmt.Errorf("migrate: %w", err)
 		}
 	}
@@ -184,7 +225,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		return nil, fmt.Errorf("auth atomic audit: %w", err)
 	}
 	authSvc.SetRefreshGraceKey(cfg.RefreshGraceKey)
-	authSvc.SetRequireRefreshGraceKey(cfg.AppEnv == "production" || cfg.AppEnv == "staging")
+	authSvc.SetRequireRefreshGraceKey(deployedEnv)
 	authSvc.SetAuditHMACKey(cfg.AuthAuditHMACSecret)
 	authSvc.SetPhoneLimiter(api.NewFirebasePhoneLimiter(maintPool, cfg.OTPHMACSecret))
 	mfaRepo := postgres.NewMFARepo(appPool)
@@ -201,14 +242,14 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		}
 		fbVerifier, err := auth.NewFirebaseVerifier(ctx, cfg.FirebaseProjectID, cfg.FirebaseCredentials)
 		if err != nil {
-			if cfg.AppEnv == "production" || cfg.AppEnv == "staging" {
+			if deployedEnv {
 				return nil, fmt.Errorf("firebase: %w", err)
 			}
 			logger.Error("firebase auth disabled", "err", err, "credentials", cfg.FirebaseCredentials)
 		} else {
-			fbVerifier.SetAllowedAppIDs(cfg.FirebaseAllowedAppIDs, cfg.AppEnv == "production" || cfg.AppEnv == "staging")
-						authSvc.SetFirebaseVerifier(fbVerifier)
-			if cfg.AppEnv == "production" || cfg.AppEnv == "staging" || cfg.AppCheckEnabled {
+			fbVerifier.SetAllowedAppIDs(cfg.FirebaseAllowedAppIDs, deployedEnv)
+			authSvc.SetFirebaseVerifier(fbVerifier)
+			if requireAppCheck {
 				appCheckVerifier = fbVerifier
 				logger.Info("firebase phone auth and app check enabled", "project", cfg.FirebaseProjectID)
 			} else {
@@ -264,11 +305,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 	if strings.TrimSpace(cfg.FrontendURL) != "" {
 		cfCfg.ReturnURL = strings.TrimRight(strings.TrimSpace(cfg.FrontendURL), "/") + "/payment/return?order_id={order_id}"
-	} else if strings.EqualFold(strings.TrimSpace(cfg.AppEnv), "production") && cfCfg.Enabled() {
-		if !appPoolSameAsMaint {
-			appPool.Close()
-		}
-		maintPool.Close()
+	} else if prodEnv && cfCfg.Enabled() {
 		return nil, fmt.Errorf("PUBLIC_APP_URL is required in production when Cashfree PG is enabled")
 	} else {
 		baseURL := "http://localhost:8080"
@@ -483,8 +520,8 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		)
 	}
 
-	searchPool, err := postgres.NewSearchPool(ctx, cfg.DatabaseMaintURL)
-	searchPoolOwned := err == nil && searchPool != maintPool
+	searchPool, err = postgres.NewSearchPool(ctx, cfg.DatabaseMaintURL)
+	searchPoolOwned = err == nil && searchPool != maintPool
 	if err != nil {
 		logger.Warn("failed to initialize dedicated search pool, falling back to maint pool", "err", err)
 		searchPool = maintPool
@@ -492,8 +529,8 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	searchRepo := postgres.NewSearchRepo(searchPool)
 	searchSvc := &search.Service{Repo: searchRepo, Cache: search.NewCache(5*time.Second, 2000)}
 
-	platformOpsPool := appPool
-	platformOpsPoolOwned := false
+	platformOpsPool = appPool
+	platformOpsPoolOwned = false
 	if cfg.DatabasePlatformOpsURL != "" && cfg.DatabasePlatformOpsURL != cfg.DatabaseURL {
 		if cfg.DatabasePlatformOpsURL == cfg.DatabaseMaintURL {
 			platformOpsPool = maintPool
@@ -531,17 +568,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 
 	payoutSecret := cfg.PayoutEncryptionSecret
 	if payoutSecret == "" {
-		if cfg.AppEnv == "production" || cfg.CashfreePayoutClientID != "" {
-			if !appPoolSameAsMaint {
-				appPool.Close()
-			}
-			maintPool.Close()
-			if searchPoolOwned {
-				searchPool.Close()
-			}
-			if platformOpsPoolOwned {
-				platformOpsPool.Close()
-			}
+		if prodEnv || cfg.CashfreePayoutClientID != "" {
 			return nil, errors.New("PAYOUT_ENCRYPTION_SECRET is required when in production or when CF_PAYOUT_CLIENT_ID is set (must not fall back to JWT_SECRET)")
 		}
 		payoutSecret = cfg.PayoutExportChecksumSecret
@@ -571,7 +598,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize payout approval key ring: %w", err)
 		}
-	} else if cfg.AppEnv == "production" || (cfg.AppEnv == "staging" && (cfg.CashfreePayoutDispatchEnabled || cfg.CashfreePayoutAutoDispatchEnabled)) {
+	} else if prodEnv || (normalizeAppEnv(cfg.AppEnv) == "staging" && (cfg.CashfreePayoutDispatchEnabled || cfg.CashfreePayoutAutoDispatchEnabled)) {
 		return nil, errors.New("payout approval key ring is required in production and when payout dispatch is enabled in staging")
 	}
 
@@ -681,6 +708,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		FeatureMinorOnboarding:          cfg.FeatureMinorOnboarding,
 		PaymentLookup:                   maintPaymentRepo,
 		GatewayPaymentRepo:              maintPaymentRepo,
+		WebhookIdempotency:              postgres.NewWebhookIdempotencyRepo(maintPool),
 		PaymentIntentQuarantine:         quarantineRepo,
 		WebhookToleranceSec:             cfg.WebhookTimestampToleranceSec,
 		WebhookAPIVersion:               cfg.WebhookAPIVersion,
@@ -706,7 +734,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		AuthAuditReadiness:              authAuditReadiness,
 		AuthAuditHMAC:                   authAuditHMACKey,
 		AppCheckVerifier:                appCheckVerifier,
-		AppCheckRequired:                cfg.AppEnv == "production" || cfg.AppEnv == "staging" || cfg.AppCheckEnabled,
+		AppCheckRequired:                requireAppCheck,
 		OutboxEvents:                    outboxRepo,
 		NotificationSvc:                 notifSvc,
 		Events:                          pub,
@@ -751,9 +779,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		maintPayoutDispatcher = payoutDispatcher.WithRepo(maintPayoutRepo)
 	}
 
-	authAuditWorkerDone := make(chan struct{})
-	var bgStarted bool
-	close(authAuditWorkerDone) // default closed if RunBackground is never called
+	auditLifecycle := newAuthAuditLifecycle()
 
 	bg := backgroundConfig{
 		logger:               logger,
@@ -786,35 +812,56 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		authAuditRepo:        authAuditRepo,
 	}
 
-	cleanup := func() {
-		if platformOpsPoolOwned {
-			platformOpsPool.Close()
-		}
-		if searchPoolOwned {
-			searchPool.Close()
-		}
-		if !appPoolSameAsMaint {
-			appPool.Close()
-		}
-		maintPool.Close()
-	}
-
 	flushAuthAudit := func(flushCtx context.Context) error {
-		return waitAndFlushAuthAuditOutbox(flushCtx, bgStarted, authAuditWorkerDone, authAuditOutbox, authAuditRepo, logger)
+		started, done := auditLifecycle.snapshot()
+		return waitAndFlushAuthAuditOutbox(flushCtx, started, done, authAuditOutbox, authAuditRepo, logger)
 	}
 
+	succeeded = true
 	return &Server{
 		HTTPAddr: cfg.HTTPAddr,
 		Handler:  router,
 		RunBackground: func(runCtx context.Context) {
-			bgStarted = true
-			authAuditWorkerDone = make(chan struct{})
-			bg.authAuditWorkerDone = authAuditWorkerDone
+			done, startedNow := auditLifecycle.markStarted()
+			if !startedNow {
+				logger.Warn("RunBackground called more than once; ignoring duplicate start")
+				return
+			}
+			bg.authAuditWorkerDone = done
 			runBackgroundWorkers(runCtx, bg)
 		},
 		FlushAuthAudit: flushAuthAudit,
-		Cleanup:        cleanup,
+		Cleanup:        closePools,
 	}, nil
+}
+
+type authAuditLifecycle struct {
+	mu      sync.Mutex
+	started bool
+	done    chan struct{}
+}
+
+func newAuthAuditLifecycle() *authAuditLifecycle {
+	done := make(chan struct{})
+	close(done)
+	return &authAuditLifecycle{done: done}
+}
+
+func (l *authAuditLifecycle) markStarted() (chan struct{}, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.started {
+		return l.done, false
+	}
+	l.started = true
+	l.done = make(chan struct{})
+	return l.done, true
+}
+
+func (l *authAuditLifecycle) snapshot() (bool, <-chan struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.started, l.done
 }
 
 type backgroundConfig struct {
