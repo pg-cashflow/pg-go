@@ -1,6 +1,6 @@
 # Chunks 2–5 Closure Register
 
-**Date:** 2026-12-22  
+**Date:** 2026-12-23  
 **Release Decision:** **NO-GO**  
 **Scoring Model:** Three equally weighted milestone gates per chunk — (1) Implementation, (2) Local Verification, (3) External Acceptance (33.3% each).
 
@@ -25,8 +25,8 @@
 | Priority | ID | Item | Status | Owner | Unblock / Closure Condition |
 |---|---|---|---|---|---|
 | **P2 (Fixed)** | `ERR-PARITY-01` | Cross-repo error-code drift: `push.endpointInvalid` & `push.endpointConflict` added to `pg-go/internal/apierr/codes.go`, `pg-go/internal/apierr/error-codes.json`, `pg-react/src/i18n/error-codes.json`, and mapped in `TenantPushSubscribe` (`400`/`409`). | **FIXED (Offline Verified)** | Backend / Frontend | `npm run check:error-codes` exits `0` (`100 codes match byte-for-byte`), `TestAllCodes_MatchesErrorCodesJSONAndIncludesPushCodes` PASS, `TestTenantPushSubscribe_MapsErrorCodes` PASS, `TestAPIContract_ErrorEnvelopeSchema` PASS. Pre-existing `en-IN.ts` drift on unrelated `kyc.*`/`slot.*`/`onboarding.*`/`auth.mfa*`/`payment.refund*` keys noted separately. |
-| **P1** | `PG17-2E` | Phase 2E live PostgreSQL 17 (`pg_test`) verification | **BLOCKED** | Backend / Infra | Provide isolated `TEST_DATABASE_URL` and run `scripts/verify-live-db.sh`. |
-| **P1** | `PG17-2F` | Phase 2F `DB-05` migration | **BLOCKED** | Backend | Complete `PG17-2E` first. |
+| **P1** | `PG17-2E` | Phase 2E live PostgreSQL 17 (`pg_test`) exact-version parity | **PENDING CI (PG 18.7 PASS)** | Backend / Infra | Live `pg_test` (PostgreSQL `18.7`) passed `DB-05` & webhook idempotency suites. Exact PG `17.x` parity requires hosted `.github/workflows/ci.yml` (`pgvector/pgvector:pg17`, `REQUIRE_DB=1`, `scripts/audit_skips.go`) after push authorization. |
+| **P1** | `PG17-2F` | Phase 2F `DB-05` migration & live role-boundary verification | **PENDING CI (PG 18.7 PASS)** | Backend | `TestLivePlatformRefundRepo_DB05RoleBoundariesAndRollback` passed on `pg_test` (PG `18.7`, `22.75s`). Close only after exact PG `17.x` hosted CI run passes with zero skips. |
 | **P1** | `C3-CF-01` | Cashfree Secure ID sandbox request/response fixtures | **OPEN** | Backend / Platform | Capture redacted fixtures per `CHUNK2_5_EXTERNAL_RUNBOOK.md` §2.1. |
 | **P1** | `KYC-06` / `C3-WH-01` | Dedicated `CASHFREE_KYC_WEBHOOK_SECRET` & signed vectors | **OPEN** | Platform / Ops | Provision Secure ID secret in staging & pass signed/invalid/stale/duplicate tests. |
 | **P1** | `C4-LIVE` | Chunk 4 live PG17, timeout/webhook-ordering & reconciliation | **OPEN / BLOCKED** | Backend / Finance | Execute §3 of runbook against `pg_test` + Cashfree PG sandbox. |
@@ -49,9 +49,25 @@
 ## 3. Recommended Closure Order
 
 1. **Bootstrap remediation (`internal/app/bootstrap.go`)** is code-level complete (offline `gofmt`, `go vet`, `go test`); keep overall bootstrap security verification open until `CI-RACE-LINUX` and `PG17-2E` pass.
-2. **Trigger hosted Linux CI** (`.github/workflows/ci.yml`) for full `go test -race ./...` + PG17 service container.
-3. **Provision isolated `TEST_DATABASE_URL`** to unblock `PG17-2E` and `PG17-2F` (`DB-05`).
+2. **Trigger hosted Linux CI** (`.github/workflows/ci.yml`) after explicit push authorization for full `go test -race ./...` + exact PG `17.x` service container (`pgvector/pgvector:pg17`, `REQUIRE_DB=1`, `scripts/audit_skips.go`).
+3. **Close `PG17-2E` and `PG17-2F` (`DB-05`)** once exact PG `17.x` hosted CI logs confirm migration `179`, webhook concurrency/crash tests, and `DB-05` role-boundary/rollback tests passed with zero skips.
 4. **Close Chunk 2 external checks** (`AUTH-01`/`05`, `AUTH-03`, `AUTH-06`, 3-role login journey).
 5. **Close Chunk 3 provider, legal & KMS evidence** (`C3-CF-01`, `KYC-06`/`C3-WH-01`, `KYC-05`/`C3-RET-02`, `C3-KMS`).
 6. **Close Chunk 4 live financial verification** (`C4-LIVE` webhook ordering & settlement reconciliation).
 7. **Close Chunk 5 sandbox & reconciliation** (`REF-02`, `POUT-01`, `C5-RECON`, M7 checklist).
+
+---
+
+## 4. Clean-HEAD Verification Snapshot (2026-12-23)
+
+- **Baseline committed HEADs:** `pg-go` at `d0a8c77`; `pg-react` at `873c329`.
+- **Sequential cleanup commits (not pushed pending authorization):**
+  - `pg-go` `09fbbbc`: removed flaky `Timeout: 2 * time.Second` override in `TestMetaWhatsAppSender_SendText_Success`, added `sync.Mutex` synchronization and JSON decode error assertion (`go vet ./internal/notification` PASS; Windows `go test -count=5` PASS `2.366s`; WSL Ubuntu `go test -race -count=5` PASS `1.168s`, 0 data races).
+  - `pg-react` `239a305`: migrated deprecated Vitest 4 `test.poolOptions.forks.execArgv` to top-level `test.execArgv` in `vitest.config.ts` and wrapped async `vi.waitFor` assertions in `act(...)` via `waitForAct` in `src/test/platformFinance.test.tsx` (`npx tsc --noEmit` PASS; `platformFinance.test.tsx` 11/11 PASS `766ms`, 0 deprecation warnings, 0 `act()` warnings).
+  - `pg-react` `5d17310`: audited all 14 extra legacy `error.*` keys across `pg-go` and `pg-react` — preserved 9 backend-emitted keys (`handlers_kyc.go` / `CONTRACT.md`), 2 active UI fallback keys (`error.kyc.revocationFailed`, `error.payment.refundHistoryFailed`), and 1 `CONTRACT.md`-documented key (`error.slot.room_full`); removed 2 proven-unused keys (`error.onboarding.room_master_missing`, `error.kyc.aadhaar_verify_failed`) from all 4 locale bundles (`npm run check:error-codes` PASS, 100 codes match byte-for-byte; `npx tsc --noEmit` PASS; `src/test/i18n.test.ts` 16/16 PASS `895ms`).
+- **`pg-react` (`873c329` baseline):** `npm run check:error-codes` **PASS** (`EXIT=0`, 100 codes match byte-for-byte), `npx tsc --noEmit` **PASS** (`EXIT=0`), `npx vitest run i18n` **PASS** (`EXIT=0`, `src/test/i18n.test.ts` 16/16). All 4 locales have `0` missing `error.*` keys; 12 actively referenced/documented extra keys remain preserved.
+- **`deploy/systemd/tests/test_backup_db_pgpass.sh` (WSL Ubuntu, `d0a8c77`):** **PASS** (`EXIT=0`, all 5 scenarios including IPv6 brackets).
+- **Live `pg_test` (PostgreSQL `18.7`, not exact `17.x`):** migration `179_webhook_idempotency_claims.sql` applied; `TestLiveWebhookIdempotencyRepo_PG17ConcurrencyAndFencing` **PASS** (`5.83s`); `TestLiveWebhookIdempotency_CrashBoundaries` **PASS** (`18.28s`); `TestLivePlatformRefundRepo_DB05RoleBoundariesAndRollback` **PASS** (`22.75s`).
+- **Full WSL Ubuntu `go test -race -count=1 ./...` (`d0a8c77`, owner terminal):** **0 data races across entire repo**; all packages **PASS** (including `internal/api` `61.074s`, `internal/app` `1.686s`, `internal/apierr` `1.254s`, `internal/kyc` `5.019s`, `internal/payment` `2.246s`, `internal/postgres` `19.441s`, `internal/jobs` `224.448s`). The lone parallel-load `httptest` timeout in `internal/notification` (`TestMetaWhatsAppSender_SendText_Success`, `3.04s`) was subsequently fixed and verified in `09fbbbc` (`-race -count=5`, `1.168s`, 0 data races).
+- **Hosted CI PG `17.x` readiness (`.github/workflows/ci.yml`):** Verified workflow uses `pgvector/pgvector:pg17`, runs `go run ./cmd/migrate`, sets `REQUIRE_DB=1` and `TEST_DATABASE_URL`, runs `go test -race -v -coverprofile=coverage.out ./...`, and fails on any skip via `scripts/audit_skips.go`. Ready to run once push is authorized.
+- **Open items retained:** hosted Linux CI `CI-RACE-LINUX`, exact PG `17.x` parity (`PG17-2E` / `PG17-2F` pending CI), 12 preserved extra locale keys (9 backend-emitted, 2 UI fallbacks, 1 contract-documented), external console/sandbox/legal gates, and rotation of the previously exposed `neondb_owner` password.
