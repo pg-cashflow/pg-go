@@ -45,14 +45,23 @@ func TestNormalizePhone(t *testing.T) {
 }
 
 func TestMetaWhatsAppSender_SendText_Success(t *testing.T) {
-	var capturedAuth string
-	var capturedPath string
-	var capturedBody metaTextMessage
+	var (
+		mu           sync.Mutex
+		capturedAuth string
+		capturedPath string
+		capturedBody metaTextMessage
+		decodeErr    error
+	)
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body metaTextMessage
+		err := json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
 		capturedAuth = r.Header.Get("Authorization")
 		capturedPath = r.URL.Path
-		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+		capturedBody = body
+		decodeErr = err
+		mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
@@ -64,7 +73,6 @@ func TestMetaWhatsAppSender_SendText_Success(t *testing.T) {
 		BaseURL:       ts.URL,
 		PhoneNumberID: "10987654321",
 		AccessToken:   "test-access-token",
-		Timeout:       2 * time.Second,
 	})
 
 	err := sender.Send(context.Background(), "+91 98765 43210", "Your rent payment is due")
@@ -72,17 +80,24 @@ func TestMetaWhatsAppSender_SendText_Success(t *testing.T) {
 		t.Fatalf("expected Send to succeed, got %v", err)
 	}
 
-	if capturedAuth != "Bearer test-access-token" {
-		t.Errorf("expected Bearer token in Authorization header, got %q", capturedAuth)
+	mu.Lock()
+	auth, path, body, dErr := capturedAuth, capturedPath, capturedBody, decodeErr
+	mu.Unlock()
+
+	if dErr != nil {
+		t.Fatalf("failed to decode request body: %v", dErr)
 	}
-	if capturedPath != "/10987654321/messages" {
-		t.Errorf("expected path /10987654321/messages, got %q", capturedPath)
+	if auth != "Bearer test-access-token" {
+		t.Errorf("expected Bearer token in Authorization header, got %q", auth)
 	}
-	if capturedBody.To != "919876543210" {
-		t.Errorf("expected formatted phone '919876543210', got %q", capturedBody.To)
+	if path != "/10987654321/messages" {
+		t.Errorf("expected path /10987654321/messages, got %q", path)
 	}
-	if capturedBody.Text.Body != "Your rent payment is due" {
-		t.Errorf("expected message body match, got %q", capturedBody.Text.Body)
+	if body.To != "919876543210" {
+		t.Errorf("expected formatted phone '919876543210', got %q", body.To)
+	}
+	if body.Text.Body != "Your rent payment is due" {
+		t.Errorf("expected message body match, got %q", body.Text.Body)
 	}
 }
 
