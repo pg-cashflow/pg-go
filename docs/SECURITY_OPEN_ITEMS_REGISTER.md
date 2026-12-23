@@ -111,4 +111,19 @@ Principle: *Keep verified KYC active for the duration of an active user/tenancy 
   - `AUTH-A2` (`f28aa79`): Hardened `verifyWindowsACLOutput` to exact line-by-line ACE principal matching and added prefix-collision test (`HOST\operator2`). `go test -count=1 ./cmd/mfa-bootstrap` **PASS**.
   - Chunk 5 (`bb90b60`): Removed duplicate `EvidenceRef`/`EvidenceHash` empty-check blocks in `internal/api/handlers_platform_payouts.go`. `go test -count=1 -run "TestPlatform" ./internal/api` **PASS**.
   - `go vet ./...` **PASS** (exit 0). Windows `go test -race` blocked by `runtime/cgo` (`cgo.exe: exit status 2` on Windows Go 1.26.12); Linux CI `-race` run remains open.
-- **Still Open / Blocked:** **Phase 2E live PG17** (blocked on `TEST_DATABASE_URL`), **Phase 2F (`DB-05` migration)** (blocked on Phase 2E), **Linux Go 1.26.12 `-race` CI**, **native Linux `test_backup_db_pgpass.sh` run**, and external/console gates listed above.
+- **Still Open / Blocked:** **Phase 2E / 2F (`PG17-2E`, `PG17-2F` / `DB-05`) exact PG `17.x` parity** (live `pg_test` PG `18.7` passed; exact PG `17.x` awaits hosted CI), **Linux Go 1.26.12 `-race` CI (`CI-RACE-LINUX`)**, **external/console/sandbox/legal gates** (`AUTH-01/03/05/06`, `C3-CF-01`, `KYC-05/06`, `C3-KMS`, `REF-02`, `POUT-01`, `C5-RECON`), and **rotation of the previously exposed `neondb_owner` password**.
+
+## Clean-HEAD Synchronization Update (2026-12-23)
+
+- **Frozen code/test HEADs prior to this doc sync:** `pg-go` at `0967ee4` (includes `d0a8c77`, `09fbbbc`, `0967ee4`); `pg-react` at `5d17310` (includes `873c329`, `239a305`, `5d17310`).
+- **Sequential cleanup commits verified:**
+  - `pg-go` `09fbbbc`: removed flaky `Timeout: 2 * time.Second` override in `TestMetaWhatsAppSender_SendText_Success` and added `sync.Mutex` synchronization + JSON decode error assertion (**PASS** — `go vet ./internal/notification`, Windows `go test -count=5` `2.366s`, WSL Ubuntu `go test -race -count=5` `1.168s`, 0 data races).
+  - `pg-react` `239a305`: migrated deprecated Vitest 4 `test.poolOptions.forks.execArgv` to top-level `test.execArgv` and wrapped async `vi.waitFor` assertions in `act(...)` via `waitForAct` (**PASS** — `npx tsc --noEmit`, `platformFinance.test.tsx` `11/11` in `766ms`, 0 deprecation warnings, 0 `act()` warnings).
+  - `pg-react` `5d17310`: audited 14 extra legacy `error.*` keys — preserved 9 backend-emitted keys, 2 UI fallback keys, and 1 `CONTRACT.md`-documented key; removed 2 proven-unused keys (`error.onboarding.room_master_missing`, `error.kyc.aadhaar_verify_failed`) across all 4 locales (**PASS** — `npm run check:error-codes` 100/100 byte-for-byte, `npx tsc --noEmit`, `src/test/i18n.test.ts` `16/16` in `895ms`).
+- **Hosted CI & DB parity status:**
+  - `DB-05` live integration (`TestLivePlatformRefundRepo_DB05RoleBoundariesAndRollback`): **PASS — PG 18.7** (`22.75s`).
+  - `WEBHOOK-IDEMPOTENCY-02` live integration (`TestLiveWebhookIdempotencyRepo_PG17ConcurrencyAndFencing`, `TestLiveWebhookIdempotency_CrashBoundaries`): **PASS — PG 18.7** (`5.83s`, `18.28s`).
+  - `CI-RACE-LINUX`: **OPEN** (pending push & GitHub Actions run of `.github/workflows/ci.yml`).
+  - `PG17-2E` / `PG17-2F` exact PostgreSQL `17.x` parity: **NOT VERIFIED / PENDING CI** (`.github/workflows/ci.yml` confirmed to provision `pgvector/pgvector:pg17`, run `cmd/migrate`, set `REQUIRE_DB=1` and `TEST_DATABASE_URL`, run `go test -race -v ./...`, and enforce zero skips via `scripts/audit_skips.go`).
+- **Explicitly unchanged manual blockers (OPEN):** `neondb_owner` credential rotation, `AUTH-01/03/05/06`, `C3-CF-01`, `KYC-05/06`, `C3-KMS`, `REF-02`, `POUT-01`, `C5-RECON`, and legal/compliance approvals. No `.env` edits, credential rotations, or external console calls performed.
+- **Push status:** Not pushed pending explicit push authorization.

@@ -89,7 +89,29 @@ Created under `pg-go/scripts/verify/` (no app code modified):
 
 ---
 
-## 4. Files Reviewed vs. Not Reviewed (This Session)
+## 4. Clean-HEAD Synchronization Update (2026-12-23)
+
+- **Frozen code/test HEADs:** `pg-go` at `0967ee4` (baseline `d0a8c77` + `09fbbbc` + `0967ee4`); `pg-react` at `5d17310` (baseline `873c329` + `239a305` + `5d17310`).
+- **Sequential remediation verified (all PASS):**
+  - `pg-go` `09fbbbc` (`internal/notification/whatsapp_test.go`): removed flaky `Timeout: 2 * time.Second` override, added `sync.Mutex` synchronization + decode error check. `go vet ./internal/notification` (`0`), Windows `go test -count=5` (`2.366s`), WSL Ubuntu `go test -race -count=5` (`1.168s`, 0 data races).
+  - `pg-react` `239a305` (`vitest.config.ts`, `src/test/platformFinance.test.tsx`): replaced deprecated Vitest 4 `test.poolOptions` with top-level `test.execArgv`; wrapped async `vi.waitFor` assertions in `act(...)` via `waitForAct`. `npx tsc --noEmit` (`0`), `platformFinance.test.tsx` (`11/11`, `766ms`, 0 deprecation warnings, 0 `act()` warnings).
+  - `pg-react` `5d17310` (`src/i18n/messages/{en,kn,ta,te}-IN.ts`): audited all 14 extra legacy `error.*` keys — preserved 9 backend-emitted keys, 2 active UI fallbacks, and 1 `CONTRACT.md`-documented key; removed 2 proven-unused keys (`error.onboarding.room_master_missing`, `error.kyc.aadhaar_verify_failed`). `npm run check:error-codes` (`100/100` byte-for-byte), `npx tsc --noEmit` (`0`), `src/test/i18n.test.ts` (`16/16`, `895ms`).
+  - `deploy/systemd/tests/test_backup_db_pgpass.sh` (WSL Ubuntu, `d0a8c77`): **PASS** (`5/5` scenarios including IPv6 brackets).
+- **Database verification status (strict distinction):**
+  - `DB-05` (`TestLivePlatformRefundRepo_DB05RoleBoundariesAndRollback`): **PASS — PG 18.7** (`22.75s`).
+  - `WEBHOOK-IDEMPOTENCY-02` (`TestLiveWebhookIdempotencyRepo_PG17ConcurrencyAndFencing`, `TestLiveWebhookIdempotency_CrashBoundaries`): **PASS — PG 18.7** (`5.83s`, `18.28s`).
+  - `PG17-2E` / `PG17-2F` exact PostgreSQL `17.x` parity: **NOT VERIFIED / PENDING CI** (hosted `.github/workflows/ci.yml` confirmed to provision `pgvector/pgvector:pg17`, run `cmd/migrate`, set `REQUIRE_DB=1` and `TEST_DATABASE_URL`, execute `go test -race -v ./...`, and fail on any skip via `scripts/audit_skips.go`).
+- **Status summary:**
+  - `ERR-PARITY-01`: **PASS** (`100/100` codes match byte-for-byte; 0 missing `error.*` keys across 4 locales).
+  - `CI-RACE-LINUX`: **OPEN** (pending push & GitHub Actions run).
+  - `PG17-2E` / `PG17-2F`: **NOT VERIFIED / PENDING CI** (PG `18.7` passed; exact PG `17.x` pending CI).
+  - External/manual blockers (`neondb_owner` rotation, `AUTH-01/03/05/06`, `C3-CF-01`, `KYC-05/06`, `C3-KMS`, `REF-02`, `POUT-01`, `C5-RECON`, legal/compliance approvals): **OPEN / BLOCKED** (unchanged; not touched).
+  - Push status: **NOT PUSHED** (awaiting explicit push authorization).
+- **Release Decision:** **NO-GO** until hosted CI logs and external gates are independently reviewed.
+
+---
+
+## 5. Files Reviewed vs. Not Reviewed (This Session)
 
 ### Files read in full or inspected directly (10 files)
 1. `pg-go/docs/SECURITY_OPEN_ITEMS_REGISTER.md`
