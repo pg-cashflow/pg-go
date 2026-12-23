@@ -207,9 +207,13 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 			logger.Error("firebase auth disabled", "err", err, "credentials", cfg.FirebaseCredentials)
 		} else {
 			fbVerifier.SetAllowedAppIDs(cfg.FirebaseAllowedAppIDs, cfg.AppEnv == "production" || cfg.AppEnv == "staging")
-			authSvc.SetFirebaseVerifier(fbVerifier)
-			appCheckVerifier = fbVerifier
-			logger.Info("firebase phone auth and app check enabled", "project", cfg.FirebaseProjectID)
+						authSvc.SetFirebaseVerifier(fbVerifier)
+			if cfg.AppEnv == "production" || cfg.AppEnv == "staging" || cfg.AppCheckEnabled {
+				appCheckVerifier = fbVerifier
+				logger.Info("firebase phone auth and app check enabled", "project", cfg.FirebaseProjectID)
+			} else {
+				logger.Info("firebase phone auth enabled (app check disabled in dev)", "project", cfg.FirebaseProjectID)
+			}
 		}
 	}
 	billingSvc := billing.NewServiceWithPool(appPool, dueRepo, tenantRepo, eventRepo)
