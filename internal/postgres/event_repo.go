@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
 
@@ -105,11 +106,24 @@ func itoa(n int) string {
 	return itoa(n/10) + string(digits[n%10])
 }
 
-type UserRepo struct{ db DBTX }
+type UserRepo struct {
+	db              DBTX
+	platformOpsPool *pgxpool.Pool
+}
 
 func NewUserRepo(db DBTX) *UserRepo { return &UserRepo{db: db} }
 
-func (r *UserRepo) WithTx(tx pgx.Tx) *UserRepo { return &UserRepo{db: tx} }
+func (r *UserRepo) WithTx(tx pgx.Tx) *UserRepo {
+	return &UserRepo{db: tx, platformOpsPool: r.platformOpsPool}
+}
+
+func (r *UserRepo) WithPlatformOpsPool(pool *pgxpool.Pool) *UserRepo {
+	cp := *r
+	if pool != nil {
+		cp.platformOpsPool = pool
+	}
+	return &cp
+}
 
 const userCols = `id, phone, email, role, tenant_id, property_id, firebase_uid, token_version, created_at, last_login_at, disabled_at, COALESCE(profile, 'custom')`
 
@@ -652,6 +666,7 @@ func lockAndVerifyShellSourceUserTx(ctx context.Context, tx pgx.Tx, targetUserID
 			OR EXISTS (SELECT 1 FROM wage_calculations WHERE finalized_by = $1)
 			OR EXISTS (SELECT 1 FROM platform_payout_reconciliation_cases WHERE maker_id = $1 OR checker_id = $1)
 			OR EXISTS (SELECT 1 FROM platform_payout_batch_approval_cases WHERE maker_id = $1 OR checker_id = $1)
+			OR EXISTS (SELECT 1 FROM payment_reconciliation_exceptions WHERE resolved_by = $1)
 			OR EXISTS (SELECT 1 FROM payment_commands WHERE last_requeued_by = $1 OR last_reconciled_by = $1)
 			OR EXISTS (SELECT 1 FROM user_mfa_totp WHERE user_id = $1)
 			OR EXISTS (SELECT 1 FROM user_mfa_recovery_codes WHERE user_id = $1)
@@ -741,4 +756,53 @@ func (r *UserRepo) GetByPropertyAndRole(ctx context.Context, propertyID uuid.UUI
 func (r *UserRepo) GetByTenantID(ctx context.Context, tenantID uuid.UUID) (*domain.User, error) {
 	return scanUser(r.db.QueryRow(ctx,
 		`SELECT `+userCols+` FROM users WHERE tenant_id=$1`, tenantID))
+}
+
+// ListPlatformOps returns all active platform_ops users inside an isolated pgapp_platform_ops transaction.
+func (r *UserRepo) ListPlatformOps(ctx context.Context) ([]domain.User, error) {
+	queryRows := func(db DBTX) ([]domain.User, error) {
+		rows, err := db.Query(ctx,
+			`SELECT `+userCols+` FROM users WHERE role = $1 AND disabled_at IS NULL ORDER BY created_at ASC, id ASC`,
+			domain.RolePlatformOps,
+		)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []domain.User
+		for rows.Next() {
+			u, err := scanUser(rows)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, *u)
+		}
+		return out, rows.Err()
+	}
+
+	if pool := r.platformOpsPool; pool != nil {
+		var out []domain.User
+		err := WithinPlatformOpsTx(ctx, pool, func(tx pgx.Tx) error {
+			var qErr error
+			out, qErr = queryRows(tx)
+			return qErr
+		})
+		return out, err
+	}
+	if pool := PoolFromDB(r.db); pool != nil {
+		var out []domain.User
+		err := WithinPlatformOpsTx(ctx, pool, func(tx pgx.Tx) error {
+			var qErr error
+			out, qErr = queryRows(tx)
+			return qErr
+		})
+		return out, err
+	}
+	if existingTx, ok := TxFromContext(ctx); ok {
+		return queryRows(existingTx)
+	}
+	if tx, ok := r.db.(pgx.Tx); ok {
+		return queryRows(tx)
+	}
+	return nil, errors.New("user_repo: ListPlatformOps requires pool or tx")
 }

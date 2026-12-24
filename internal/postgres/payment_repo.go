@@ -219,6 +219,35 @@ func (r *PaymentRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Paymen
 	return scanPayment(r.db.QueryRow(ctx, `SELECT `+paymentCols+` FROM payments WHERE id=$1`, id))
 }
 
+func (r *PaymentRepo) GetByIDForUpdate(ctx context.Context, id uuid.UUID) (*domain.Payment, error) {
+	return scanPayment(r.db.QueryRow(ctx, `SELECT `+paymentCols+` FROM payments WHERE id=$1 FOR UPDATE`, id))
+}
+
+func (r *PaymentRepo) ListDuesForPayment(ctx context.Context, paymentID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT due_id FROM (
+			SELECT due_id FROM payments WHERE id = $1 AND due_id IS NOT NULL
+			UNION
+			SELECT due_id FROM payment_allocations WHERE payment_id = $1
+		) d
+		ORDER BY due_id ASC`, paymentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if id != uuid.Nil {
+			ids = append(ids, id)
+		}
+	}
+	return ids, rows.Err()
+}
+
 func (r *PaymentRepo) GetByDueID(ctx context.Context, dueID uuid.UUID) (*domain.Payment, error) {
 	return scanPayment(r.db.QueryRow(ctx, `
 		SELECT `+paymentCols+` 
@@ -407,6 +436,47 @@ func (r *PaymentRepo) ListAllocationsByPayment(ctx context.Context, paymentID uu
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+func (r *PaymentRepo) ListAllocationsByPaymentForUpdate(ctx context.Context, paymentID uuid.UUID) ([]domain.PaymentAllocation, error) {
+	rows, err := r.db.Query(ctx, `
+		SELECT id, payment_id, due_id, amount_paise, created_at
+		FROM payment_allocations
+		WHERE payment_id = $1
+		ORDER BY due_id ASC, id ASC
+		FOR UPDATE`, paymentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.PaymentAllocation
+	for rows.Next() {
+		var a domain.PaymentAllocation
+		if err := rows.Scan(&a.ID, &a.PaymentID, &a.DueID, &a.AmountPaise, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (r *PaymentRepo) LockRefundsByPayment(ctx context.Context, paymentID uuid.UUID) error {
+	rows, err := r.db.Query(ctx, `
+		SELECT id FROM gateway_refunds
+		WHERE payment_id = $1
+		ORDER BY created_at ASC, id ASC
+		FOR UPDATE`, paymentID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 func (r *PaymentRepo) CreateWebhookEvent(ctx context.Context, evt *domain.WebhookEvent) error {
@@ -720,13 +790,37 @@ func (r *PaymentRepo) ResolveUnmatchedReceiptAsCredit(ctx context.Context, recei
 	}
 	tenantID := *receipt.TenantID
 
+	// Canonical lock hierarchy: Level 0 (unmatched_gateway_receipts) -> Level 1 (tenants) -> Level 3 (payments).
+	var lockedTenantID uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM tenants WHERE id = $1 FOR UPDATE`, tenantID).Scan(&lockedTenantID); err != nil {
+		return nil, fmt.Errorf("lock tenant for unmatched receipt credit: %w", err)
+	}
+
+	txPayRepo := r.WithTx(tx)
 	var paymentID uuid.UUID
 	var p *domain.Payment
 	if receipt.PaymentID != nil {
 		paymentID = *receipt.PaymentID
-		p, err = r.WithTx(tx).GetByID(ctx, paymentID)
+		p, err = txPayRepo.GetByIDForUpdate(ctx, paymentID)
 		if err != nil {
 			return nil, fmt.Errorf("get existing payment: %w", err)
+		}
+		if p.Amount <= 0 {
+			return nil, errors.New("cannot apply credit: non-positive payment is ineligible")
+		}
+		hasCorr, err := txPayRepo.HasCorrectionParticipation(ctx, p.ID)
+		if err != nil {
+			return nil, fmt.Errorf("check correction participation: %w", err)
+		}
+		if hasCorr {
+			return nil, errors.New("cannot apply credit: payment is involved in a financial correction")
+		}
+		refundedPaise, reservedPaise, err := txPayRepo.GetPaymentRefundAggregates(ctx, p.ID)
+		if err != nil {
+			return nil, fmt.Errorf("check payment refund aggregates: %w", err)
+		}
+		if refundedPaise > 0 || reservedPaise > 0 {
+			return nil, errors.New("cannot apply credit: payment already has existing or pending refund")
 		}
 		note := "applied as advance credit by owner"
 		if notes != "" {
@@ -1242,6 +1336,88 @@ func (r *PaymentRepo) ReconcileRefundTransition(ctx context.Context, ref *domain
 				"refund_id", ref.ID, "payment_id", ref.PaymentID, "previous_status", prevStatus)
 		}
 
+		// Check if payment participates in any financial correction (all 3 columns)
+		var corrID, corrPropID uuid.UUID
+		corrErr := tx.QueryRow(ctx, `
+			SELECT id, property_id
+			FROM financial_corrections
+			WHERE original_payment_id = $1
+			   OR reversal_payment_id = $1
+			   OR corrected_payment_id = $1
+			LIMIT 1`, p.ID).Scan(&corrID, &corrPropID)
+		if corrErr != nil && !errors.Is(corrErr, pgx.ErrNoRows) {
+			return fmt.Errorf("check financial corrections in refund reconcile: %w", corrErr)
+		}
+		if corrErr == nil {
+			switch ref.Status {
+			case domain.RefundStatusSucceeded:
+				propID := ref.PropertyID
+				if propID == uuid.Nil && p.PropertyID != nil {
+					propID = *p.PropertyID
+				}
+				if propID == uuid.Nil {
+					propID = corrPropID
+				}
+				excID, inserted, excErr := recordRefundCorrectionExceptionTx(ctx, tx, propID, p.ID, ref.ID, corrID, p.TenantID, ref.AmountPaise)
+				if excErr != nil {
+					return excErr
+				}
+				if inserted {
+					slog.Error("CRITICAL: succeeded refund overlaps financial correction",
+						"refund_id", ref.ID, "payment_id", p.ID, "correction_id", corrID, "exception_id", excID)
+				} else {
+					slog.Warn("refund reconcile: reconciliation exception already exists for succeeded refund overlapping correction",
+						"refund_id", ref.ID, "payment_id", p.ID, "correction_id", corrID)
+				}
+				if _, err := tx.Exec(ctx, `
+					UPDATE unmatched_gateway_receipts
+					SET status = 'resolved',
+					    resolved_at = NOW(),
+					    resolution_action = 'refunded',
+					    updated_at = NOW()
+					WHERE resolution_refund_id = $1 AND status <> 'resolved'`, ref.ID); err != nil {
+					return fmt.Errorf("reconcile update unmatched receipt resolved: %w", err)
+				}
+				if _, err := tx.Exec(ctx, `
+					UPDATE payment_intent_quarantine q
+					SET status = 'resolved',
+					    last_error = NULL,
+					    resolved_at = COALESCE(q.resolved_at, NOW()),
+					    updated_at = NOW()
+					WHERE q.status <> 'resolved'
+					  AND q.last_provider_status IN ('PAID', 'EXPIRED', 'TERMINATED')
+					  AND q.terminal_confirmation_count >= 2
+					  AND EXISTS (
+					      SELECT 1 FROM unmatched_gateway_receipts r
+					      WHERE r.resolution_refund_id = $1
+					        AND r.status = 'resolved'
+					        AND (r.payment_intent_id = q.payment_intent_id OR r.provider_order_id = q.provider_order_id)
+					  )
+					  AND NOT EXISTS (
+					      SELECT 1 FROM unmatched_gateway_receipts pending
+					      WHERE (pending.payment_intent_id = q.payment_intent_id OR pending.provider_order_id = q.provider_order_id)
+					        AND pending.status <> 'resolved'
+					  )`, ref.ID); err != nil {
+					return fmt.Errorf("resolve payment intent quarantine after refund reconciliation: %w", err)
+				}
+				return nil
+
+			case domain.RefundStatusFailed, domain.RefundStatusCancelled:
+				if _, err := tx.Exec(ctx, `DELETE FROM refund_allocations WHERE refund_id = $1`, ref.ID); err != nil {
+					return fmt.Errorf("delete refund allocations in reconcile: %w", err)
+				}
+				if _, err := tx.Exec(ctx, `
+					UPDATE unmatched_gateway_receipts
+					SET updated_at = NOW()
+					WHERE resolution_refund_id = $1 AND status = 'resolving'`, ref.ID); err != nil {
+					return fmt.Errorf("reconcile update unmatched receipt failed: %w", err)
+				}
+				return nil
+			default:
+				return nil
+			}
+		}
+
 		switch ref.Status {
 		case "succeeded":
 			type allocItem struct {
@@ -1571,6 +1747,186 @@ func (r *PaymentRepo) HasCorrection(ctx context.Context, paymentID uuid.UUID) (b
 	var exists bool
 	err := r.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM financial_corrections WHERE original_payment_id = $1)`, paymentID).Scan(&exists)
 	return exists, err
+}
+
+func (r *PaymentRepo) HasCorrectionParticipation(ctx context.Context, paymentID uuid.UUID) (bool, error) {
+	var exists bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM financial_corrections
+			WHERE original_payment_id = $1
+			   OR reversal_payment_id = $1
+			   OR corrected_payment_id = $1
+		)`, paymentID).Scan(&exists)
+	return exists, err
+}
+
+func recordRefundCorrectionExceptionTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	propID, paymentID, refundID, corrID, tenantID uuid.UUID,
+	amountPaise int64,
+) (uuid.UUID, bool, error) {
+	var excID uuid.UUID
+	excErr := tx.QueryRow(ctx, `
+		INSERT INTO payment_reconciliation_exceptions (
+			property_id, payment_id, refund_id, correction_id,
+			exception_type, amount_paise, status
+		) VALUES ($1, $2, $3, $4, 'refund_after_correction', $5, 'open')
+		ON CONFLICT (refund_id, exception_type) DO NOTHING
+		RETURNING id`,
+		propID, paymentID, refundID, corrID, amountPaise,
+	).Scan(&excID)
+	if errors.Is(excErr, pgx.ErrNoRows) {
+		return uuid.Nil, false, nil
+	}
+	if excErr != nil {
+		return uuid.Nil, false, fmt.Errorf("insert payment reconciliation exception: %w", excErr)
+	}
+
+	alertPayload, err := json.Marshal(map[string]any{
+		"exception_id":  excID.String(),
+		"property_id":   propID.String(),
+		"payment_id":    paymentID.String(),
+		"refund_id":     refundID.String(),
+		"correction_id": corrID.String(),
+		"amount_paise":  amountPaise,
+		"type":          "refund_after_correction",
+	})
+	if err != nil {
+		return uuid.Nil, false, fmt.Errorf("marshal reconciling alert payload: %w", err)
+	}
+	dedupKey := fmt.Sprintf("pay_recon_exception:%s", excID)
+	var tenantPtr *uuid.UUID
+	if tenantID != uuid.Nil {
+		tid := tenantID
+		tenantPtr = &tid
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO outbox_events (event_type, property_id, tenant_id, actor_role, payload, dedup_key, created_at)
+		VALUES ($1, $2, $3, 'system', $4, $5, NOW())
+		ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING`,
+		string(domain.EvtReconcilingAlert), propID, tenantPtr, alertPayload, dedupKey,
+	); err != nil {
+		return uuid.Nil, false, fmt.Errorf("enqueue reconciling alert outbox: %w", err)
+	}
+	return excID, true, nil
+}
+
+// ReconcileUncapturedRefundCorrectionExceptions sweeps succeeded gateway refunds that overlap
+// any financial correction and lack an open/resolved payment_reconciliation_exceptions row,
+// inserting the exception and Platform Ops alert idempotently.
+func (r *PaymentRepo) ReconcileUncapturedRefundCorrectionExceptions(ctx context.Context, limit int) (int, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	type candidate struct {
+		refundID     uuid.UUID
+		paymentID    uuid.UUID
+		correctionID uuid.UUID
+		propertyID   uuid.UUID
+		tenantID     uuid.UUID
+		amountPaise  int64
+	}
+	queryCandidates := func(db DBTX) ([]candidate, error) {
+		rows, err := db.Query(ctx, `
+			SELECT gr.id, gr.payment_id, fc.id, gr.property_id, p.tenant_id, gr.amount_paise
+			FROM gateway_refunds gr
+			JOIN payments p ON p.id = gr.payment_id
+			JOIN financial_corrections fc
+			  ON gr.payment_id IN (fc.original_payment_id, fc.reversal_payment_id, fc.corrected_payment_id)
+			WHERE gr.status = 'succeeded'
+			  AND NOT EXISTS (
+			      SELECT 1
+			      FROM payment_reconciliation_exceptions e
+			      WHERE e.refund_id = gr.id
+			        AND e.exception_type = 'refund_after_correction'
+			  )
+			ORDER BY gr.updated_at ASC, gr.id ASC
+			LIMIT $1`, limit)
+		if err != nil {
+			return nil, fmt.Errorf("query uncaptured refund correction exceptions: %w", err)
+		}
+		defer rows.Close()
+		var out []candidate
+		for rows.Next() {
+			var c candidate
+			if err := rows.Scan(&c.refundID, &c.paymentID, &c.correctionID, &c.propertyID, &c.tenantID, &c.amountPaise); err != nil {
+				return nil, fmt.Errorf("scan uncaptured refund correction exception candidate: %w", err)
+			}
+			out = append(out, c)
+		}
+		return out, rows.Err()
+	}
+
+	if existingTx, ok := TxFromContext(ctx); ok {
+		candidates, err := queryCandidates(existingTx)
+		if err != nil {
+			return 0, err
+		}
+		created := 0
+		for _, c := range candidates {
+			excID, ins, err := recordRefundCorrectionExceptionTx(ctx, existingTx, c.propertyID, c.paymentID, c.refundID, c.correctionID, c.tenantID, c.amountPaise)
+			if err != nil {
+				return created, err
+			}
+			if ins {
+				created++
+				slog.Error("CRITICAL: sweep captured succeeded refund overlapping financial correction",
+					"refund_id", c.refundID, "payment_id", c.paymentID, "correction_id", c.correctionID, "exception_id", excID)
+			}
+		}
+		return created, nil
+	}
+	if tx, ok := r.db.(pgx.Tx); ok {
+		candidates, err := queryCandidates(tx)
+		if err != nil {
+			return 0, err
+		}
+		created := 0
+		for _, c := range candidates {
+			excID, ins, err := recordRefundCorrectionExceptionTx(ctx, tx, c.propertyID, c.paymentID, c.refundID, c.correctionID, c.tenantID, c.amountPaise)
+			if err != nil {
+				return created, err
+			}
+			if ins {
+				created++
+				slog.Error("CRITICAL: sweep captured succeeded refund overlapping financial correction",
+					"refund_id", c.refundID, "payment_id", c.paymentID, "correction_id", c.correctionID, "exception_id", excID)
+			}
+		}
+		return created, nil
+	}
+	pool := PoolFromDB(r.db)
+	if pool == nil {
+		return 0, errors.New("reconcile uncaptured refund correction exceptions: database handle does not support transactions")
+	}
+	var candidates []candidate
+	if err := withinConfiguredTx(ctx, pool, r.txRole, "payment_repo.ReconcileUncapturedRefundCorrectionExceptions.select", func(tx pgx.Tx) error {
+		var err error
+		candidates, err = queryCandidates(tx)
+		return err
+	}); err != nil {
+		return 0, err
+	}
+	created := 0
+	for _, c := range candidates {
+		var ins bool
+		var excID uuid.UUID
+		if err := withinConfiguredTx(ctx, pool, r.txRole, "payment_repo.ReconcileUncapturedRefundCorrectionExceptions.insert", func(tx pgx.Tx) error {
+			var err error
+			excID, ins, err = recordRefundCorrectionExceptionTx(ctx, tx, c.propertyID, c.paymentID, c.refundID, c.correctionID, c.tenantID, c.amountPaise)
+			return err
+		}); err != nil {
+			return created, err
+		}
+		if ins {
+			created++
+			slog.Error("CRITICAL: sweep captured succeeded refund overlapping financial correction",
+				"refund_id", c.refundID, "payment_id", c.paymentID, "correction_id", c.correctionID, "exception_id", excID)
+		}
+	}
+	return created, nil
 }
 
 func (r *PaymentRepo) RecordCorrection(ctx context.Context, c *domain.FinancialCorrection) error {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/pg-cashflow/pg-go/internal/apierr"
 	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/gamification"
@@ -474,16 +475,20 @@ func (h *Handlers) ManagerSubmitInspection(c *gin.Context) {
 		return
 	}
 
-	propID, err := uuid.Parse(body.PropertyID)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid property_id"})
+	propID, ok := resolveVerifiedPropertyScope(c)
+	if !ok {
 		return
 	}
-
-	// Scoped property check
-	if claims.PropertyID == nil || *claims.PropertyID != propID {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "not authorized for this property"})
-		return
+	if strings.TrimSpace(body.PropertyID) != "" {
+		bodyPID, err := uuid.Parse(strings.TrimSpace(body.PropertyID))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid property_id"})
+			return
+		}
+		if bodyPID != propID {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "not authorized for this property"})
+			return
+		}
 	}
 
 	var roomID *uuid.UUID
@@ -550,17 +555,9 @@ type inspectionItemPayload struct {
 
 // ManagerListInspections lists inspections.
 func (h *Handlers) ManagerListInspections(c *gin.Context) {
-	claims, _ := auth.ClaimsFromContext(c)
-	if claims.PropertyID == nil {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "no property scope"})
+	propID, ok := resolveVerifiedPropertyScope(c)
+	if !ok {
 		return
-	}
-	propID := *claims.PropertyID
-	if q := c.Query("property_id"); q != "" {
-		if reqPID, err := uuid.Parse(q); err != nil || reqPID != propID {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "not authorized for this property"})
-			return
-		}
 	}
 
 	list, err := h.GamificationStore.ListInspections(c.Request.Context(), propID, nil, nil, 30)
@@ -573,11 +570,11 @@ func (h *Handlers) ManagerListInspections(c *gin.Context) {
 
 // ManagerResolveInspectionItem upholds or overturns a tenant dispute.
 func (h *Handlers) ManagerResolveInspectionItem(c *gin.Context) {
-	claims, _ := auth.ClaimsFromContext(c)
-	if claims.PropertyID == nil {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "no property scope"})
+	pid, ok := resolveVerifiedPropertyScope(c)
+	if !ok {
 		return
 	}
+	claims, _ := auth.ClaimsFromContext(c)
 	itemID, ok := ParseUUIDParam(c, "id")
 	if !ok {
 		return
@@ -591,7 +588,7 @@ func (h *Handlers) ManagerResolveInspectionItem(c *gin.Context) {
 		return
 	}
 
-	if err := h.Gamification.ResolveInspectionItem(c.Request.Context(), *claims.PropertyID, itemID, claims.UserID, body.Status); err != nil {
+	if err := h.Gamification.ResolveInspectionItem(c.Request.Context(), pid, itemID, claims.UserID, body.Status); err != nil {
 		respondErr(c, gamificationClientErr(http.StatusBadRequest, err))
 		return
 	}
@@ -601,11 +598,13 @@ func (h *Handlers) ManagerResolveInspectionItem(c *gin.Context) {
 
 // ManagerLogViolation records a rule violation.
 func (h *Handlers) ManagerLogViolation(c *gin.Context) {
-	claims, _ := auth.ClaimsFromContext(c)
-	if claims.PropertyID == nil {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "no property scope"})
+	pid, ok := resolveVerifiedPropertyScope(c)
+	if !ok {
 		return
 	}
+	claims, _ := auth.ClaimsFromContext(c)
+
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxViolationRequestBodyBytes)
 	var body struct {
 		TenantID       string `json:"tenant_id"`
 		RuleCode       string `json:"rule_code"`
@@ -615,6 +614,11 @@ func (h *Handlers) ManagerLogViolation(c *gin.Context) {
 	}
 
 	if err := c.ShouldBindJSON(&body); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			apierr.Abort(c, http.StatusRequestEntityTooLarge, "request body too large", apierr.CodeRequestImageTooLarge)
+			return
+		}
 		respondErr(c, clientErr(http.StatusBadRequest, "invalid payload"))
 		return
 	}
@@ -627,15 +631,33 @@ func (h *Handlers) ManagerLogViolation(c *gin.Context) {
 
 	if h.TenantStore != nil {
 		tenant, err := h.TenantStore.GetByID(c.Request.Context(), tid)
-		if err != nil || tenant == nil || tenant.PropertyID != *claims.PropertyID {
-			c.JSON(http.StatusNotFound, gin.H{"error": "tenant not found"})
+		if err != nil || tenant == nil || tenant.PropertyID != pid || tenant.Status != domain.TenantStatusActive {
+			apierr.Abort(c, http.StatusNotFound, "tenant not found", apierr.CodeRequestNotFound)
 			return
 		}
 	}
 
 	var evidence []byte
 	if body.EvidenceBase64 != "" {
-		evidence, _ = base64.StdEncoding.DecodeString(body.EvidenceBase64)
+		if len(body.EvidenceBase64) > maxViolationEvidenceB64Bytes {
+			apierr.Abort(c, http.StatusRequestEntityTooLarge, "evidence image exceeds 2 MiB limit", apierr.CodeRequestImageTooLarge)
+			return
+		}
+		decoded, err := base64.StdEncoding.DecodeString(body.EvidenceBase64)
+		if err != nil {
+			apierr.Abort(c, http.StatusBadRequest, "invalid base64 evidence image", apierr.CodeRequestInvalidBody)
+			return
+		}
+		if len(decoded) > maxViolationEvidenceRawBytes {
+			apierr.Abort(c, http.StatusRequestEntityTooLarge, "evidence image exceeds 2 MiB limit", apierr.CodeRequestImageTooLarge)
+			return
+		}
+		mimeType := http.DetectContentType(decoded)
+		if mimeType != "image/jpeg" && mimeType != "image/png" && mimeType != "image/webp" {
+			apierr.Abort(c, http.StatusBadRequest, "evidence image must be JPEG, PNG, or WebP", apierr.CodeRequestInvalidBody)
+			return
+		}
+		evidence = decoded
 	}
 
 	v, err := h.Gamification.LogViolation(c.Request.Context(), tid, body.RuleCode, body.Severity, body.Description, evidence, claims.UserID)
@@ -665,15 +687,20 @@ func (h *Handlers) ManagerRecordMeterReading(c *gin.Context) {
 		return
 	}
 
-	propID, err := uuid.Parse(body.PropertyID)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid property_id"})
+	propID, ok := resolveVerifiedPropertyScope(c)
+	if !ok {
 		return
 	}
-
-	if claims.PropertyID == nil || *claims.PropertyID != propID {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "not authorized for this property"})
-		return
+	if strings.TrimSpace(body.PropertyID) != "" {
+		bodyPID, err := uuid.Parse(strings.TrimSpace(body.PropertyID))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid property_id"})
+			return
+		}
+		if bodyPID != propID {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "not authorized for this property"})
+			return
+		}
 	}
 
 	var roomID *uuid.UUID
@@ -713,17 +740,9 @@ func (h *Handlers) ManagerRecordMeterReading(c *gin.Context) {
 
 // ManagerKitchenHeadcount returns live headcount report for kitchen staff.
 func (h *Handlers) ManagerKitchenHeadcount(c *gin.Context) {
-	claims, _ := auth.ClaimsFromContext(c)
-	if claims.PropertyID == nil {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "no property scope"})
+	propID, ok := resolveVerifiedPropertyScope(c)
+	if !ok {
 		return
-	}
-	propID := *claims.PropertyID
-	if q := c.Query("property_id"); q != "" {
-		if reqPID, err := uuid.Parse(q); err != nil || reqPID != propID {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "not authorized for this property"})
-			return
-		}
 	}
 
 	dateStr := c.Query("date")
@@ -745,17 +764,9 @@ func (h *Handlers) ManagerKitchenHeadcount(c *gin.Context) {
 
 // ManagerHazards lists and resolves maintenance hazards.
 func (h *Handlers) ManagerListHazards(c *gin.Context) {
-	claims, _ := auth.ClaimsFromContext(c)
-	if claims.PropertyID == nil {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "no property scope"})
+	propID, ok := resolveVerifiedPropertyScope(c)
+	if !ok {
 		return
-	}
-	propID := *claims.PropertyID
-	if q := c.Query("property_id"); q != "" {
-		if reqPID, err := uuid.Parse(q); err != nil || reqPID != propID {
-			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "not authorized for this property"})
-			return
-		}
 	}
 
 	status := c.Query("status")
@@ -769,7 +780,7 @@ func (h *Handlers) ManagerListHazards(c *gin.Context) {
 }
 
 func (h *Handlers) ManagerResolveHazard(c *gin.Context) {
-	pid, ok := propertyIDFromClaims(c)
+	pid, ok := resolveVerifiedPropertyScope(c)
 	if !ok {
 		return
 	}
@@ -802,7 +813,20 @@ func (h *Handlers) ManagerResolveHazard(c *gin.Context) {
 
 	if err := h.Gamification.ResolveHazardWithRole(c.Request.Context(), pid, hazardID, claims.UserID, string(claims.Role), body.Status); err != nil {
 		if errors.Is(err, domain.ErrHazardAlreadyResolved) {
-			respondErr(c, clientErr(http.StatusConflict, err.Error()))
+			current, gErr := h.GamificationStore.GetHazardByID(c.Request.Context(), hazardID)
+			if gErr != nil || current == nil || current.PropertyID != pid {
+				c.JSON(http.StatusNotFound, gin.H{"error": "hazard not found"})
+				return
+			}
+			if current.Status == "resolved" {
+				c.JSON(http.StatusOK, gin.H{"status": "resolved", "already_resolved": true})
+				return
+			}
+			if current.Status == "rejected" {
+				c.JSON(http.StatusOK, gin.H{"status": "rejected", "already_terminal": true})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"status": current.Status})
 			return
 		}
 		respondErr(c, gamificationClientErr(http.StatusBadRequest, err))

@@ -497,10 +497,23 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		)
 	}
 
+	platformOpsPool = appPool
+	platformOpsPoolOwned = false
+	if cfg.DatabasePlatformOpsURL != "" && cfg.DatabasePlatformOpsURL != cfg.DatabaseURL {
+		if cfg.DatabasePlatformOpsURL == cfg.DatabaseMaintURL {
+			platformOpsPool = maintPool
+		} else if p, pErr := postgres.NewPool(ctx, cfg.DatabasePlatformOpsURL); pErr == nil {
+			platformOpsPool = p
+			platformOpsPoolOwned = true
+		} else {
+			logger.Warn("failed to initialize dedicated platform_ops pool, falling back to app pool", "err", pErr)
+		}
+	}
+
 	outboxRepo := postgres.NewOutboxRepo(maintPool)
 	notifRepo := postgres.NewNotificationRepo(maintPool)
 	notifSvc := notificationsvc.NewService(notifRepo)
-	resolver := notificationsvc.NewResolver(userRepo)
+	resolver := notificationsvc.NewResolver(userRepo.WithPlatformOpsPool(platformOpsPool))
 	dispatcher := notificationsvc.NewDispatcher(
 		maintPool,
 		&notificationsvc.CompositeRepo{OutboxRepo: outboxRepo, NotifRepo: notifRepo},
@@ -528,19 +541,6 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 	searchRepo := postgres.NewSearchRepo(searchPool)
 	searchSvc := &search.Service{Repo: searchRepo, Cache: search.NewCache(5*time.Second, 2000)}
-
-	platformOpsPool = appPool
-	platformOpsPoolOwned = false
-	if cfg.DatabasePlatformOpsURL != "" && cfg.DatabasePlatformOpsURL != cfg.DatabaseURL {
-		if cfg.DatabasePlatformOpsURL == cfg.DatabaseMaintURL {
-			platformOpsPool = maintPool
-		} else if p, pErr := postgres.NewPool(ctx, cfg.DatabasePlatformOpsURL); pErr == nil {
-			platformOpsPool = p
-			platformOpsPoolOwned = true
-		} else {
-			logger.Warn("failed to initialize dedicated platform_ops pool, falling back to app pool", "err", pErr)
-		}
-	}
 
 	payoutRepo := postgres.NewPayoutRepo(appPool, scopedDB, financeSvc).WithPlatformOpsPool(platformOpsPool)
 	attendanceRepo := postgres.NewAttendanceRepo(scopedDB)
@@ -1256,6 +1256,38 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 					relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
 					_ = release(relCtx)
 					relCancel()
+				}
+			}
+		}()
+	}
+
+	if bg.paymentRepo != nil && bg.maintPool != nil {
+		bg.logger.Info("refund-correction exception sweep started", "interval", "2m")
+		go func() {
+			ticker := time.NewTicker(2 * time.Minute)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, bg.maintPool, "refund_correction_exception_sweep")
+					if err != nil {
+						bg.logger.Error("refund-correction exception sweep lock failed", "err", err)
+						continue
+					}
+					if !acquired {
+						continue
+					}
+					n, sweepErr := bg.paymentRepo.ReconcileUncapturedRefundCorrectionExceptions(jobCtx, 50)
+					relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = release(relCtx)
+					relCancel()
+					if sweepErr != nil && !errors.Is(sweepErr, context.Canceled) {
+						bg.logger.Error("refund-correction exception sweep failed", "err", sweepErr)
+					} else if n > 0 {
+						bg.logger.Error("CRITICAL: refund-correction exception sweep captured unrecorded exceptions", "count", n)
+					}
 				}
 			}
 		}()

@@ -260,22 +260,71 @@ func (h *Handlers) TenantPaymentReceipt(c *gin.Context) {
 		return
 	}
 	p, err := h.PaymentStore.GetByID(c.Request.Context(), id)
-	if err != nil || p == nil || p.TenantID != t.ID {
+	if err != nil || p == nil || p.TenantID != t.ID || p.PropertyID == nil || *p.PropertyID != t.PropertyID || p.IsUnapplied || p.MatchedAt.IsZero() {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"receipt": gin.H{
-			"payment_id":   p.ID,
-			"due_id":       p.DueID,
-			"tenant_id":    p.TenantID,
-			"amount_paise": p.Amount,
-			"matched_at":   p.MatchedAt,
-			"matched_by":   p.MatchedBy,
-			"upi_txn_id":   p.UPITxnID,
-			"property_id":  p.PropertyID,
-		},
-	})
+
+	var refundedPaise int64
+	var pendingRefundPaise int64
+	if h.GatewayPaymentRepo != nil {
+		refunds, rErr := h.GatewayPaymentRepo.ListRefundsByPayment(c.Request.Context(), p.ID)
+		if rErr != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "refund status unavailable"})
+			return
+		}
+		for _, rf := range refunds {
+			switch domain.NormalizeRefundStatus(rf.Status) {
+			case domain.RefundStatusSucceeded:
+				refundedPaise += rf.AmountPaise
+			case domain.RefundStatusInitiated, domain.RefundStatusPending, domain.RefundStatusOnHold, domain.RefundStatusNeedsReview:
+				pendingRefundPaise += rf.AmountPaise
+			}
+		}
+	}
+
+	// Never silently clamp negative net retained amount: fail closed as an integrity exception.
+	if refundedPaise > p.Amount {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "receipt integrity error: refunds exceed payment amount"})
+		return
+	}
+
+	netAmountPaise := p.Amount - refundedPaise
+	receiptStatus := "paid"
+	if refundedPaise == p.Amount && p.Amount > 0 {
+		receiptStatus = "refunded"
+	} else if refundedPaise > 0 {
+		receiptStatus = "partially_refunded"
+	}
+
+	receipt := gin.H{
+		"payment_id":                   p.ID,
+		"due_id":                       p.DueID,
+		"tenant_id":                    p.TenantID,
+		"amount_paise":                 p.Amount,
+		"refunded_amount_paise":        refundedPaise,
+		"pending_refund_amount_paise":  pendingRefundPaise,
+		"net_amount_paise":             netAmountPaise,
+		"receipt_status":               receiptStatus,
+		"matched_at":                   p.MatchedAt,
+		"matched_by":                   p.MatchedBy,
+		"upi_txn_id":                   p.UPITxnID,
+		"property_id":                  p.PropertyID,
+	}
+	if p.Provider != "" {
+		receipt["provider"] = p.Provider
+	}
+	if p.CFPaymentID != nil && *p.CFPaymentID != "" {
+		receipt["cf_payment_id"] = *p.CFPaymentID
+	}
+	if p.ProviderPaymentID != nil && *p.ProviderPaymentID != "" {
+		receipt["provider_payment_id"] = *p.ProviderPaymentID
+	}
+	if p.BankReference != nil && *p.BankReference != "" {
+		receipt["bank_reference"] = *p.BankReference
+	}
+
+	c.JSON(http.StatusOK, gin.H{"receipt": receipt})
 }
 
 // TenantLifecycle handles GET /tenant/lifecycle (deposit and departure read-only status).

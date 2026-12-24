@@ -1,10 +1,12 @@
 package payment
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,9 +25,12 @@ var (
 	ErrDueNotOpen            = errors.New("payment: due is not open for payment")
 	ErrNoDepositDue          = errors.New("payment: no deposit due for tenant")
 	ErrEmptyTxnID            = errors.New("payment: upi txn id is required")
-	ErrRequiresConfirmation  = errors.New("payment: heuristic match requires owner confirmation")
-	ErrInvalidAmount         = errors.New("payment: amount must be strictly positive")
-	ErrPropertyMismatch      = errors.New("payment: property mismatch")
+	ErrRequiresConfirmation    = errors.New("payment: heuristic match requires owner confirmation")
+	ErrInvalidAmount           = errors.New("payment: amount must be strictly positive")
+	ErrPropertyMismatch        = errors.New("payment: property mismatch")
+	ErrCorrectionIneligible    = errors.New("payment: reversal or non-positive payment cannot be corrected")
+	ErrPaymentAlreadyCorrected = errors.New("payment: already involved in a financial correction")
+	ErrPaymentHasRefunds       = errors.New("payment: cannot correct payment with existing refund or pending refund reservation")
 )
 
 // txFn runs work with optionally transactional repos.
@@ -273,48 +278,205 @@ func (s *Service) CorrectPayment(ctx context.Context, in CorrectPaymentInput) (*
 		normUTR = nu
 	}
 
-	// Invariant INV-008: Check if payment already has an active correction
-	if checker, ok := s.payments.(interface {
-		HasCorrection(ctx context.Context, paymentID uuid.UUID) (bool, error)
-	}); ok {
-		has, err := checker.HasCorrection(ctx, in.PaymentID)
-		if err != nil {
-			return nil, err
-		}
-		if has {
-			return nil, errors.New("payment: already corrected (only single correction permitted per payment)")
-		}
-	}
-
-	orig, err := s.payments.GetByID(ctx, in.PaymentID)
-	if err != nil {
-		return nil, err
-	}
 	// INV-PAY-2: Property scope is mandatory for corrections — fail closed, never bypass.
 	// Mirrors the same invariant in VerifyPayment (line 213). A zero PropertyID must be
 	// an explicit caller error, not a silent wildcard that permits cross-property mutations.
 	if in.PropertyID == uuid.Nil {
 		return nil, errors.New("payment: property scope required for correction")
 	}
-	// NOTE: `due` is intentionally NOT fetched here. It is fetched inside runInTx below
-	// via getDueForUpdate (SELECT ... FOR UPDATE) to hold a row-level lock for the entire
-	// transaction duration. Fetching before runInTx would be a lost-update race against
-	// concurrent settleMatched calls on the same due — the pattern every other money-
-	// mutating path (MarkCashPaid, settleMatched) correctly follows.
 
 	var correction *domain.FinancialCorrection
-	err = s.runInTx(ctx, func(dues DueRepository, payments PaymentRepository, tenants TenantRepository, pub events.Publisher) error {
-		// Lock tenant -> due in universal top-down hierarchy to prevent AB-BA deadlocks
-		// with online checkout/settlement (ClaimInitiatingIntent / SettleGatewayOrder).
-		due, err := lockTenantThenDue(ctx, dues, tenants, orig.DueID)
+	err := s.runInTx(ctx, func(dues DueRepository, payments PaymentRepository, tenants TenantRepository, pub events.Publisher) error {
+		// Step 1: Discover tenant ID and acquire Level 1 (tenants) lock first.
+		preOrig, err := payments.GetByID(ctx, in.PaymentID)
 		if err != nil {
-			return fmt.Errorf("lock due for correction: %w", err)
+			return err
 		}
-		if due.PropertyID != in.PropertyID {
+		tenantID := preOrig.TenantID
+		if tenantID != uuid.Nil {
+			if err := lockTenantForUpdate(ctx, tenants, tenantID); err != nil {
+				return fmt.Errorf("lock tenant for correction: %w", err)
+			}
+		}
+
+		// Step 2: Discover all due IDs (union of payments.due_id and payment_allocations.due_id).
+		dueIDSet := make(map[uuid.UUID]struct{})
+		if dueLister, ok := payments.(interface {
+			ListDuesForPayment(ctx context.Context, paymentID uuid.UUID) ([]uuid.UUID, error)
+		}); ok {
+			discovered, err := dueLister.ListDuesForPayment(ctx, in.PaymentID)
+			if err != nil {
+				return fmt.Errorf("list dues for correction: %w", err)
+			}
+			for _, id := range discovered {
+				if id != uuid.Nil {
+					dueIDSet[id] = struct{}{}
+				}
+			}
+		} else {
+			if preOrig.DueID != uuid.Nil {
+				dueIDSet[preOrig.DueID] = struct{}{}
+			}
+			if allocLister, ok := payments.(interface {
+				ListAllocationsByPayment(ctx context.Context, paymentID uuid.UUID) ([]domain.PaymentAllocation, error)
+			}); ok {
+				preAllocs, err := allocLister.ListAllocationsByPayment(ctx, in.PaymentID)
+				if err != nil {
+					return fmt.Errorf("list allocations for correction due discovery: %w", err)
+				}
+				for _, a := range preAllocs {
+					if a.DueID != uuid.Nil {
+						dueIDSet[a.DueID] = struct{}{}
+					}
+				}
+			}
+		}
+		dueIDs := make([]uuid.UUID, 0, len(dueIDSet))
+		for id := range dueIDSet {
+			dueIDs = append(dueIDs, id)
+		}
+		slices.SortFunc(dueIDs, func(a, b uuid.UUID) int {
+			return bytes.Compare(a[:], b[:])
+		})
+
+		// Step 3: Acquire Level 2 (dues) locks sorted deterministically ORDER BY due_date ASC, id ASC FOR UPDATE.
+		lockedDues := make(map[uuid.UUID]*domain.Due, len(dueIDs))
+		if len(dueIDs) > 0 {
+			if multiLocker, ok := dues.(interface {
+				GetDuesByIDsForUpdate(ctx context.Context, ids []uuid.UUID) ([]domain.Due, error)
+			}); ok {
+				gotDues, err := multiLocker.GetDuesByIDsForUpdate(ctx, dueIDs)
+				if err != nil {
+					return fmt.Errorf("lock dues for correction: %w", err)
+				}
+				if len(gotDues) != len(dueIDs) {
+					return errors.New("payment: one or more associated dues not found during correction")
+				}
+				for i := range gotDues {
+					d := gotDues[i]
+					if d.PropertyID != in.PropertyID {
+						return ErrPropertyMismatch
+					}
+					dCopy := d
+					lockedDues[d.ID] = &dCopy
+				}
+			} else {
+				for _, dID := range dueIDs {
+					d, err := getDueForUpdate(ctx, dues, dID)
+					if err != nil {
+						return fmt.Errorf("lock due for correction: %w", err)
+					}
+					if d == nil {
+						return errors.New("payment: due not found during correction")
+					}
+					if d.PropertyID != in.PropertyID {
+						return ErrPropertyMismatch
+					}
+					lockedDues[d.ID] = d
+				}
+			}
+		}
+
+		// Step 4: Acquire Level 3 (payments) fresh FOR UPDATE read.
+		var orig *domain.Payment
+		if payLocker, ok := payments.(interface {
+			GetByIDForUpdate(ctx context.Context, id uuid.UUID) (*domain.Payment, error)
+		}); ok {
+			orig, err = payLocker.GetByIDForUpdate(ctx, in.PaymentID)
+		} else {
+			orig, err = payments.GetByID(ctx, in.PaymentID)
+		}
+		if err != nil {
+			return fmt.Errorf("lock payment for correction: %w", err)
+		}
+
+		// Step 5: Acquire Level 4 (payment_allocations) FOR UPDATE.
+		var allocs []domain.PaymentAllocation
+		if allocLocker, ok := payments.(interface {
+			ListAllocationsByPaymentForUpdate(ctx context.Context, paymentID uuid.UUID) ([]domain.PaymentAllocation, error)
+		}); ok {
+			allocs, err = allocLocker.ListAllocationsByPaymentForUpdate(ctx, orig.ID)
+			if err != nil {
+				return fmt.Errorf("lock payment allocations for correction: %w", err)
+			}
+		} else if allocLister, ok := payments.(interface {
+			ListAllocationsByPayment(ctx context.Context, paymentID uuid.UUID) ([]domain.PaymentAllocation, error)
+		}); ok {
+			allocs, err = allocLister.ListAllocationsByPayment(ctx, orig.ID)
+			if err != nil {
+				return fmt.Errorf("list payment allocations for correction: %w", err)
+			}
+		}
+
+		// Step 6: Acquire Level 5 (gateway_refunds) FOR UPDATE.
+		if refLocker, ok := payments.(interface {
+			LockRefundsByPayment(ctx context.Context, paymentID uuid.UUID) error
+		}); ok {
+			if err := refLocker.LockRefundsByPayment(ctx, orig.ID); err != nil {
+				return fmt.Errorf("lock refunds for correction: %w", err)
+			}
+		}
+
+		// Step 7: Revalidate all invariants under lock.
+		if orig.TenantID != tenantID {
+			return errors.New("payment: tenant changed concurrently during correction")
+		}
+		if orig.PropertyID != nil && *orig.PropertyID != in.PropertyID {
 			return ErrPropertyMismatch
 		}
-		// C4-02: Reject correction when the payment already has any refunded/reserved refund
-		// or spans multiple dues (single-due math below would corrupt other dues).
+		if orig.PropertyID == nil && len(lockedDues) == 0 {
+			return ErrPropertyMismatch
+		}
+		if orig.DueID != uuid.Nil {
+			d, ok := lockedDues[orig.DueID]
+			if !ok {
+				return errors.New("payment: due membership changed concurrently during correction")
+			}
+			if d.PropertyID != in.PropertyID {
+				return ErrPropertyMismatch
+			}
+		}
+		for _, a := range allocs {
+			d, ok := lockedDues[a.DueID]
+			if !ok {
+				return errors.New("payment: allocation membership changed concurrently during correction")
+			}
+			if d.PropertyID != in.PropertyID {
+				return ErrPropertyMismatch
+			}
+		}
+		if orig.IsUnapplied {
+			return errors.New("payment: cannot correct unapplied payment")
+		}
+		if orig.Amount <= 0 || orig.Provider == "correction" {
+			return ErrCorrectionIneligible
+		}
+		if len(allocs) > 1 {
+			return errors.New("payment: cannot correct multi-due allocated payment via single-due correction")
+		}
+
+		if checker, ok := payments.(interface {
+			HasCorrectionParticipation(ctx context.Context, paymentID uuid.UUID) (bool, error)
+		}); ok {
+			has, err := checker.HasCorrectionParticipation(ctx, orig.ID)
+			if err != nil {
+				return fmt.Errorf("check correction participation: %w", err)
+			}
+			if has {
+				return ErrPaymentAlreadyCorrected
+			}
+		} else if checker, ok := payments.(interface {
+			HasCorrection(ctx context.Context, paymentID uuid.UUID) (bool, error)
+		}); ok {
+			has, err := checker.HasCorrection(ctx, orig.ID)
+			if err != nil {
+				return fmt.Errorf("check correction: %w", err)
+			}
+			if has {
+				return ErrPaymentAlreadyCorrected
+			}
+		}
+
 		if refAgg, ok := payments.(interface {
 			GetPaymentRefundAggregates(ctx context.Context, paymentID uuid.UUID) (refundedPaise int64, reservedPaise int64, err error)
 		}); ok {
@@ -323,26 +485,25 @@ func (s *Service) CorrectPayment(ctx context.Context, in CorrectPaymentInput) (*
 				return fmt.Errorf("check payment refunds for correction: %w", err)
 			}
 			if refundedPaise > 0 || reservedPaise > 0 {
-				return errors.New("payment: cannot correct payment with existing refund or pending refund reservation")
+				return ErrPaymentHasRefunds
 			}
 		}
-		if allocLister, ok := payments.(interface {
-			ListAllocationsByPayment(ctx context.Context, paymentID uuid.UUID) ([]domain.PaymentAllocation, error)
-		}); ok {
-			allocs, err := allocLister.ListAllocationsByPayment(ctx, orig.ID)
-			if err != nil {
-				return fmt.Errorf("list payment allocations for correction: %w", err)
-			}
-			if len(allocs) > 1 {
-				return errors.New("payment: cannot correct multi-due allocated payment via single-due correction")
-			}
+
+		targetDueID := orig.DueID
+		if targetDueID == uuid.Nil && len(allocs) == 1 {
+			targetDueID = allocs[0].DueID
 		}
+		due, ok := lockedDues[targetDueID]
+		if !ok || due == nil {
+			return errors.New("payment: no associated due found for correction")
+		}
+
 		at := s.now()
 		// 1. Reversing entry
 		revNote := fmt.Sprintf("Reversal of payment %s: %s", orig.ID, in.Reason)
 		reversal := &domain.Payment{
 			PropertyID: &due.PropertyID,
-			DueID:      orig.DueID,
+			DueID:      due.ID,
 			TenantID:   orig.TenantID,
 			Amount:     -orig.Amount,
 			MatchedBy:  domain.MatchedByManual,
@@ -370,7 +531,7 @@ func (s *Service) CorrectPayment(ctx context.Context, in CorrectPaymentInput) (*
 		}
 		corrected := &domain.Payment{
 			PropertyID: &due.PropertyID,
-			DueID:      orig.DueID,
+			DueID:      due.ID,
 			TenantID:   orig.TenantID,
 			UPITxnID:   corrUTRPtr,
 			Amount:     in.CorrectedAmount,

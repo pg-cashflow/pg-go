@@ -12,6 +12,7 @@ const (
 	CodeAuthAccessRevoked         Code = "auth.accessRevoked"
 	CodeAuthProfileIncomplete     Code = "auth.profileIncomplete"
 	CodeAuthForbidden             Code = "auth.forbidden"
+	CodeAuthCapabilityDenied      Code = "auth.capabilityDenied"
 	CodeAuthAlreadyActivated      Code = "auth.alreadyActivated"
 	CodeAuthInvalidOtp            Code = "auth.invalidOtp"
 	CodeAuthOtpExpired            Code = "auth.otpExpired"
@@ -131,6 +132,7 @@ var AllCodes = []Code{
 	CodeAuthAccessRevoked,
 	CodeAuthProfileIncomplete,
 	CodeAuthForbidden,
+	CodeAuthCapabilityDenied,
 	CodeAuthAlreadyActivated,
 	CodeAuthInvalidOtp,
 	CodeAuthOtpExpired,

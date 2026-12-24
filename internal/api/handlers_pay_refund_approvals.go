@@ -126,22 +126,10 @@ func (h *Handlers) executeCreateRefundRequest(c *gin.Context, role string) {
 		return
 	}
 
-	// Verify remaining refundable balance
-	refundedPaise, err := h.GatewayPaymentRepo.GetPaymentRefundedPaise(ctx, paymentID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to calculate refundable balance"})
-		return
-	}
-	remaining := p.Amount - refundedPaise
-	if body.AmountPaise > remaining {
-		apierr.RespondClientErr(c, http.StatusBadRequest, "refund amount exceeds remaining refundable balance", apierr.CodePaymentRefundExceedsBalance)
-		return
-	}
-
 	// Compute canonical material hash first for authoritative content binding
 	materialHash := domain.ComputeRefundMaterialHash(pid, paymentID, p.TenantID, body.AmountPaise, body.Reason)
 
-	// Check existing idempotency
+	// Check existing idempotency before eligibility/balance guards so replays succeed
 	existing, err := h.RefundApprovalRepo.GetRequestByPaymentAndIdempotency(ctx, paymentID, idempotencyKey)
 	if err == nil && existing != nil {
 		if existing.AmountPaise != body.AmountPaise || existing.Reason != body.Reason || existing.MaterialHash != materialHash {
@@ -152,6 +140,36 @@ func (h *Handlers) executeCreateRefundRequest(c *gin.Context, role string) {
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"refund_request": existing})
+		return
+	}
+
+	if p.Amount <= 0 {
+		apierr.RespondClientErr(c, http.StatusBadRequest, "non-positive payment is not eligible for gateway refund", apierr.CodePaymentRefundNotEligible)
+		return
+	}
+	if checker, ok := h.GatewayPaymentRepo.(interface {
+		HasCorrectionParticipation(ctx context.Context, paymentID uuid.UUID) (bool, error)
+	}); ok {
+		hasCorr, corrErr := checker.HasCorrectionParticipation(ctx, paymentID)
+		if corrErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to verify payment correction status"})
+			return
+		}
+		if hasCorr {
+			c.JSON(http.StatusConflict, gin.H{"error": "payment is involved in a financial correction and cannot be refunded via gateway"})
+			return
+		}
+	}
+
+	// Verify remaining refundable balance
+	refundedPaise, err := h.GatewayPaymentRepo.GetPaymentRefundedPaise(ctx, paymentID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to calculate refundable balance"})
+		return
+	}
+	remaining := p.Amount - refundedPaise
+	if body.AmountPaise > remaining {
+		apierr.RespondClientErr(c, http.StatusBadRequest, "refund amount exceeds remaining refundable balance", apierr.CodePaymentRefundExceedsBalance)
 		return
 	}
 
@@ -368,7 +386,19 @@ func (h *Handlers) OwnerApproveRefundRequest(c *gin.Context) {
 
 	updatedReq, err := h.RefundApprovalRepo.RecordApprovalAtomic(ctx, requestID, decision, requiredApprovals, onApproved)
 	if err != nil {
+		var vErr *refundValidationErr
 		switch {
+		case errors.As(err, &vErr):
+			status := vErr.status
+			if status == 0 {
+				status = http.StatusUnprocessableEntity
+			}
+			if vErr.code != "" {
+				apierr.RespondClientErr(c, status, vErr.msg, vErr.code)
+			} else {
+				c.JSON(status, gin.H{"error": vErr.msg})
+			}
+			return
 		case errors.Is(err, domain.ErrMakerCannotApprove):
 			apierr.RespondClientErr(c, http.StatusForbidden, "maker cannot approve own refund request; self-approval prohibited", apierr.CodeRefundMakerCannotApprove)
 			return

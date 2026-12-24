@@ -122,6 +122,12 @@ type ActiveRefundCommandChecker interface {
 	HasActiveRefundDispatchCommand(ctx context.Context, refundID uuid.UUID) (bool, error)
 }
 
+// RefundCorrectionExceptionSweeper sweeps succeeded refunds overlapping financial corrections
+// that lack a payment_reconciliation_exceptions row.
+type RefundCorrectionExceptionSweeper interface {
+	ReconcileUncapturedRefundCorrectionExceptions(ctx context.Context, limit int) (int, error)
+}
+
 // CashfreePollJob settles created intents whose webhook was missed, and reconciles stuck refunds.
 type CashfreePollJob struct {
 	Intents          IntentStaleLister
@@ -149,8 +155,13 @@ func (j *CashfreePollJob) Run(ctx context.Context) error {
 			return err
 		}
 	}
-	if j.Refunds != nil && j.RefundClient != nil {
-		if err := j.runRefunds(ctx); err != nil {
+	if j.Refunds != nil {
+		if j.RefundClient != nil {
+			if err := j.runRefunds(ctx); err != nil {
+				return err
+			}
+		}
+		if err := j.runRefundCorrectionExceptionSweep(ctx); err != nil {
 			return err
 		}
 	}
@@ -164,8 +175,36 @@ func (j *CashfreePollJob) Run(ctx context.Context) error {
 
 // RunRefundsOnly executes the refund polling and reconciliation cycle for ambiguous non-terminal refunds.
 func (j *CashfreePollJob) RunRefundsOnly(ctx context.Context) error {
+	var errs []error
 	if j.Refunds != nil && j.RefundClient != nil {
-		return j.runRefunds(ctx)
+		if err := j.runRefunds(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := j.runRefundCorrectionExceptionSweep(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func (j *CashfreePollJob) runRefundCorrectionExceptionSweep(ctx context.Context) error {
+	if j.Refunds == nil {
+		return nil
+	}
+	sweeper, ok := j.Refunds.(RefundCorrectionExceptionSweeper)
+	if !ok {
+		return nil
+	}
+	n, err := sweeper.ReconcileUncapturedRefundCorrectionExceptions(ctx, 50)
+	if err != nil {
+		return err
+	}
+	if n > 0 {
+		log := j.Log
+		if log == nil {
+			log = slog.Default()
+		}
+		log.Error("CRITICAL: cashfree poll sweep captured unrecorded refund-after-correction exceptions", "count", n)
 	}
 	return nil
 }

@@ -88,6 +88,7 @@ func TestShellEligibilityInventory_CoversAllUserForeignKeys(t *testing.T) {
 		"wage_calculations":                    true,
 		"platform_payout_reconciliation_cases": true,
 		"platform_payout_batch_approval_cases": true,
+		"payment_reconciliation_exceptions":    true,
 		"payment_commands":                     true,
 		"user_mfa_totp":                        true,
 		"user_mfa_recovery_codes":              true,

@@ -18,6 +18,10 @@ type userLookup interface {
 	GetByID(ctx context.Context, id uuid.UUID) (*domain.User, error)
 }
 
+type platformOpsLookup interface {
+	ListPlatformOps(ctx context.Context) ([]domain.User, error)
+}
+
 // Resolver maps outbox event types to recipient Notification templates.
 // An empty return slice with no error means "valid business state, zero
 // recipients" — never treat that as a failure.
@@ -124,6 +128,10 @@ func (r *Resolver) Resolve(ctx context.Context, evt *domain.OutboxEvent) ([]doma
 	case string(domain.EvtPaymentRefundPending):
 		return r.toTenant(ctx, evt, "refund_pending", "A refund has been initiated for your payment.", "/tenant/payments")
 
+	// Platform Ops-directed: late refund overlaps financial correction
+	case string(domain.EvtReconcilingAlert):
+		return r.toPlatformOps(ctx, evt, "reconciling_alert", "⚠️ Late refund overlaps financial correction — manual reconciliation required", "/platform/finance")
+
 	default:
 		// Unknown event type → skip silently. Returning no recipients with no
 		// error is the correct "skip" signal to the dispatcher.
@@ -175,6 +183,18 @@ func (r *Resolver) toOwnerAndManagers(ctx context.Context, evt *domain.OutboxEve
 	}
 	all := append(owners, managers...)
 	return notifTemplates(all, evt.PropertyID, notifType, title, deepLink, true), nil
+}
+
+func (r *Resolver) toPlatformOps(ctx context.Context, evt *domain.OutboxEvent, notifType, title, deepLink string) ([]domain.Notification, error) {
+	lister, ok := r.users.(platformOpsLookup)
+	if !ok {
+		return nil, nil
+	}
+	opsUsers, err := lister.ListPlatformOps(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("resolve platform ops: %w", err)
+	}
+	return notifTemplates(opsUsers, evt.PropertyID, notifType, title, deepLink, true), nil
 }
 
 // notifTemplates builds one Notification template per user in recipients.

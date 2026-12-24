@@ -51,6 +51,9 @@ var managerCapabilityMatrix = map[string]managerCapRequirement{
 	"POST /api/manager/attendance/daily":                 {anyOf: []string{"attendance.mark"}},
 	"POST /api/manager/inspections":                      {anyOf: []string{"inspections.write"}},
 	"GET /api/manager/inspections":                       {anyOf: []string{"inspections.write"}},
+	"GET /api/manager/rooms":                             {anyOf: []string{"inspections.write", "meters.write"}},
+	"GET /api/manager/floors":                            {anyOf: []string{"inspections.write", "meters.write"}},
+	"GET /api/manager/violation-tenants":                 {anyOf: []string{"inspections.write"}},
 	"POST /api/manager/inspections/items/:id/resolve":    {anyOf: []string{"inspections.write"}},
 	"POST /api/manager/violations":                       {anyOf: []string{"inspections.write"}},
 	"POST /api/manager/meter-readings":                   {anyOf: []string{"meters.write"}},
@@ -196,8 +199,8 @@ func assertAuthForbidden(t *testing.T, key string, w *httptest.ResponseRecorder)
 		t.Errorf("%s: expected JSON error body, got %q (%v)", key, w.Body.String(), err)
 		return
 	}
-	if payload.Code != string(apierr.CodeAuthForbidden) {
-		t.Errorf("%s: expected error code %q, got %q (%s)", key, apierr.CodeAuthForbidden, payload.Code, w.Body.String())
+	if payload.Code != string(apierr.CodeAuthCapabilityDenied) {
+		t.Errorf("%s: expected error code %q, got %q (%s)", key, apierr.CodeAuthCapabilityDenied, payload.Code, w.Body.String())
 	}
 }
 
@@ -395,6 +398,36 @@ func TestManagerCapabilityMatrix_MultiCapabilityORRoutes(t *testing.T) {
 			}
 		})
 	}
+	t.Run("rooms_and_floors_OR_semantics", func(t *testing.T) {
+		rfRoutes := []string{"GET /api/manager/rooms", "GET /api/manager/floors"}
+		rfCases := []struct {
+			name      string
+			active    map[string]bool
+			wantAllow bool
+		}{
+			{"neither", map[string]bool{}, false},
+			{"only inspections.write", map[string]bool{"inspections.write": true}, true},
+			{"only meters.write", map[string]bool{"meters.write": true}, true},
+			{"both", map[string]bool{"inspections.write": true, "meters.write": true}, true},
+		}
+		for _, tc := range rfCases {
+			t.Run(tc.name, func(t *testing.T) {
+				capStore := &trackingCapabilityStore{active: tc.active}
+				r, tok, _, _ := newManagerCapRouter(t, capStore, true)
+				for _, key := range rfRoutes {
+					parts := strings.SplitN(key, " ", 2)
+					w := doManagerReq(r, parts[0], parts[1], tok)
+					if tc.wantAllow {
+						if w.Code == http.StatusForbidden {
+							t.Errorf("%s (%s): expected non-403, got 403 (%s)", key, tc.name, w.Body.String())
+						}
+					} else {
+						assertAuthForbidden(t, key+" ("+tc.name+")", w)
+					}
+				}
+			})
+		}
+	})
 }
 
 func TestManagerCapabilityMatrix_StoreErrorAndNilStoreFailClosed(t *testing.T) {

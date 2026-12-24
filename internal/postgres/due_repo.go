@@ -62,6 +62,18 @@ func (r *DueRepo) GetByIDForUpdate(ctx context.Context, id uuid.UUID) (*domain.D
 	return r.scanOne(ctx, `SELECT `+dueCols+` FROM dues WHERE id=$1 FOR UPDATE`, id)
 }
 
+func (r *DueRepo) GetDuesByIDsForUpdate(ctx context.Context, ids []uuid.UUID) ([]domain.Due, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := r.db.Query(ctx, `SELECT `+dueCols+` FROM dues WHERE id = ANY($1) ORDER BY due_date ASC, id ASC FOR UPDATE`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanDues(rows)
+}
+
 func (r *DueRepo) GetByDueCode(ctx context.Context, code string) (*domain.Due, error) {
 	return r.scanOne(ctx, `SELECT `+dueCols+` FROM dues WHERE due_code=$1`, code)
 }

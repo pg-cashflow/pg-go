@@ -1696,3 +1696,53 @@ func TestCashfreePoll_404After15m_SkipsNeedsReviewWhileCommandActive(t *testing.
 		}
 	})
 }
+
+type stubRefundSweepRepo struct {
+	stubRefundReconciler
+	sweepCalls  []int
+	sweepCounts []int
+	sweepErr    error
+}
+
+func (s *stubRefundSweepRepo) ReconcileUncapturedRefundCorrectionExceptions(_ context.Context, limit int) (int, error) {
+	s.sweepCalls = append(s.sweepCalls, limit)
+	if s.sweepErr != nil {
+		return 0, s.sweepErr
+	}
+	idx := len(s.sweepCalls) - 1
+	if idx < len(s.sweepCounts) {
+		return s.sweepCounts[idx], nil
+	}
+	return 0, nil
+}
+
+func TestCashfreePollJob_RunsRefundCorrectionExceptionSweep(t *testing.T) {
+	t.Run("Run invokes bounded sweep even when RefundClient is nil and is idempotent on repeat", func(t *testing.T) {
+		repo := &stubRefundSweepRepo{sweepCounts: []int{2, 0}}
+		job := &CashfreePollJob{
+			Refunds: repo,
+		}
+		if err := job.Run(context.Background()); err != nil {
+			t.Fatalf("first Run failed: %v", err)
+		}
+		if err := job.Run(context.Background()); err != nil {
+			t.Fatalf("second Run failed: %v", err)
+		}
+		if len(repo.sweepCalls) != 2 || repo.sweepCalls[0] != 50 || repo.sweepCalls[1] != 50 {
+			t.Fatalf("expected two bounded sweep calls with limit=50, got %v", repo.sweepCalls)
+		}
+	})
+
+	t.Run("RunRefundsOnly invokes sweep and propagates sweep error", func(t *testing.T) {
+		repo := &stubRefundSweepRepo{sweepErr: errors.New("sweep db error")}
+		job := &CashfreePollJob{
+			Refunds: repo,
+		}
+		if err := job.RunRefundsOnly(context.Background()); err == nil {
+			t.Fatal("expected RunRefundsOnly to propagate sweep error")
+		}
+		if len(repo.sweepCalls) != 1 || repo.sweepCalls[0] != 50 {
+			t.Fatalf("expected 1 sweep call with limit=50, got %v", repo.sweepCalls)
+		}
+	})
+}

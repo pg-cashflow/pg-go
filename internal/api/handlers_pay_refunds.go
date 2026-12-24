@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -138,75 +139,82 @@ func prepareRefundTx(ctx context.Context, tx pgx.Tx, pid uuid.UUID, p *domain.Pa
 		}
 	}
 
-	// 1. Lock Tenant (1)
+	// 1. Lock Tenant (Level 1)
 	var dummy uuid.UUID
 	if err := tx.QueryRow(ctx, `SELECT id FROM tenants WHERE id=$1 FOR UPDATE`, p.TenantID).Scan(&dummy); err != nil {
 		return fmt.Errorf("lock tenant: %w", err)
 	}
 
-	// Gather dues linked to this payment via payment_allocations
-	rows, err := tx.Query(ctx, `
-			SELECT pa.due_id, pa.amount_paise, d.due_date, d.kind, d.original_amount, d.amount, d.status
-			FROM payment_allocations pa
-			JOIN dues d ON d.id = pa.due_id
-			WHERE pa.payment_id = $1
-			ORDER BY d.due_date ASC, d.id ASC`, p.ID)
+	// 2. Discover union of p.DueID and payment_allocations.due_id, then lock Dues (Level 2) sorted ORDER BY due_date ASC, id ASC FOR UPDATE
+	dueIDs, err := txPayRepo.ListDuesForPayment(ctx, p.ID)
 	if err != nil {
-		return fmt.Errorf("query payment allocations: %w", err)
+		return fmt.Errorf("discover dues for refund: %w", err)
 	}
-	defer rows.Close()
-
-	var duesList []dueAllocInfo
-	for rows.Next() {
-		var info dueAllocInfo
-		if err := rows.Scan(&info.dueID, &info.allocatedPaise, &info.dueDate, &info.kind, &info.originalAmount, &info.amount, &info.status); err != nil {
-			return err
-		}
-		duesList = append(duesList, info)
+	if p.DueID != uuid.Nil && !slices.Contains(dueIDs, p.DueID) {
+		dueIDs = append(dueIDs, p.DueID)
 	}
-	rows.Close()
-
-	// 3. Lock Dues (3) in topological sort order: ORDER BY due_date ASC, id ASC
-	if len(duesList) > 0 {
-		dueIDs := make([]uuid.UUID, len(duesList))
-		for i, d := range duesList {
-			dueIDs[i] = d.dueID
-		}
-		_, err = tx.Exec(ctx, `
-				SELECT id FROM dues 
-				WHERE id = ANY($1) 
-				ORDER BY due_date ASC, id ASC FOR UPDATE`, dueIDs)
-		if err != nil {
+	if len(dueIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			SELECT id FROM dues
+			WHERE id = ANY($1)
+			ORDER BY due_date ASC, id ASC FOR UPDATE`, dueIDs); err != nil {
 			return fmt.Errorf("lock dues: %w", err)
 		}
 	}
 
-	// 6. Lock Payment (6)
+	// 3. Lock Payment (Level 3)
 	var paymentAmt int
 	var isUnapplied bool
 	var providerPaymentAt *time.Time
+	var lockedDueID *uuid.UUID
 	if err := tx.QueryRow(ctx, `
-			SELECT amount, is_unapplied, provider_payment_at
-			FROM payments
-			WHERE id = $1 FOR UPDATE`, p.ID).Scan(&paymentAmt, &isUnapplied, &providerPaymentAt); err != nil {
+		SELECT amount, is_unapplied, provider_payment_at, due_id
+		FROM payments
+		WHERE id = $1 FOR UPDATE`, p.ID).Scan(&paymentAmt, &isUnapplied, &providerPaymentAt, &lockedDueID); err != nil {
 		return fmt.Errorf("lock payment: %w", err)
 	}
+	if lockedDueID != nil && *lockedDueID != uuid.Nil && !slices.Contains(dueIDs, *lockedDueID) {
+		return errors.New("payment due changed concurrently during refund preparation; retry")
+	}
 
-	// 7. Lock Payment Allocations (7)
-	_, err = tx.Exec(ctx, `
-			SELECT id FROM payment_allocations 
-			WHERE payment_id = $1 
-			ORDER BY due_id ASC, id ASC FOR UPDATE`, p.ID)
-	if err != nil {
+	// 4. Lock Payment Allocations (Level 4)
+	if _, err := tx.Exec(ctx, `
+		SELECT id FROM payment_allocations
+		WHERE payment_id = $1
+		ORDER BY due_id ASC, id ASC FOR UPDATE`, p.ID); err != nil {
 		return fmt.Errorf("lock payment allocations: %w", err)
 	}
 
-	// 8. Lock Gateway Refunds (8)
-	_, err = tx.Exec(ctx, `
-			SELECT id FROM gateway_refunds 
-			WHERE payment_id = $1 
-			ORDER BY created_at ASC, id ASC FOR UPDATE`, p.ID)
+	// Read locked payment allocations + dues metadata ordered by due_date ASC, id ASC for LIFO allocation
+	rows, err := tx.Query(ctx, `
+		SELECT pa.due_id, pa.amount_paise, d.due_date, d.kind, d.original_amount, d.amount, d.status
+		FROM payment_allocations pa
+		JOIN dues d ON d.id = pa.due_id
+		WHERE pa.payment_id = $1
+		ORDER BY d.due_date ASC, d.id ASC`, p.ID)
 	if err != nil {
+		return fmt.Errorf("query payment allocations: %w", err)
+	}
+	var duesList []dueAllocInfo
+	for rows.Next() {
+		var info dueAllocInfo
+		if err := rows.Scan(&info.dueID, &info.allocatedPaise, &info.dueDate, &info.kind, &info.originalAmount, &info.amount, &info.status); err != nil {
+			rows.Close()
+			return err
+		}
+		if !slices.Contains(dueIDs, info.dueID) {
+			rows.Close()
+			return errors.New("payment allocations changed concurrently during refund preparation; retry")
+		}
+		duesList = append(duesList, info)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	// 5. Lock Gateway Refunds (Level 5)
+	if err := txPayRepo.LockRefundsByPayment(ctx, p.ID); err != nil {
 		return fmt.Errorf("lock gateway refunds: %w", err)
 	}
 
@@ -222,6 +230,27 @@ func prepareRefundTx(ctx context.Context, tx pgx.Tx, pid uuid.UUID, p *domain.Pa
 		}
 		if lookupErr != nil && !errors.Is(lookupErr, pgx.ErrNoRows) {
 			return fmt.Errorf("check refund idempotency under lock: %w", lookupErr)
+		}
+	}
+
+	// Correction & non-positive payment guards: run immediately after idempotency replay
+	// and before EvalGatewayRefundEligibility so corrected replacement payments (provider="manual",
+	// provider_payment_at=nil) fail with 409 Conflict rather than 400 missing timestamp.
+	hasCorr, corrErr := txPayRepo.HasCorrectionParticipation(ctx, p.ID)
+	if corrErr != nil {
+		return fmt.Errorf("check financial correction participation: %w", corrErr)
+	}
+	if hasCorr {
+		return &refundValidationErr{
+			msg:    "payment is involved in a financial correction and cannot be refunded via gateway",
+			status: http.StatusConflict,
+		}
+	}
+	if paymentAmt <= 0 {
+		return &refundValidationErr{
+			msg:    "non-positive payment is not eligible for gateway refund",
+			status: http.StatusBadRequest,
+			code:   apierr.CodePaymentRefundNotEligible,
 		}
 	}
 

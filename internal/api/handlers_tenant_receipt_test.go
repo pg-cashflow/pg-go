@@ -175,6 +175,69 @@ func TestTenantPaymentReceipt(t *testing.T) {
 		},
 	}
 
+	otherPropID := uuid.New()
+	crossPropPaymentID := uuid.New()
+	nilPropPaymentID := uuid.New()
+	store.payments[crossPropPaymentID] = &domain.Payment{
+		ID:         crossPropPaymentID,
+		PropertyID: &otherPropID,
+		DueID:      dueAID,
+		TenantID:   tenantA.ID,
+		Amount:     1500000,
+		MatchedBy:  domain.MatchedByDueCode,
+		MatchedAt:  paymentA.MatchedAt,
+	}
+	store.payments[nilPropPaymentID] = &domain.Payment{
+		ID:         nilPropPaymentID,
+		PropertyID: nil,
+		DueID:      dueAID,
+		TenantID:   tenantA.ID,
+		Amount:     1500000,
+		MatchedBy:  domain.MatchedByDueCode,
+		MatchedAt:  paymentA.MatchedAt,
+	}
+
+	for _, tc := range []struct {
+		name           string
+		currentTenant  *domain.Tenant
+		paymentStore   api.PaymentStore
+		pathParam      string
+		expectedStatus int
+		verifyBody     func(t *testing.T, body []byte)
+	}{} {
+		_ = tc
+	}
+	tests = append(tests,
+		struct {
+			name           string
+			currentTenant  *domain.Tenant
+			paymentStore   api.PaymentStore
+			pathParam      string
+			expectedStatus int
+			verifyBody     func(t *testing.T, body []byte)
+		}{
+			name:           "Cross-property payment for same tenant returns 404",
+			currentTenant:  tenantA,
+			paymentStore:   store,
+			pathParam:      crossPropPaymentID.String(),
+			expectedStatus: http.StatusNotFound,
+		},
+		struct {
+			name           string
+			currentTenant  *domain.Tenant
+			paymentStore   api.PaymentStore
+			pathParam      string
+			expectedStatus int
+			verifyBody     func(t *testing.T, body []byte)
+		}{
+			name:           "Nil property_id payment fails closed with 404",
+			currentTenant:  tenantA,
+			paymentStore:   store,
+			pathParam:      nilPropPaymentID.String(),
+			expectedStatus: http.StatusNotFound,
+		},
+	)
+
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			router, _ := setupTenantReceiptRouter(t, tc.paymentStore, tc.currentTenant)
@@ -191,5 +254,116 @@ func TestTenantPaymentReceipt(t *testing.T) {
 				tc.verifyBody(t, w.Body.Bytes())
 			}
 		})
+	}
+}
+
+type stubReceiptGatewayRepo struct {
+	api.GatewayPaymentRepo
+	refunds map[uuid.UUID][]domain.GatewayRefund
+	err     error
+}
+
+func (s *stubReceiptGatewayRepo) ListRefundsByPayment(_ context.Context, paymentID uuid.UUID) ([]domain.GatewayRefund, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.refunds[paymentID], nil
+}
+
+func TestTenantPaymentReceipt_EligibilityAndRefunds(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	propID := uuid.New()
+	tenant := &domain.Tenant{ID: uuid.New(), PropertyID: propID, Status: domain.TenantStatusActive}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	unappliedID := uuid.New()
+	zeroMatchedID := uuid.New()
+	pendingOnlyID := uuid.New()
+	partialID := uuid.New()
+	fullID := uuid.New()
+	overRefundID := uuid.New()
+
+	pStore := &stubReceiptPaymentStore{payments: map[uuid.UUID]*domain.Payment{
+		unappliedID:   {ID: unappliedID, PropertyID: &propID, TenantID: tenant.ID, Amount: 100000, MatchedAt: now, IsUnapplied: true},
+		zeroMatchedID: {ID: zeroMatchedID, PropertyID: &propID, TenantID: tenant.ID, Amount: 100000, IsUnapplied: false},
+		pendingOnlyID: {ID: pendingOnlyID, PropertyID: &propID, TenantID: tenant.ID, Amount: 100000, MatchedAt: now},
+		partialID:     {ID: partialID, PropertyID: &propID, TenantID: tenant.ID, Amount: 100000, MatchedAt: now},
+		fullID:        {ID: fullID, PropertyID: &propID, TenantID: tenant.ID, Amount: 100000, MatchedAt: now},
+		overRefundID:  {ID: overRefundID, PropertyID: &propID, TenantID: tenant.ID, Amount: 100000, MatchedAt: now},
+	}}
+	gRepo := &stubReceiptGatewayRepo{refunds: map[uuid.UUID][]domain.GatewayRefund{
+		pendingOnlyID: {
+			{AmountPaise: 40000, Status: domain.RefundStatusPending},
+			{AmountPaise: 10000, Status: domain.RefundStatusFailed},
+			{AmountPaise: 5000, Status: domain.RefundStatusCancelled},
+		},
+		partialID: {
+			{AmountPaise: 30000, Status: domain.RefundStatusSucceeded},
+			{AmountPaise: 10000, Status: domain.RefundStatusPending},
+		},
+		fullID: {
+			{AmountPaise: 100000, Status: domain.RefundStatusSucceeded},
+		},
+		overRefundID: {
+			{AmountPaise: 120000, Status: domain.RefundStatusSucceeded},
+		},
+	}}
+
+	h := &api.Handlers{Deps: api.Deps{PaymentStore: pStore, GatewayPaymentRepo: gRepo}}
+	r := gin.New()
+	r.GET("/api/tenant/payments/:id/receipt", func(c *gin.Context) {
+		c.Set(auth.ContextTenantKey, tenant)
+		h.TenantPaymentReceipt(c)
+	})
+
+	call := func(id uuid.UUID) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/tenant/payments/"+id.String()+"/receipt", nil))
+		return w
+	}
+
+	if w := call(unappliedID); w.Code != http.StatusNotFound {
+		t.Fatalf("unapplied payment must return 404, got %d", w.Code)
+	}
+	if w := call(zeroMatchedID); w.Code != http.StatusNotFound {
+		t.Fatalf("zero matched_at must return 404, got %d", w.Code)
+	}
+	if w := call(overRefundID); w.Code != http.StatusInternalServerError {
+		t.Fatalf("over-refund must return 500 integrity error, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp struct {
+		Receipt struct {
+			Status             string `json:"receipt_status"`
+			AmountPaise        int64  `json:"amount_paise"`
+			RefundedPaise      int64  `json:"refunded_amount_paise"`
+			PendingRefundPaise int64  `json:"pending_refund_amount_paise"`
+			NetPaise           int64  `json:"net_amount_paise"`
+		} `json:"receipt"`
+	}
+
+	wPend := call(pendingOnlyID)
+	_ = json.Unmarshal(wPend.Body.Bytes(), &resp)
+	if wPend.Code != http.StatusOK || resp.Receipt.Status != "paid" || resp.Receipt.RefundedPaise != 0 || resp.Receipt.NetPaise != 100000 || resp.Receipt.PendingRefundPaise != 40000 {
+		t.Fatalf("pending-only refund mismatch: code=%d body=%s", wPend.Code, wPend.Body.String())
+	}
+
+	wPart := call(partialID)
+	resp.Receipt = struct {
+		Status             string `json:"receipt_status"`
+		AmountPaise        int64  `json:"amount_paise"`
+		RefundedPaise      int64  `json:"refunded_amount_paise"`
+		PendingRefundPaise int64  `json:"pending_refund_amount_paise"`
+		NetPaise           int64  `json:"net_amount_paise"`
+	}{}
+	_ = json.Unmarshal(wPart.Body.Bytes(), &resp)
+	if wPart.Code != http.StatusOK || resp.Receipt.Status != "partially_refunded" || resp.Receipt.RefundedPaise != 30000 || resp.Receipt.NetPaise != 70000 || resp.Receipt.PendingRefundPaise != 10000 {
+		t.Fatalf("partial refund mismatch: code=%d body=%s", wPart.Code, wPart.Body.String())
+	}
+
+	wFull := call(fullID)
+	_ = json.Unmarshal(wFull.Body.Bytes(), &resp)
+	if wFull.Code != http.StatusOK || resp.Receipt.Status != "refunded" || resp.Receipt.RefundedPaise != 100000 || resp.Receipt.NetPaise != 0 {
+		t.Fatalf("full refund mismatch: code=%d body=%s", wFull.Code, wFull.Body.String())
 	}
 }

@@ -3,6 +3,7 @@ package notification
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"testing"
 	"time"
 
@@ -175,4 +176,82 @@ func TestResolver_EventMappings(t *testing.T) {
 	if err != nil || len(unknownNotifs) != 0 {
 		t.Fatalf("expected nil, nil on unknown event, got notifs=%v, err=%v", unknownNotifs, err)
 	}
+}
+
+type mockPlatformOpsLookup struct {
+	mockUserLookup
+	platformOps []domain.User
+	opsErr      error
+}
+
+func (m *mockPlatformOpsLookup) ListPlatformOps(context.Context) ([]domain.User, error) {
+	if m.opsErr != nil {
+		return nil, m.opsErr
+	}
+	return m.platformOps, nil
+}
+
+func TestResolver_ReconcilingAlert(t *testing.T) {
+	ctx := context.Background()
+	propID := uuid.New()
+	evt := &domain.OutboxEvent{
+		EventType:  string(domain.EvtReconcilingAlert),
+		PropertyID: propID,
+	}
+
+	t.Run("resolves active platform_ops users to /platform/finance", func(t *testing.T) {
+		ops1 := uuid.New()
+		ops2 := uuid.New()
+		resolver := NewResolver(&mockPlatformOpsLookup{
+			platformOps: []domain.User{
+				{ID: ops1, Role: domain.RolePlatformOps},
+				{ID: ops2, Role: domain.RolePlatformOps},
+			},
+		})
+
+		notifs, err := resolver.Resolve(ctx, evt)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(notifs) != 2 {
+			t.Fatalf("expected 2 notifications, got %d", len(notifs))
+		}
+		for i, wantID := range []uuid.UUID{ops1, ops2} {
+			if notifs[i].RecipientID != wantID ||
+				notifs[i].PropertyID != propID ||
+				notifs[i].Type != "reconciling_alert" ||
+				notifs[i].DeepLink != "/platform/finance" ||
+				!notifs[i].IsActionRequired {
+				t.Fatalf("unexpected notification[%d]: %+v", i, notifs[i])
+			}
+		}
+	})
+
+	t.Run("zero platform_ops users returns empty slice and nil error", func(t *testing.T) {
+		resolver := NewResolver(&mockPlatformOpsLookup{})
+		notifs, err := resolver.Resolve(ctx, evt)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(notifs) != 0 {
+			t.Fatalf("expected 0 notifications, got %d", len(notifs))
+		}
+	})
+
+	t.Run("ListPlatformOps error propagates", func(t *testing.T) {
+		resolver := NewResolver(&mockPlatformOpsLookup{
+			opsErr: errors.New("platform ops query failed"),
+		})
+		if _, err := resolver.Resolve(ctx, evt); err == nil {
+			t.Fatal("expected error when ListPlatformOps fails")
+		}
+	})
+
+	t.Run("user lookup without platformOpsLookup skips cleanly", func(t *testing.T) {
+		resolver := NewResolver(&mockUserLookup{})
+		notifs, err := resolver.Resolve(ctx, evt)
+		if err != nil || len(notifs) != 0 {
+			t.Fatalf("expected nil, nil when platformOpsLookup unsupported, got notifs=%v err=%v", notifs, err)
+		}
+	})
 }

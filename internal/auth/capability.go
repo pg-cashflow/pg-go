@@ -146,7 +146,7 @@ func requireCapabilityInternal(checker CapabilityChecker, forceFresh bool, caps 
 		}
 
 		if !allowed {
-			apierr.Abort(c, http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden)
+			apierr.Abort(c, http.StatusForbidden, "forbidden", apierr.CodeAuthCapabilityDenied)
 			return
 		}
 		c.Next()

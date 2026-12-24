@@ -94,6 +94,10 @@ func paymentClientErr(err error) error {
 		return clientErrWithCode(http.StatusBadRequest, err.Error(), apierr.CodePaymentDueNotOpen)
 	case errors.Is(err, payment.ErrPropertyMismatch):
 		return clientErr(http.StatusNotFound, "payment not found for property")
+	case errors.Is(err, payment.ErrPaymentAlreadyCorrected), errors.Is(err, payment.ErrPaymentHasRefunds):
+		return clientErr(http.StatusConflict, err.Error())
+	case errors.Is(err, payment.ErrCorrectionIneligible):
+		return clientErr(http.StatusBadRequest, err.Error())
 	default:
 		return err
 	}

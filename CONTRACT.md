@@ -34,6 +34,7 @@ The full canonical registry of domain-qualified error codes is documented below:
 | `auth.accessRevoked`            | 403         | Auth        | Tenant vacated or session revoked via token version bump                         |
 | `auth.profileIncomplete`        | 403         | Auth        | Tenant profile not yet completed                                                 |
 | `auth.forbidden`                | 403         | Auth        | Caller lacks required role or scope                                              |
+| `auth.capabilityDenied`         | 403         | Auth        | Manager lacks required feature capability grant                                  |
 | `auth.alreadyActivated`         | 403         | Auth        | Tenant already activated                                                         |
 | `auth.invalidOtp`               | 401         | Auth        | Invalid OTP code submitted                                                       |
 | `auth.otpExpired`               | 401         | Auth        | OTP code has expired                                                             |
@@ -979,6 +980,7 @@ Validation & error responses:
 | **Auth**        | `auth.accessRevoked`            | 403         | User sessions revoked or tenant marked vacated                                                |
 | **Auth**        | `auth.profileIncomplete`        | 403         | Tenant profile not yet completed via `/api/join`                                              |
 | **Auth**        | `auth.forbidden`                | 403         | JWT role does not have permission for the endpoint                                            |
+| **Auth**        | `auth.capabilityDenied`         | 403         | Manager does not hold the required feature capability grant for the endpoint                  |
 | **Auth**        | `auth.alreadyActivated`         | 403         | Pending join endpoint called with an already active tenant                                    |
 | **Auth**        | `auth.invalidOtp`               | 401         | Provided OTP code does not match stored hash                                                  |
 | **Auth**        | `auth.otpExpired`               | 401         | Provided OTP code has exceeded TTL                                                            |
