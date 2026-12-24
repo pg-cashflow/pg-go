@@ -1,0 +1,19 @@
+warning: in the working copy of 'internal/web/dist/index.html', LF will be replaced by CRLF the next time Git touches it
+[1mdiff --git a/internal/web/dist/index.html b/internal/web/dist/index.html[m
+[1mindex f4ed5ee..2bb21e5 100644[m
+[1m--- a/internal/web/dist/index.html[m
+[1m+++ b/internal/web/dist/index.html[m
+[36m@@ -33,11 +33,8 @@[m
+     />[m
+     <meta name="twitter:card" content="summary" />[m
+     <title>PG Cashflow — Rent ledger for Indian PGs</title>[m
+[31m-    <script type="module" crossorigin src="/assets/index-aIjbG-KM.js"></script>[m
+[31m-    <link rel="modulepreload" crossorigin href="/assets/createLucideIcon-CyqLkqud.js">[m
+[31m-    <link rel="modulepreload" crossorigin href="/assets/useStore-Cgr6YHTj.js">[m
+[31m-    <link rel="modulepreload" crossorigin href="/assets/useRouter-D6elSc-3.js">[m
+[31m-    <link rel="stylesheet" crossorigin href="/assets/index-lLrzdu-G.css">[m
+[32m+[m[32m    <script type="module" crossorigin src="/assets/index-CeoPxNAj.js"></script>[m
+[32m+[m[32m    <link rel="stylesheet" crossorigin href="/assets/index-B9Y0yivU.css">[m
+   <link rel="manifest" href="/manifest.webmanifest"><script id="vite-plugin-pwa:register-sw" src="/registerSW.js"></script></head>[m
+   <body[m
+     class="min-h-screen overscroll-contain touch-manipulation antialiased"[m
