@@ -179,3 +179,36 @@ func NormalizeRefundStatus(raw string) string {
 		return RefundStatusPending
 	}
 }
+
+// Receipt and reconciliation status constants shared across Passbook (GET /tenant/payments)
+// and Receipt (GET /tenant/payments/:id/receipt) per v2 design §5.
+const (
+	ReceiptStatusPaid              = "paid"
+	ReceiptStatusPartiallyRefunded = "partially_refunded"
+	ReceiptStatusRefunded          = "refunded"
+	ReceiptStatusReversed          = "reversed"
+	ReceiptStatusReversalEntry     = "reversal_entry"
+
+	ReconciliationStatusClear   = "clear"
+	ReconciliationStatusPending = "pending"
+)
+
+// PaymentRefundAggregate holds non-truncated SQL refund aggregates for a single payment.
+type PaymentRefundAggregate struct {
+	PaymentID          uuid.UUID
+	RefundedPaise      int64
+	PendingRefundPaise int64
+	MinAmountPaise     int64
+}
+
+// PaymentCorrectionRoles records how a payment participates in financial_corrections.
+type PaymentCorrectionRoles struct {
+	IsOriginal  bool
+	IsReversal  bool
+	IsCorrected bool
+}
+
+// Any reports whether the payment participates in any role of a financial correction.
+func (r PaymentCorrectionRoles) Any() bool {
+	return r.IsOriginal || r.IsReversal || r.IsCorrected
+}

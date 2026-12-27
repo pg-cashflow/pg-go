@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"regexp"
@@ -176,6 +177,138 @@ func (h *Handlers) TenantDueQR(c *gin.Context) {
 	h.serveDueQR(c, false)
 }
 
+type paymentReceiptSummary struct {
+	ReceiptStatus        string
+	ReconciliationStatus string
+	RefundedPaise        int64
+	PendingRefundPaise   int64
+	NetAmountPaise       int64
+}
+
+var (
+	errNegativeRefundAmount = errors.New("receipt integrity error: negative refund amount")
+	errRefundExceedsPayment = errors.New("receipt integrity error: refunds exceed payment amount")
+)
+
+func isReversalLedgerRow(p domain.Payment, corr domain.PaymentCorrectionRoles) bool {
+	return p.Amount <= 0 || p.Provider == "correction" || corr.IsReversal
+}
+
+// derivePaymentReceiptSummary computes identical receipt_status, reconciliation_status,
+// and refund/net totals for both Passbook (GET /tenant/payments) and Receipt (GET /tenant/payments/:id/receipt).
+func derivePaymentReceiptSummary(
+	p domain.Payment,
+	agg domain.PaymentRefundAggregate,
+	corr domain.PaymentCorrectionRoles,
+	hasOpenException bool,
+	exceptionLookupAvailable bool,
+) (paymentReceiptSummary, error) {
+	if agg.MinAmountPaise < 0 {
+		return paymentReceiptSummary{}, errNegativeRefundAmount
+	}
+
+	reconStatus := domain.ReconciliationStatusClear
+	if hasOpenException || (!exceptionLookupAvailable && corr.Any() && agg.RefundedPaise > 0) {
+		reconStatus = domain.ReconciliationStatusPending
+	}
+
+	if isReversalLedgerRow(p, corr) {
+		return paymentReceiptSummary{
+			ReceiptStatus:        domain.ReceiptStatusReversalEntry,
+			ReconciliationStatus: reconStatus,
+			RefundedPaise:        agg.RefundedPaise,
+			PendingRefundPaise:   agg.PendingRefundPaise,
+			NetAmountPaise:       0,
+		}, nil
+	}
+
+	// Never silently clamp negative net retained amount: fail closed as an integrity exception.
+	if agg.RefundedPaise > p.Amount {
+		return paymentReceiptSummary{}, errRefundExceedsPayment
+	}
+
+	netAmountPaise := p.Amount - agg.RefundedPaise
+	receiptStatus := domain.ReceiptStatusPaid
+	if corr.IsOriginal {
+		receiptStatus = domain.ReceiptStatusReversed
+	} else if agg.RefundedPaise == p.Amount && p.Amount > 0 {
+		receiptStatus = domain.ReceiptStatusRefunded
+	} else if agg.RefundedPaise > 0 {
+		receiptStatus = domain.ReceiptStatusPartiallyRefunded
+	}
+
+	return paymentReceiptSummary{
+		ReceiptStatus:        receiptStatus,
+		ReconciliationStatus: reconStatus,
+		RefundedPaise:        agg.RefundedPaise,
+		PendingRefundPaise:   agg.PendingRefundPaise,
+		NetAmountPaise:       netAmountPaise,
+	}, nil
+}
+
+func (h *Handlers) loadPaymentBatchParityData(
+	ctx context.Context,
+	paymentIDs []uuid.UUID,
+) (
+	aggs map[uuid.UUID]domain.PaymentRefundAggregate,
+	corrs map[uuid.UUID]domain.PaymentCorrectionRoles,
+	openExcs map[uuid.UUID]bool,
+	excAvailable bool,
+	err error,
+) {
+	aggs = make(map[uuid.UUID]domain.PaymentRefundAggregate, len(paymentIDs))
+	corrs = make(map[uuid.UUID]domain.PaymentCorrectionRoles, len(paymentIDs))
+	if h.GatewayPaymentRepo == nil {
+		return nil, nil, nil, false, errors.New("refund status unavailable")
+	}
+	if len(paymentIDs) == 0 {
+		return aggs, corrs, map[uuid.UUID]bool{}, true, nil
+	}
+
+	if batchAgg, ok := h.GatewayPaymentRepo.(interface {
+		GetPaymentRefundAggregatesBatch(ctx context.Context, paymentIDs []uuid.UUID) (map[uuid.UUID]domain.PaymentRefundAggregate, error)
+	}); ok {
+		aggs, err = batchAgg.GetPaymentRefundAggregatesBatch(ctx, paymentIDs)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+	} else if singleAgg, ok := h.GatewayPaymentRepo.(interface {
+		GetPaymentRefundAggregates(ctx context.Context, paymentID uuid.UUID) (refundedPaise int64, reservedPaise int64, err error)
+	}); ok && len(paymentIDs) == 1 {
+		rf, res, sErr := singleAgg.GetPaymentRefundAggregates(ctx, paymentIDs[0])
+		if sErr != nil {
+			return nil, nil, nil, false, sErr
+		}
+		aggs[paymentIDs[0]] = domain.PaymentRefundAggregate{
+			PaymentID:          paymentIDs[0],
+			RefundedPaise:      rf,
+			PendingRefundPaise: res,
+		}
+	} else {
+		return nil, nil, nil, false, errors.New("non-truncated refund aggregate query unavailable")
+	}
+
+	if batchCorr, ok := h.GatewayPaymentRepo.(interface {
+		GetPaymentCorrectionRolesBatch(ctx context.Context, paymentIDs []uuid.UUID) (map[uuid.UUID]domain.PaymentCorrectionRoles, error)
+	}); ok {
+		corrs, err = batchCorr.GetPaymentCorrectionRolesBatch(ctx, paymentIDs)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+	}
+
+	if batchExc, ok := h.GatewayPaymentRepo.(interface {
+		GetOpenReconciliationExceptionsBatch(ctx context.Context, paymentIDs []uuid.UUID) (map[uuid.UUID]bool, bool, error)
+	}); ok {
+		openExcs, excAvailable, err = batchExc.GetOpenReconciliationExceptionsBatch(ctx, paymentIDs)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+	}
+
+	return aggs, corrs, openExcs, excAvailable, nil
+}
+
 // TenantPayments handles GET /tenant/payments.
 func (h *Handlers) TenantPayments(c *gin.Context) {
 	t := tenantFromContext(c)
@@ -189,10 +322,41 @@ func (h *Handlers) TenantPayments(c *gin.Context) {
 		return
 	}
 
+	paymentIDs := make([]uuid.UUID, 0, len(list))
+	for _, p := range list {
+		if !p.IsUnapplied {
+			paymentIDs = append(paymentIDs, p.ID)
+		}
+	}
+
+	var (
+		aggs         map[uuid.UUID]domain.PaymentRefundAggregate
+		corrs        map[uuid.UUID]domain.PaymentCorrectionRoles
+		openExcs     map[uuid.UUID]bool
+		excAvailable bool
+	)
+	if len(paymentIDs) > 0 {
+		if h.GatewayPaymentRepo == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "refund status unavailable"})
+			return
+		}
+		var bErr error
+		aggs, corrs, openExcs, excAvailable, bErr = h.loadPaymentBatchParityData(ctx, paymentIDs)
+		if bErr != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "refund status unavailable"})
+			return
+		}
+	}
+
 	type TenantPaymentResponseItem struct {
 		domain.Payment
-		UIStatus      string `json:"ui_status,omitempty"`
-		StatusMessage string `json:"status_message,omitempty"`
+		UIStatus                string `json:"ui_status,omitempty"`
+		StatusMessage           string `json:"status_message,omitempty"`
+		ReceiptStatus           string `json:"receipt_status,omitempty"`
+		ReconciliationStatus    string `json:"reconciliation_status,omitempty"`
+		RefundedAmountPaise     int64  `json:"refunded_amount_paise"`
+		PendingRefundAmountPaise int64 `json:"pending_refund_amount_paise"`
+		NetAmountPaise          int64  `json:"net_amount_paise"`
 	}
 
 	knownPaymentIDs := make(map[uuid.UUID]bool)
@@ -203,7 +367,21 @@ func (h *Handlers) TenantPayments(c *gin.Context) {
 		if p.IsUnapplied {
 			item.UIStatus = "HELD_UNAPPLIED"
 			item.StatusMessage = domain.TenantUIStatusHeld
+			item.ReconciliationStatus = domain.ReconciliationStatusClear
+			item.NetAmountPaise = p.Amount
+			respPayments = append(respPayments, item)
+			continue
 		}
+		summary, sErr := derivePaymentReceiptSummary(p, aggs[p.ID], corrs[p.ID], openExcs[p.ID], excAvailable)
+		if sErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": sErr.Error()})
+			return
+		}
+		item.ReceiptStatus = summary.ReceiptStatus
+		item.ReconciliationStatus = summary.ReconciliationStatus
+		item.RefundedAmountPaise = summary.RefundedPaise
+		item.PendingRefundAmountPaise = summary.PendingRefundPaise
+		item.NetAmountPaise = summary.NetAmountPaise
 		respPayments = append(respPayments, item)
 	}
 
@@ -230,8 +408,10 @@ func (h *Handlers) TenantPayments(c *gin.Context) {
 								IsUnapplied: true,
 								CreatedAt:   r.CreatedAt,
 							},
-							UIStatus:      "HELD_UNAPPLIED",
-							StatusMessage: domain.TenantUIStatusHeld,
+							UIStatus:             "HELD_UNAPPLIED",
+							StatusMessage:        domain.TenantUIStatusHeld,
+							ReconciliationStatus: domain.ReconciliationStatusClear,
+							NetAmountPaise:       r.AmountPaise,
 						})
 					}
 				}
@@ -259,57 +439,47 @@ func (h *Handlers) TenantPaymentReceipt(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "payments unavailable"})
 		return
 	}
+	if h.GatewayPaymentRepo == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "refund status unavailable"})
+		return
+	}
 	p, err := h.PaymentStore.GetByID(c.Request.Context(), id)
 	if err != nil || p == nil || p.TenantID != t.ID || p.PropertyID == nil || *p.PropertyID != t.PropertyID || p.IsUnapplied || p.MatchedAt.IsZero() {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		return
 	}
 
-	var refundedPaise int64
-	var pendingRefundPaise int64
-	if h.GatewayPaymentRepo != nil {
-		refunds, rErr := h.GatewayPaymentRepo.ListRefundsByPayment(c.Request.Context(), p.ID)
-		if rErr != nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "refund status unavailable"})
-			return
-		}
-		for _, rf := range refunds {
-			switch domain.NormalizeRefundStatus(rf.Status) {
-			case domain.RefundStatusSucceeded:
-				refundedPaise += rf.AmountPaise
-			case domain.RefundStatusInitiated, domain.RefundStatusPending, domain.RefundStatusOnHold, domain.RefundStatusNeedsReview:
-				pendingRefundPaise += rf.AmountPaise
-			}
-		}
-	}
-
-	// Never silently clamp negative net retained amount: fail closed as an integrity exception.
-	if refundedPaise > p.Amount {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "receipt integrity error: refunds exceed payment amount"})
+	aggs, corrs, openExcs, excAvailable, bErr := h.loadPaymentBatchParityData(c.Request.Context(), []uuid.UUID{p.ID})
+	if bErr != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "refund status unavailable"})
 		return
 	}
 
-	netAmountPaise := p.Amount - refundedPaise
-	receiptStatus := "paid"
-	if refundedPaise == p.Amount && p.Amount > 0 {
-		receiptStatus = "refunded"
-	} else if refundedPaise > 0 {
-		receiptStatus = "partially_refunded"
+	if isReversalLedgerRow(*p, corrs[p.ID]) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+		return
+	}
+
+	summary, sErr := derivePaymentReceiptSummary(*p, aggs[p.ID], corrs[p.ID], openExcs[p.ID], excAvailable)
+	if sErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": sErr.Error()})
+		return
 	}
 
 	receipt := gin.H{
-		"payment_id":                   p.ID,
-		"due_id":                       p.DueID,
-		"tenant_id":                    p.TenantID,
-		"amount_paise":                 p.Amount,
-		"refunded_amount_paise":        refundedPaise,
-		"pending_refund_amount_paise":  pendingRefundPaise,
-		"net_amount_paise":             netAmountPaise,
-		"receipt_status":               receiptStatus,
-		"matched_at":                   p.MatchedAt,
-		"matched_by":                   p.MatchedBy,
-		"upi_txn_id":                   p.UPITxnID,
-		"property_id":                  p.PropertyID,
+		"payment_id":                  p.ID,
+		"due_id":                      p.DueID,
+		"tenant_id":                   p.TenantID,
+		"amount_paise":                p.Amount,
+		"refunded_amount_paise":       summary.RefundedPaise,
+		"pending_refund_amount_paise": summary.PendingRefundPaise,
+		"net_amount_paise":            summary.NetAmountPaise,
+		"receipt_status":              summary.ReceiptStatus,
+		"reconciliation_status":       summary.ReconciliationStatus,
+		"matched_at":                  p.MatchedAt,
+		"matched_by":                  p.MatchedBy,
+		"upi_txn_id":                  p.UPITxnID,
+		"property_id":                 p.PropertyID,
 	}
 	if p.Provider != "" {
 		receipt["provider"] = p.Provider

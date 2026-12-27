@@ -1,4 +1,4 @@
-package postgres
+﻿package postgres
 
 import (
 	"bytes"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
@@ -2100,4 +2101,121 @@ func (r *PaymentRepo) ListByPropertyPaginated(ctx context.Context, propertyID uu
 		out = append(out, *p)
 	}
 	return out, rows.Err()
+}
+
+// GetPaymentRefundAggregatesBatch returns non-truncated SQL refund aggregates for the given payment IDs.
+// It computes succeeded totals, in-flight/pending totals, and MIN(amount_paise) so callers can detect
+// negative refund rows without loading or truncating individual refund records.
+func (r *PaymentRepo) GetPaymentRefundAggregatesBatch(ctx context.Context, paymentIDs []uuid.UUID) (map[uuid.UUID]domain.PaymentRefundAggregate, error) {
+	out := make(map[uuid.UUID]domain.PaymentRefundAggregate, len(paymentIDs))
+	if len(paymentIDs) == 0 {
+		return out, nil
+	}
+	rows, err := r.db.Query(ctx, `
+		SELECT
+			payment_id,
+			COALESCE(SUM(CASE WHEN status = 'succeeded' THEN amount_paise ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status IN ('initiated', 'pending', 'on_hold', 'needs_review') THEN amount_paise ELSE 0 END), 0),
+			COALESCE(MIN(amount_paise), 0)
+		FROM gateway_refunds
+		WHERE payment_id = ANY($1)
+		GROUP BY payment_id`, paymentIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var agg domain.PaymentRefundAggregate
+		if err := rows.Scan(&agg.PaymentID, &agg.RefundedPaise, &agg.PendingRefundPaise, &agg.MinAmountPaise); err != nil {
+			return nil, err
+		}
+		out[agg.PaymentID] = agg
+	}
+	return out, rows.Err()
+}
+
+// GetPaymentCorrectionRolesBatch returns correction participation flags for each payment ID
+// across all three columns (original_payment_id, reversal_payment_id, corrected_payment_id).
+func (r *PaymentRepo) GetPaymentCorrectionRolesBatch(ctx context.Context, paymentIDs []uuid.UUID) (map[uuid.UUID]domain.PaymentCorrectionRoles, error) {
+	out := make(map[uuid.UUID]domain.PaymentCorrectionRoles, len(paymentIDs))
+	if len(paymentIDs) == 0 {
+		return out, nil
+	}
+	rows, err := r.db.Query(ctx, `
+		SELECT original_payment_id, reversal_payment_id, corrected_payment_id
+		FROM financial_corrections
+		WHERE original_payment_id = ANY($1)
+		   OR reversal_payment_id = ANY($1)
+		   OR corrected_payment_id = ANY($1)`, paymentIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	wanted := make(map[uuid.UUID]struct{}, len(paymentIDs))
+	for _, id := range paymentIDs {
+		wanted[id] = struct{}{}
+	}
+	for rows.Next() {
+		var origID uuid.UUID
+		var revID, corrID *uuid.UUID
+		if err := rows.Scan(&origID, &revID, &corrID); err != nil {
+			return nil, err
+		}
+		if _, ok := wanted[origID]; ok {
+			roles := out[origID]
+			roles.IsOriginal = true
+			out[origID] = roles
+		}
+		if revID != nil {
+			if _, ok := wanted[*revID]; ok {
+				roles := out[*revID]
+				roles.IsReversal = true
+				out[*revID] = roles
+			}
+		}
+		if corrID != nil {
+			if _, ok := wanted[*corrID]; ok {
+				roles := out[*corrID]
+				roles.IsCorrected = true
+				out[*corrID] = roles
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+// GetOpenReconciliationExceptionsBatch returns a map of payment IDs that currently have an
+// unresolved (status <> 'resolved') payment_reconciliation_exceptions row.
+// Because migration 180 revokes direct access from pgapp_app (strict Gate 2.1 RLS isolation),
+// an insufficient_privilege (42501) error returns (nil, false, nil) so callers can fall back
+// to conservative conflict derivation without weakening RLS grants.
+func (r *PaymentRepo) GetOpenReconciliationExceptionsBatch(ctx context.Context, paymentIDs []uuid.UUID) (map[uuid.UUID]bool, bool, error) {
+	out := make(map[uuid.UUID]bool)
+	if len(paymentIDs) == 0 {
+		return out, true, nil
+	}
+	rows, err := r.db.Query(ctx, `
+		SELECT DISTINCT payment_id
+		FROM payment_reconciliation_exceptions
+		WHERE payment_id = ANY($1)
+		  AND status <> 'resolved'`, paymentIDs)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pid uuid.UUID
+		if err := rows.Scan(&pid); err != nil {
+			return nil, false, err
+		}
+		out[pid] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return out, true, nil
 }
