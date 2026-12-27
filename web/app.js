@@ -1019,7 +1019,7 @@ async function showTenant(err) {
       <textarea id="hz_desc" rows="2" placeholder="e.g. 2nd floor corridor pipe dripping"></textarea>
       <label>Photo (optional)</label>
       <input type="file" id="hz_photo" accept="image/*">
-      <div class="row"><button id="save_hz">Submit Report</button></div>
+      <div class="row"><button id="save_hz">Send Report</button></div>
       <div id="hz_status"></div>
     </details>
 
@@ -1502,7 +1502,7 @@ async function showManager(err) {
       <div class="checklist-item"><span>Breakfast</span><strong>${hc.breakfast || 0} meals</strong></div>
       <div class="checklist-item"><span>Lunch</span><strong>${hc.lunch || 0} meals</strong></div>
       <div class="checklist-item"><span>Dinner</span><strong>${hc.dinner || 0} meals</strong></div>
-      <div class="checklist-item" style="border-top:1px solid var(--line); font-weight:700;">
+      <div class="checklist-item" style="border-top:1px solid var(--line); font-weight:600;">
         <span>Total RSVP</span><strong>${hc.total || 0}</strong>
       </div>
     </div>`;
@@ -1530,10 +1530,10 @@ async function showManager(err) {
         <div class="checklist-item" data-key="no_appliances"><span>No prohibited appliances (heaters/induction)</span><input type="checkbox" checked></div>
       </div>
       <div class="photo-fail-box hidden" id="photo_fail_box">
-        <label style="color:#b91c1c;font-weight:700;">Photo proof is mandatory for any failed item:</label>
+        <label style="color:#b91c1c;font-weight:600;">Photo proof is mandatory for any failed item:</label>
         <input type="file" id="ins_photo" accept="image/*">
       </div>
-      <div class="row"><button id="submit_ins">Submit Inspection</button></div>
+      <div class="row"><button id="submit_ins">Save Inspection</button></div>
       <div id="ins_status"></div>
     </div>`;
 

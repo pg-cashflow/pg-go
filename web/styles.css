@@ -9,10 +9,10 @@
   --warn: #8a5a00;
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.45 system-ui, sans-serif; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
 #app { max-width: 40rem; margin: 0 auto; padding: 1rem 1rem 4rem; }
-h1 { font-size: 1.35rem; margin: 0 0 .5rem; }
-h2 { font-size: 1.05rem; margin: 1.25rem 0 .5rem; }
+h1 { font-size: 1.35rem; line-height: 1.2; font-weight: 600; margin: 0 0 .5rem; }
+h2 { font-size: 1.05rem; line-height: 1.25; font-weight: 600; margin: 1.25rem 0 .5rem; }
 p { color: var(--muted); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin: .75rem 0; }
 label { display: block; font-size: .85rem; margin: .6rem 0 .25rem; }
@@ -29,7 +29,7 @@ button.ghost { background: transparent; color: var(--muted); }
 .err { color: #8b1a1a; background: #fdecea; padding: .6rem .75rem; border-radius: 8px; }
 .ok { color: var(--ok); }
 .muted { color: var(--muted); font-size: .9rem; }
-.amt { font-size: 1.75rem; font-weight: 700; margin: .35rem 0; }
+.amt { font-size: 1.75rem; line-height: 1.2; font-weight: 600; margin: .35rem 0; }
 img.qr { width: 220px; height: 220px; background: #fff; padding: .4rem; border-radius: 8px; display: block; margin: .5rem 0; }
 nav.tabs { display: flex; gap: .35rem; margin: .75rem 0 1rem; flex-wrap: wrap; }
 nav.tabs button { background: #fff; color: var(--ink); border: 1px solid var(--line); }
@@ -38,16 +38,17 @@ nav.tabs button.on { background: var(--ink); color: #fff; }
 
 /* Gamification & Perks styling */
 .points-banner {
-  background: linear-gradient(135deg, #1e293b, #0f172a);
+  background: var(--ink);
+  border: 1px solid var(--ink);
   color: #fff;
   border-radius: 12px;
-  padding: 1.1rem;
+  padding: 1rem;
   margin: .75rem 0;
   display: flex;
   justify-content: space-between;
   align-items: center;
 }
-.points-banner .pts { font-size: 1.7rem; font-weight: 800; color: #facc15; }
+.points-banner .pts { font-size: 1.7rem; line-height: 1.2; font-weight: 600; color: #facc15; }
 .streak-pill {
   background: rgba(255,255,255,0.15);
   padding: .35rem .65rem;
@@ -119,14 +120,14 @@ input:checked + .slider:before { transform: translateX(20px); }
   padding: .85rem .9rem;
   display: flex;
   flex-direction: column;
-  transition: transform .15s ease, box-shadow .15s ease;
+  transition: transform .15s ease, opacity .15s ease;
 }
 .kpi-card:hover {
   transform: translateY(-2px);
   box-shadow: 0 4px 12px rgba(0,0,0,0.05);
 }
 .kpi-card.accent-green {
-  background: linear-gradient(145deg, #f0fdf4, #dcfce7);
+  background: #f0fdf4;
   border-color: #86efac;
 }
 .kpi-card.accent-green .kpi-num {
@@ -141,7 +142,7 @@ input:checked + .slider:before { transform: translateX(20px); }
 }
 .kpi-num {
   font-size: 1.6rem;
-  font-weight: 800;
+  font-weight: 600;
   color: var(--ink);
   margin: .25rem 0 .15rem;
   line-height: 1.1;
@@ -199,9 +200,9 @@ input:checked + .slider:before { transform: translateX(20px); }
 }
 .bar-chart-fill {
   height: 100%;
-  background: linear-gradient(90deg, #10b981, #059669);
+  background: #166534;
   border-radius: 9999px;
-  transition: width .4s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: transform .3s cubic-bezier(0.4, 0, 0.2, 1), opacity .3s ease;
 }
 .bar-chart-labels {
   display: flex;
@@ -226,7 +227,7 @@ input:checked + .slider:before { transform: translateX(20px); }
   font-size: .82rem;
   border: 1px solid var(--line);
   background: #fff;
-  transition: all .15s ease;
+  transition: transform .15s ease, opacity .15s ease;
   user-select: none;
 }
 .room-pill:hover {
@@ -255,10 +256,10 @@ input:checked + .slider:before { transform: translateX(20px); }
   flex-shrink: 0;
 }
 .room-pill .room-num {
-  font-weight: 700;
+  font-weight: 600;
 }
 .room-pill .room-beds-tag {
-  font-size: .72rem;
+  font-size: .75rem;
   opacity: .9;
 }
 .btn-xs {
@@ -276,7 +277,7 @@ input:checked + .slider:before { transform: translateX(20px); }
 /* Keyboard Navigation for Owner Ledger */
 .card.keyboard-selected {
   outline: 2px solid var(--accent);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.07);
   transform: translateY(-2px);
   background: #fffef9;
 }
@@ -305,13 +306,21 @@ input:checked + .slider:before { transform: translateX(20px); }
 }
 .active-tag {
   display: inline-block;
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   font-family: monospace;
-  font-weight: 700;
+  font-weight: 600;
   color: #fff;
   background: var(--accent);
-  padding: 0.1rem 0.4rem;
-  border-radius: 9999px;
+  padding: 0.125rem 0.5rem;
+  border-radius: 4px;
   margin-left: 0.5rem;
   vertical-align: middle;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
