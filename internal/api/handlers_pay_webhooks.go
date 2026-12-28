@@ -452,18 +452,6 @@ func (h *Handlers) handlePaymentSuccessWebhook(c *gin.Context, succ cashfree.Suc
 		return
 	}
 
-	// Verify currency is INR (fail closed on empty or non-INR)
-	curr := strings.ToUpper(strings.TrimSpace(succ.PaymentCurrency))
-	if curr != "INR" {
-		reason := fmt.Sprintf("invalid payment_currency: %q", succ.PaymentCurrency)
-		slog.Default().Error("ALERT: payment success webhook rejected (anomaly detected)", "order_id", succ.OrderID, "currency", succ.PaymentCurrency, "reason", reason)
-		if h.GatewayPaymentRepo != nil && evtRecord.ID != uuid.Nil {
-			_ = h.GatewayPaymentRepo.UpdateWebhookEventStatus(ctx, evtRecord.ID, "rejected", &reason)
-		}
-		c.Status(http.StatusOK)
-		return
-	}
-
 	intent, err := h.lookupWebhookIntentByOrderID(ctx, succ.OrderID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {

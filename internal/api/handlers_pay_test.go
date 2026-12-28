@@ -329,18 +329,27 @@ func TestCashfreeWebhook_RejectsEmptyOrNonINRCurrency(t *testing.T) {
 			}}
 
 			payload := fmt.Sprintf(`{"type":"PAYMENT_SUCCESS_WEBHOOK","data":{"order":{"order_id":"pg-CURR-1","order_currency":%q},"payment":{"cf_payment_id":"9","payment_amount":10.5,"payment_status":"SUCCESS","payment_currency":%q,"bank_reference":"UTR1"}}}`, tc.orderCurrency, tc.paymentCurrency)
-			code := postSignedWebhook(t, h, payload)
+			r := gin.New()
+			r.POST("/webhooks/cashfree", h.CashfreeWebhook)
+			ts := fmt.Sprintf("%d", time.Now().Unix())
+			req := httptest.NewRequest(http.MethodPost, "/webhooks/cashfree", bytes.NewBufferString(payload))
+			req.Header.Set("x-webhook-timestamp", ts)
+			req.Header.Set("x-webhook-signature", sign("whsec", ts+payload))
+			req.Header.Set("x-idempotency-key", "idemp_curr_"+tc.name)
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			code := w.Code
 			if code != http.StatusOK {
 				t.Fatalf("expected HTTP 200 to acknowledge webhook, got %d", code)
 			}
 			if pay.n != 0 {
 				t.Fatalf("expected payment not to settle, but settled %d times", pay.n)
 			}
-			if gwRepo.lastStatus != "rejected" {
-				t.Fatalf("expected webhook status 'rejected', got %q", gwRepo.lastStatus)
+			if gwRepo.lastStatus != "unmatched" {
+				t.Fatalf("expected webhook status 'unmatched' (quarantined via OrderSettlementService), got %q", gwRepo.lastStatus)
 			}
-			if !strings.Contains(gwRepo.lastReason, "payment_currency") {
-				t.Fatalf("expected rejection reason to mention payment_currency, got %q", gwRepo.lastReason)
+			if gwRepo.recordProcessedCount != 0 {
+				t.Fatalf("expected RecordProcessedEvent skipped on quarantined webhook, got %d", gwRepo.recordProcessedCount)
 			}
 		})
 	}

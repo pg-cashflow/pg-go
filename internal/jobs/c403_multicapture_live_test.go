@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/payment"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
@@ -96,6 +97,13 @@ func TestC403_Live_MultipleCapturesSingleOrder_And_NonINRCurrency(t *testing.T) 
 	})
 
 	payRepo := postgres.NewPaymentRepo(pool)
+	intentRepo := postgres.NewPaymentIntentRepo(pool)
+	settler := payment.NewOrderSettlementService(payment.OrderSettlementConfig{
+		Pool:               pool,
+		TxRole:             postgres.DBRoleMaint,
+		GatewayPaymentRepo: payRepo,
+		IntentStore:        intentRepo,
+	})
 
 	t.Run("three captures on single order and repeated polling preserve individual captures", func(t *testing.T) {
 		intents := []domain.PaymentIntent{
@@ -112,7 +120,7 @@ func TestC403_Live_MultipleCapturesSingleOrder_And_NonINRCurrency(t *testing.T) 
 		job := &CashfreePollJob{
 			Intents:           &batch2PollIntentRepo{intents: intents},
 			Client:            &batch2PollFetcher{err: multiErr},
-			OrderSettler:      &batch2PollSettler{},
+			OrderSettler:      settler,
 			UnmatchedReceipts: payRepo,
 		}
 
@@ -189,24 +197,58 @@ func TestC403_Live_MultipleCapturesSingleOrder_And_NonINRCurrency(t *testing.T) 
 		job := &CashfreePollJob{
 			Intents:           &batch2PollIntentRepo{intents: intents},
 			Client:            &batch2PollFetcher{err: usdErr},
-			OrderSettler:      &batch2PollSettler{},
+			OrderSettler:      settler,
 			UnmatchedReceipts: payRepo,
 		}
 		if err := job.Run(ctx); err != nil {
 			t.Fatalf("CashfreePollJob.Run: %v", err)
 		}
 
-		var ppID, curr string
+		var ppID, curr, reason string
 		var amt int64
 		if err := pool.QueryRow(ctx, `
-			SELECT provider_payment_id, amount_paise, currency
+			SELECT provider_payment_id, amount_paise, currency, failure_reason
 			FROM unmatched_gateway_receipts
 			WHERE provider_order_id = $1
-		`, orderUSD).Scan(&ppID, &amt, &curr); err != nil {
+		`, orderUSD).Scan(&ppID, &amt, &curr, &reason); err != nil {
 			t.Fatalf("query USD unmatched receipt: %v", err)
 		}
-		if ppID != usdCap || amt != 77700 || curr != "USD" {
-			t.Fatalf("C4-01: expected (%q, 77700, USD), got (%q, %d, %q)", usdCap, ppID, amt, curr)
+		if ppID != usdCap || amt != 77700 || curr != "USD" || reason != "currency_mismatch" {
+			t.Fatalf("C4-01: expected (%q, 77700, USD, currency_mismatch), got (%q, %d, %q, %q)", usdCap, ppID, amt, curr, reason)
+		}
+	})
+
+	t.Run("empty currency capture quarantines as UNKNOWN and currency_missing", func(t *testing.T) {
+		emptyCap := "cf_empty_" + uuid.NewString()[:8]
+		intents := []domain.PaymentIntent{
+			{ID: intent2ID, PropertyID: propID, DueID: due2ID, ProviderOrderID: orderUSD, AmountPaise: 100000, Status: domain.IntentCreated},
+		}
+		emptyErr := &cashfree.NonINRCurrencyError{
+			OrderID:     orderUSD,
+			CFPaymentID: emptyCap,
+			AmountPaise: 77700,
+			Currency:    "",
+		}
+		job := &CashfreePollJob{
+			Intents:      &batch2PollIntentRepo{intents: intents},
+			Client:       &batch2PollFetcher{err: emptyErr},
+			OrderSettler: settler,
+		}
+		if err := job.Run(ctx); err != nil {
+			t.Fatalf("CashfreePollJob.Run: %v", err)
+		}
+
+		var ppID, curr, reason string
+		var amt int64
+		if err := pool.QueryRow(ctx, `
+			SELECT provider_payment_id, amount_paise, currency, failure_reason
+			FROM unmatched_gateway_receipts
+			WHERE provider_order_id = $1 AND provider_payment_id = $2
+		`, orderUSD, emptyCap).Scan(&ppID, &amt, &curr, &reason); err != nil {
+			t.Fatalf("query UNKNOWN unmatched receipt: %v", err)
+		}
+		if ppID != emptyCap || amt != 77700 || curr != "UNKNOWN" || reason != "currency_missing" {
+			t.Fatalf("expected (%q, 77700, UNKNOWN, currency_missing), got (%q, %d, %q, %q)", emptyCap, ppID, amt, curr, reason)
 		}
 	})
 }

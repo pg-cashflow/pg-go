@@ -270,13 +270,52 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 			log.Error("cashfree poll fetch", "order", intent.ProviderOrderID, "err", err)
 			var multiErr *cashfree.AmbiguousMultiCaptureError
 			var currErr *cashfree.NonINRCurrencyError
+			intentCopy := intent
 			switch {
 			case errors.As(err, &multiErr):
+				quarantiner, ok := j.OrderSettler.(interface {
+					QuarantineUnmatchedCapture(ctx context.Context, orderID, cfPaymentID string, amountPaise int64, paymentCurrency string, intent *domain.PaymentIntent, rawPayload []byte) (payment.SettlementOutcome, error)
+				})
+				if !ok {
+					log.Error("cashfree poll multi-capture quarantine unavailable", "order", intent.ProviderOrderID)
+					continue
+				}
+				allPersisted := true
 				for _, cap := range multiErr.Captures {
-					j.recordUnmatchedWithCurrency(ctx, log, intent.ProviderOrderID, cap.CFPaymentID, &intent.ID, cap.AmountPaise, cap.Currency, "duplicate_payment", "poll_multiple_successful_captures")
+					raw, _ := json.Marshal(map[string]any{
+						"source":        "cashfree_poll",
+						"order_id":      intent.ProviderOrderID,
+						"cf_payment_id": cap.CFPaymentID,
+						"amount_paise":  cap.AmountPaise,
+						"currency":      cap.Currency,
+						"reason":        "poll_multiple_successful_captures",
+					})
+					if _, qErr := quarantiner.QuarantineUnmatchedCapture(settleCtx, intent.ProviderOrderID, cap.CFPaymentID, cap.AmountPaise, cap.Currency, &intentCopy, raw); qErr != nil {
+						log.Error("cashfree poll quarantine multi-capture failed", "order", intent.ProviderOrderID, "cf_payment_id", cap.CFPaymentID, "err", qErr)
+						allPersisted = false
+					}
+				}
+				if len(multiErr.Captures) > 0 && allPersisted {
+					if tErr := j.Intents.Touch(ctx, intent.ID); tErr != nil {
+						log.Error("cashfree poll touch intent", "order", intent.ProviderOrderID, "err", tErr)
+					}
 				}
 			case errors.As(err, &currErr):
-				j.recordUnmatchedWithCurrency(ctx, log, intent.ProviderOrderID, currErr.CFPaymentID, &intent.ID, currErr.AmountPaise, currErr.Currency, "amount_mismatch", "poll_non_inr_currency")
+				raw, _ := json.Marshal(map[string]any{
+					"source":        "cashfree_poll",
+					"order_id":      intent.ProviderOrderID,
+					"cf_payment_id": currErr.CFPaymentID,
+					"amount_paise":  currErr.AmountPaise,
+					"currency":      currErr.Currency,
+					"reason":        "poll_non_inr_currency",
+				})
+				if _, sErr := j.OrderSettler.SettleGatewayOrder(settleCtx, intent.ProviderOrderID, currErr.CFPaymentID, "", currErr.AmountPaise, currErr.Currency, &intentCopy, raw); sErr != nil {
+					log.Error("cashfree poll quarantine non-inr failed", "order", intent.ProviderOrderID, "cf_payment_id", currErr.CFPaymentID, "err", sErr)
+					continue
+				}
+				if tErr := j.Intents.Touch(ctx, intent.ID); tErr != nil {
+					log.Error("cashfree poll touch intent", "order", intent.ProviderOrderID, "err", tErr)
+				}
 			}
 			continue
 		}
@@ -325,35 +364,6 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 		}
 	}
 	return nil
-}
-
-func (j *CashfreePollJob) recordUnmatchedWithCurrency(ctx context.Context, log *slog.Logger, orderID, cfPaymentID string, intentID *uuid.UUID, amountPaise int64, currency, reason, detail string) {
-	rec := j.UnmatchedReceipts
-	if rec == nil {
-		if r, ok := j.Refunds.(UnmatchedReceiptRecorder); ok {
-			rec = r
-		}
-	}
-	if rec == nil {
-		return
-	}
-	raw, _ := json.Marshal(map[string]any{
-		"source":        "cashfree_poll",
-		"order_id":      orderID,
-		"cf_payment_id": cfPaymentID,
-		"amount_paise":  amountPaise,
-		"currency":      currency,
-		"reason":        detail,
-	})
-	var err error
-	if currRec, ok := rec.(UnmatchedReceiptCurrencyRecorder); ok {
-		err = currRec.RecordUnmatchedReceiptWithCurrency(ctx, orderID, cfPaymentID, intentID, amountPaise, currency, reason, raw)
-	} else {
-		err = rec.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, intentID, amountPaise, reason, raw)
-	}
-	if err != nil {
-		log.Error("cashfree poll record unmatched receipt failed", "order", orderID, "cf_payment_id", cfPaymentID, "reason", reason, "err", err)
-	}
 }
 
 var errPollRateLimited = errors.New("cashfree poll rate limited")

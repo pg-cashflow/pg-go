@@ -91,8 +91,11 @@ func TestBatch2_C402_C403_PollerRecordsUnmatchedOnMismatchAndMultiCapture(t *tes
 		}
 	})
 
-	t.Run("C4-03 multi-capture error persists individual unmatched receipts", func(t *testing.T) {
+	t.Run("C4-03 multi-capture error delegates to QuarantineUnmatchedCapture and persists individual unmatched receipts", func(t *testing.T) {
 		rec := &batch2UnmatchedRecorder{}
+		settler := payment.NewOrderSettlementService(payment.OrderSettlementConfig{
+			GatewayPaymentRepo: rec,
+		})
 		multiErr := &cashfree.AmbiguousMultiCaptureError{
 			OrderID: intent.ProviderOrderID,
 			Captures: []cashfree.PaymentAttempt{
@@ -103,7 +106,7 @@ func TestBatch2_C402_C403_PollerRecordsUnmatchedOnMismatchAndMultiCapture(t *tes
 		job := &CashfreePollJob{
 			Intents:           &batch2PollIntentRepo{intents: []domain.PaymentIntent{intent}},
 			Client:            &batch2PollFetcher{err: multiErr},
-			OrderSettler:      &batch2PollSettler{},
+			OrderSettler:      settler,
 			UnmatchedReceipts: rec,
 		}
 		if err := job.Run(context.Background()); err != nil {

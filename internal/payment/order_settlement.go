@@ -517,6 +517,52 @@ func (s *OrderSettlementService) quarantineNonINR(
 	return OutcomeQuarantined, nil
 }
 
+// QuarantineUnmatchedCapture persists an ambiguous multi-capture payment as an
+// unmatched_gateway_receipt with failure_reason='duplicate_payment' using the
+// canonical runQuarantineTx path (cf_unmatched advisory lock, global payment
+// lookup, escalatePrior, and property-scoped pgapp_app downgrade).
+// It never suppresses quarantine when an exact settled payment already exists
+// and never enters normal settlement/allocation logic.
+func (s *OrderSettlementService) QuarantineUnmatchedCapture(
+	ctx context.Context,
+	orderID string,
+	cfPaymentID string,
+	amountPaise int64,
+	paymentCurrency string,
+	intent *domain.PaymentIntent,
+	rawPayload []byte,
+) (SettlementOutcome, error) {
+	if strings.TrimSpace(cfPaymentID) == "" {
+		return "", errors.New("quarantine unmatched capture failed: cf_payment_id cannot be blank")
+	}
+	storeCurr := strings.ToUpper(strings.TrimSpace(paymentCurrency))
+	if storeCurr == "" {
+		storeCurr = "UNKNOWN"
+	}
+	const reason = "duplicate_payment"
+	rawPayload = ensureSettlementRawPayload(rawPayload, orderID, cfPaymentID, amountPaise, storeCurr)
+	var intentIDPtr *uuid.UUID
+	if intent != nil && intent.ID != uuid.Nil {
+		intentIDPtr = &intent.ID
+	}
+	if s.pool != nil {
+		return s.runQuarantineTx(ctx, orderID, cfPaymentID, intent, amountPaise, storeCurr, reason, rawPayload, false)
+	}
+	if s.gatewayPaymentRepo == nil {
+		return "", errors.New("quarantine repository unavailable for ambiguous capture")
+	}
+	if curRepo, ok := s.gatewayPaymentRepo.(CurrencyAwareUnmatchedReceiptRepository); ok {
+		if err := curRepo.RecordUnmatchedReceiptWithCurrency(ctx, orderID, cfPaymentID, intentIDPtr, amountPaise, storeCurr, reason, rawPayload); err != nil {
+			return "", err
+		}
+		return OutcomeQuarantined, nil
+	}
+	if err := s.gatewayPaymentRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, intentIDPtr, amountPaise, reason, rawPayload); err != nil {
+		return "", err
+	}
+	return OutcomeQuarantined, nil
+}
+
 type priorHeldReceipt struct {
 	id            uuid.UUID
 	orderID       string
