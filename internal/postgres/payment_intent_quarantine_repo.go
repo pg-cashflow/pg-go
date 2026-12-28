@@ -58,6 +58,7 @@ func (r *PaymentIntentQuarantineRepo) ListReady(ctx context.Context, limit int) 
 		}
 		item.Intent = domain.PaymentIntent{
 			ID:              item.PaymentIntentID,
+			PropertyID:      item.PropertyID,
 			DueID:           item.DueID,
 			Provider:        "cashfree",
 			ProviderOrderID: item.ProviderOrderID,
@@ -143,6 +144,7 @@ func (r *PaymentIntentQuarantineRepo) ListByProperty(ctx context.Context, proper
 		}
 		item.Intent = domain.PaymentIntent{
 			ID:              item.PaymentIntentID,
+			PropertyID:      item.PropertyID,
 			DueID:           item.DueID,
 			Provider:        "cashfree",
 			ProviderOrderID: item.ProviderOrderID,

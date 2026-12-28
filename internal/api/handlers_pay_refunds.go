@@ -478,11 +478,10 @@ func (r *postgresRefundTxRunner) CleanupFailedRefund(ctx context.Context, rfRow 
 		if _, err := tx.Exec(ctx, `DELETE FROM refund_allocations WHERE refund_id = $1`, rfRow.ID); err != nil {
 			return fmt.Errorf("delete refund allocations: %w", err)
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE unmatched_gateway_receipts
-			SET updated_at = NOW()
-			WHERE resolution_refund_id = $1 AND status = 'resolving'`, rfRow.ID); err != nil {
-			return fmt.Errorf("cleanup failed refund receipt update: %w", err)
+		if st := domain.NormalizeRefundStatus(rfRow.Status); st == domain.RefundStatusFailed || st == domain.RefundStatusCancelled {
+			if err := postgres.ReleaseOrResolveReceiptOnRefundFailureTx(ctx, tx, rfRow.ID); err != nil {
+				return fmt.Errorf("cleanup failed refund receipt update: %w", err)
+			}
 		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE payment_commands
@@ -500,6 +499,33 @@ func (r *postgresRefundTxRunner) SettleRefund(ctx context.Context, pid uuid.UUID
 		return errors.New("database pool unavailable")
 	}
 	return postgres.WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
+		// AUTH-05 Monotonic lock hierarchy: unmatched_gateway_receipts -> dues (ASC) -> gateway_refunds.
+		var dummyReceiptID uuid.UUID
+		if err := tx.QueryRow(ctx, `SELECT id FROM unmatched_gateway_receipts WHERE resolution_refund_id = $1 FOR UPDATE`, rfRow.ID).Scan(&dummyReceiptID); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("lock unmatched receipt for settle: %w", err)
+		}
+
+		if len(allocationsToCreate) > 0 {
+			dueIDs := make([]uuid.UUID, 0, len(allocationsToCreate))
+			for _, item := range allocationsToCreate {
+				dueIDs = append(dueIDs, item.dueID)
+			}
+			if _, err := tx.Exec(ctx, `SELECT id FROM dues WHERE id = ANY($1) ORDER BY due_date ASC, id ASC FOR UPDATE`, dueIDs); err != nil {
+				return fmt.Errorf("lock dues for refund settle: %w", err)
+			}
+		}
+
+		reqStatus := domain.NormalizeRefundStatus(rfRow.Status)
+		var curStatus string
+		if err := tx.QueryRow(ctx, `SELECT status FROM gateway_refunds WHERE id = $1 FOR UPDATE`, rfRow.ID).Scan(&curStatus); err == nil {
+			if domain.NormalizeRefundStatus(curStatus) == domain.RefundStatusSucceeded &&
+				(reqStatus == domain.RefundStatusFailed || reqStatus == domain.RefundStatusCancelled) {
+				return fmt.Errorf("cannot settle refund %s as %s: already succeeded", rfRow.ID, reqStatus)
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("lock gateway refund for settle: %w", err)
+		}
+
 		txPayRepo := postgres.NewPaymentRepo(tx)
 		txDueRepo := postgres.NewDueRepo(tx)
 
@@ -508,8 +534,8 @@ func (r *postgresRefundTxRunner) SettleRefund(ctx context.Context, pid uuid.UUID
 		}
 
 		// If succeeded, recompute dues and enqueue outbox
-		switch rfRow.Status {
-		case "succeeded":
+		switch domain.NormalizeRefundStatus(rfRow.Status) {
+		case domain.RefundStatusSucceeded:
 			for _, item := range allocationsToCreate {
 				d, err := txDueRepo.GetByIDForUpdate(ctx, item.dueID)
 				if err != nil {
@@ -554,9 +580,21 @@ func (r *postgresRefundTxRunner) SettleRefund(ctx context.Context, pid uuid.UUID
 			if err != nil {
 				return fmt.Errorf("enqueue refund ledger outbox: %w", err)
 			}
-		case "failed", "cancelled":
+			if _, err := tx.Exec(ctx, `
+				UPDATE unmatched_gateway_receipts
+				SET status = 'resolved',
+				    resolved_at = NOW(),
+				    resolution_action = 'refunded',
+				    updated_at = NOW()
+				WHERE resolution_refund_id = $1 AND status <> 'resolved'`, rfRow.ID); err != nil {
+				return fmt.Errorf("settle succeeded refund receipt resolve: %w", err)
+			}
+		case domain.RefundStatusFailed, domain.RefundStatusCancelled:
 			if _, err := tx.Exec(ctx, `DELETE FROM refund_allocations WHERE refund_id = $1`, rfRow.ID); err != nil {
 				return err
+			}
+			if err := postgres.ReleaseOrResolveReceiptOnRefundFailureTx(ctx, tx, rfRow.ID); err != nil {
+				return fmt.Errorf("settle failed refund receipt reset: %w", err)
 			}
 		}
 		return nil
@@ -1238,14 +1276,14 @@ func (h *Handlers) resolveRefundGatewayRefs(ctx context.Context, rf *domain.Gate
 }
 
 var validOwnerRefundStatusFilter = map[string]bool{
-	"":                                 true,
-	domain.RefundStatusInitiated:       true,
-	domain.RefundStatusPending:         true,
-	domain.RefundStatusOnHold:          true,
-	domain.RefundStatusNeedsReview:     true,
-	domain.RefundStatusSucceeded:       true,
-	domain.RefundStatusFailed:          true,
-	domain.RefundStatusCancelled:       true,
+	"":                             true,
+	domain.RefundStatusInitiated:   true,
+	domain.RefundStatusPending:     true,
+	domain.RefundStatusOnHold:      true,
+	domain.RefundStatusNeedsReview: true,
+	domain.RefundStatusSucceeded:   true,
+	domain.RefundStatusFailed:      true,
+	domain.RefundStatusCancelled:   true,
 }
 
 // OwnerListRefunds handles GET /owner/refunds.

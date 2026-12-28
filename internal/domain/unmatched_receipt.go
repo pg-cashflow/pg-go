@@ -16,9 +16,10 @@ const (
 
 // Canonical unmatched receipt resolution actions.
 const (
-	ReceiptActionCredit   = "applied_as_credit"
-	ReceiptActionRefund   = "refunded"
-	ReceiptActionWriteOff = "written_off"
+	ReceiptActionCredit                       = "applied_as_credit"
+	ReceiptActionRefund                       = "refunded"
+	ReceiptActionWriteOff                     = "written_off"
+	ReceiptActionSettledAfterCurrencyVerified = "settled_after_currency_verified"
 )
 
 // Tenant-facing status message.

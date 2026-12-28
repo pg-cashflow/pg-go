@@ -252,6 +252,20 @@ func (h *Handlers) RequestUnappliedReceiptRefundOTP(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"channel": channel, "destination": destination})
 }
 
+var errRefundIdempotencyKeyTerminal = errors.New("idempotency key already used by a terminal refund")
+
+// guardReceiptRefundReuseStatus rejects reusing an idempotency key whose
+// existing gateway_refunds row is already in a terminal state (failed,
+// cancelled, or succeeded). Callers must retry with a fresh Idempotency-Key.
+func guardReceiptRefundReuseStatus(status string) error {
+	switch domain.NormalizeRefundStatus(status) {
+	case domain.RefundStatusFailed, domain.RefundStatusCancelled, domain.RefundStatusSucceeded:
+		return fmt.Errorf("%w: status=%s", errRefundIdempotencyKeyTerminal, domain.NormalizeRefundStatus(status))
+	default:
+		return nil
+	}
+}
+
 // OwnerRefundUnappliedReceipt handles POST /owner/payments/unapplied-receipts/:id/refund.
 func (h *Handlers) OwnerRefundUnappliedReceipt(c *gin.Context) {
 	pid, ok := propertyIDFromClaims(c)
@@ -588,6 +602,9 @@ func (h *Handlers) processRefundUnappliedReceipt(c *gin.Context, pid, uid uuid.U
 		if err := prepareRefundTx(ctx, tx, pid, p, refundReq, rfRow); err != nil {
 			return fmt.Errorf("prepare refund: %w", err)
 		}
+		if err := guardReceiptRefundReuseStatus(rfRow.Status); err != nil {
+			return err
+		}
 
 		// 7. Enqueue deferred payment ledger outbox event now that payment locks have been taken
 		mirrorPayload := domain.PaymentMirrorPayload{
@@ -632,6 +649,13 @@ func (h *Handlers) processRefundUnappliedReceipt(c *gin.Context, pid, uid uuid.U
 		slog.Error("unapplied receipt refund transaction failed", "receipt_id", receiptID, "err", txErr)
 		if errors.Is(txErr, postgres.ErrCapabilityDenied) || errors.Is(txErr, postgres.ErrManagerInactive) {
 			apierr.RespondClientErr(c, http.StatusForbidden, "manager lacks required permission to issue refunds", apierr.CodeFinanceForbidden)
+			return
+		}
+		if errors.Is(txErr, errRefundIdempotencyKeyTerminal) {
+			c.JSON(http.StatusConflict, gin.H{
+				"error": "idempotency key was already used by a terminal refund; retry with a new Idempotency-Key",
+				"code":  "IDEMPOTENCY_CONFLICT",
+			})
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process refund transaction"})

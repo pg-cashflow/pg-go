@@ -1463,6 +1463,70 @@ func collectRefundReconcileDueIDs(
 	return allDueIDs, nil
 }
 
+// ReleaseOrResolveReceiptOnRefundFailureTx handles an unmatched receipt linked
+// to refundID when that refund reaches failed/cancelled. If another succeeded
+// refund on the same payment already covers the full receipt amount (e.g. a late
+// failed->succeeded confirmation on an earlier attempt), the receipt is marked
+// resolved against that succeeded refund; otherwise it is reset to held so the
+// owner can retry with a new Idempotency-Key.
+func ReleaseOrResolveReceiptOnRefundFailureTx(ctx context.Context, tx pgx.Tx, refundID uuid.UUID) error {
+	var receiptID uuid.UUID
+	var paymentID, propertyID *uuid.UUID
+	var receiptAmount int64
+	err := tx.QueryRow(ctx, `
+		SELECT id, payment_id, property_id, amount_paise
+		FROM unmatched_gateway_receipts
+		WHERE resolution_refund_id = $1 AND status = 'resolving'
+		FOR UPDATE`, refundID).Scan(&receiptID, &paymentID, &propertyID, &receiptAmount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load resolving unmatched receipt for refund failure: %w", err)
+	}
+
+	if paymentID != nil && *paymentID != uuid.Nil && propertyID != nil && *propertyID != uuid.Nil {
+		var priorSucceededID uuid.UUID
+		priorErr := tx.QueryRow(ctx, `
+			SELECT id
+			FROM gateway_refunds
+			WHERE payment_id = $1
+			  AND property_id = $2
+			  AND status = 'succeeded'
+			  AND amount_paise >= $3
+			ORDER BY updated_at DESC, id ASC
+			LIMIT 1`, *paymentID, *propertyID, receiptAmount).Scan(&priorSucceededID)
+		if priorErr == nil {
+			if _, err := tx.Exec(ctx, `
+				UPDATE unmatched_gateway_receipts
+				SET status = 'resolved',
+				    resolved_at = NOW(),
+				    resolution_action = 'refunded',
+				    resolution_refund_id = $1,
+				    resolution_idempotency_key = NULL,
+				    updated_at = NOW()
+				WHERE id = $2 AND status = 'resolving'`, priorSucceededID, receiptID); err != nil {
+				return fmt.Errorf("resolve unmatched receipt from prior succeeded refund: %w", err)
+			}
+			return nil
+		}
+		if !errors.Is(priorErr, pgx.ErrNoRows) {
+			return fmt.Errorf("check prior succeeded refund for receipt: %w", priorErr)
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE unmatched_gateway_receipts
+		SET status = 'held',
+		    resolution_refund_id = NULL,
+		    resolution_idempotency_key = NULL,
+		    updated_at = NOW()
+		WHERE id = $1 AND resolution_refund_id = $2 AND status = 'resolving'`, receiptID, refundID); err != nil {
+		return fmt.Errorf("reset unmatched receipt to held on refund failure: %w", err)
+	}
+	return nil
+}
+
 func (r *PaymentRepo) ReconcileRefundTransition(ctx context.Context, ref *domain.GatewayRefund, newStatus string) error {
 	if ref == nil || ref.ID == uuid.Nil || ref.PaymentID == uuid.Nil {
 		return errors.New("reconcile refund transition: invalid refund or payment identity")
@@ -1477,8 +1541,9 @@ func (r *PaymentRepo) ReconcileRefundTransition(ctx context.Context, ref *domain
 		}
 
 		var dummy uuid.UUID
-		// AUTH-05 Monotonic lock hierarchy: lock receipt before tenant if linked
-		if err := tx.QueryRow(ctx, `SELECT id FROM unmatched_gateway_receipts WHERE resolution_refund_id = $1 FOR UPDATE`, ref.ID).Scan(&dummy); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		// AUTH-05 Monotonic lock hierarchy: lock receipt before tenant if linked (including held receipt
+		// on late failed/cancelled -> succeeded confirmation after resolution_refund_id was cleared).
+		if _, err := tx.Exec(ctx, `SELECT id FROM unmatched_gateway_receipts WHERE resolution_refund_id = $1 OR payment_id = $2 ORDER BY id FOR UPDATE`, ref.ID, ref.PaymentID); err != nil {
 			return fmt.Errorf("lock unmatched receipt for refund reconcile: %w", err)
 		}
 
@@ -1575,8 +1640,10 @@ func (r *PaymentRepo) ReconcileRefundTransition(ctx context.Context, ref *domain
 					SET status = 'resolved',
 					    resolved_at = NOW(),
 					    resolution_action = 'refunded',
+					    resolution_refund_id = $1,
 					    updated_at = NOW()
-					WHERE resolution_refund_id = $1 AND status <> 'resolved'`, ref.ID); err != nil {
+					WHERE (resolution_refund_id = $1 AND status <> 'resolved')
+					   OR (payment_id = $2 AND property_id = $3 AND status = 'held' AND resolution_refund_id IS NULL AND amount_paise <= $4)`, ref.ID, ref.PaymentID, propID, ref.AmountPaise); err != nil {
 					return fmt.Errorf("reconcile update unmatched receipt resolved: %w", err)
 				}
 				if _, err := tx.Exec(ctx, `
@@ -1607,10 +1674,7 @@ func (r *PaymentRepo) ReconcileRefundTransition(ctx context.Context, ref *domain
 				if _, err := tx.Exec(ctx, `DELETE FROM refund_allocations WHERE refund_id = $1`, ref.ID); err != nil {
 					return fmt.Errorf("delete refund allocations in reconcile: %w", err)
 				}
-				if _, err := tx.Exec(ctx, `
-					UPDATE unmatched_gateway_receipts
-					SET updated_at = NOW()
-					WHERE resolution_refund_id = $1 AND status = 'resolving'`, ref.ID); err != nil {
+				if err := ReleaseOrResolveReceiptOnRefundFailureTx(ctx, tx, ref.ID); err != nil {
 					return fmt.Errorf("reconcile update unmatched receipt failed: %w", err)
 				}
 				return nil
@@ -1839,8 +1903,10 @@ func (r *PaymentRepo) ReconcileRefundTransition(ctx context.Context, ref *domain
 				SET status = 'resolved',
 				    resolved_at = NOW(),
 				    resolution_action = 'refunded',
+				    resolution_refund_id = $1,
 				    updated_at = NOW()
-				WHERE resolution_refund_id = $1 AND status <> 'resolved'`, ref.ID); err != nil {
+				WHERE (resolution_refund_id = $1 AND status <> 'resolved')
+				   OR (payment_id = $2 AND property_id = $3 AND status = 'held' AND resolution_refund_id IS NULL AND amount_paise <= $4)`, ref.ID, ref.PaymentID, propID, ref.AmountPaise); err != nil {
 				return fmt.Errorf("reconcile update unmatched receipt resolved: %w", err)
 			}
 			if _, err := tx.Exec(ctx, `
@@ -1870,10 +1936,7 @@ func (r *PaymentRepo) ReconcileRefundTransition(ctx context.Context, ref *domain
 			if _, err := tx.Exec(ctx, `DELETE FROM refund_allocations WHERE refund_id = $1`, ref.ID); err != nil {
 				return fmt.Errorf("delete refund allocations in reconcile: %w", err)
 			}
-			if _, err := tx.Exec(ctx, `
-				UPDATE unmatched_gateway_receipts
-				SET updated_at = NOW()
-				WHERE resolution_refund_id = $1 AND status = 'resolving'`, ref.ID); err != nil {
+			if err := ReleaseOrResolveReceiptOnRefundFailureTx(ctx, tx, ref.ID); err != nil {
 				return fmt.Errorf("reconcile update unmatched receipt failed: %w", err)
 			}
 		}

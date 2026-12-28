@@ -8,8 +8,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/joho/godotenv"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/joho/godotenv"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/config"
 	"github.com/pg-cashflow/pg-go/internal/finance"
@@ -32,6 +32,7 @@ func buildCashfreePollJob(pool *pgxpool.Pool, cfCfg cashfree.Config) *jobs.Cashf
 
 	orderSettler := payment.NewOrderSettlementService(payment.OrderSettlementConfig{
 		Pool:               pool,
+		TxRole:             postgres.DBRoleWorker,
 		GatewayPaymentRepo: paymentRepo,
 		IntentStore:        intentRepo,
 		LedgerOutboxRepo:   ledgerRepo,

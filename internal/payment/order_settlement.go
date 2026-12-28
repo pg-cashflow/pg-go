@@ -112,6 +112,7 @@ type GatewayPaymentSettler interface {
 // OrderSettlementConfig configures OrderSettlementService.
 type OrderSettlementConfig struct {
 	Pool               *pgxpool.Pool
+	TxRole             string // optional: postgres.DBRoleWorker for worker pools (e.g. cashfree-poll); defaults to postgres.DBRoleMaint
 	GatewayPaymentRepo GatewayPaymentRepository
 	IntentStore        PaymentIntentRepository
 	LedgerOutboxRepo   LedgerOutboxInserter
@@ -123,6 +124,7 @@ type OrderSettlementConfig struct {
 // Both HTTP webhooks and background polling workers invoke this service to prevent divergence.
 type OrderSettlementService struct {
 	pool               *pgxpool.Pool
+	txRole             string
 	gatewayPaymentRepo GatewayPaymentRepository
 	intentStore        PaymentIntentRepository
 	ledgerOutboxRepo   LedgerOutboxInserter
@@ -132,8 +134,13 @@ type OrderSettlementService struct {
 
 // NewOrderSettlementService constructs an OrderSettlementService.
 func NewOrderSettlementService(cfg OrderSettlementConfig) *OrderSettlementService {
+	txRole := cfg.TxRole
+	if txRole == "" {
+		txRole = postgres.DBRoleMaint
+	}
 	return &OrderSettlementService{
 		pool:               cfg.Pool,
+		txRole:             txRole,
 		gatewayPaymentRepo: cfg.GatewayPaymentRepo,
 		intentStore:        cfg.IntentStore,
 		ledgerOutboxRepo:   cfg.LedgerOutboxRepo,
@@ -203,6 +210,279 @@ func ensureSettlementRawPayload(rawPayload []byte, orderID, cfPaymentID string, 
 // It enforces top-down hierarchical locking (tenants -> dues -> payment_intents),
 // natural key deduplication on cf_payment_id, snapshot-based multi-due allocation,
 // unapplied payment handling, and ledger outbox mirroring.
+type existingPaymentState struct {
+	id              uuid.UUID
+	amount          int64
+	propertyID      uuid.UUID
+	provider        string
+	isUnapplied     bool
+	providerOrderID string
+	intentStatus    string
+	hasAllocations  bool
+}
+
+func isExactSettledPaymentMatch(existing existingPaymentState, orderID string, propID uuid.UUID, amountPaise int64) bool {
+	if existing.provider != "cashfree" {
+		return false
+	}
+	if existing.amount <= 0 || existing.amount != amountPaise {
+		return false
+	}
+	if propID == uuid.Nil || existing.propertyID != propID {
+		return false
+	}
+	if strings.TrimSpace(orderID) == "" || existing.providerOrderID != orderID {
+		return false
+	}
+	return existing.intentStatus == string(domain.IntentPaid) && (existing.hasAllocations || existing.isUnapplied)
+}
+
+func (s *OrderSettlementService) runSingleTx(ctx context.Context, fn func(tx pgx.Tx) error) error {
+	switch s.txRole {
+	case postgres.DBRoleWorker:
+		return postgres.WithinWorkerTx(ctx, s.pool, "order_settlement.settle", fn)
+	case postgres.DBRoleMaint:
+		return postgres.WithinMaintTx(ctx, s.pool, "order_settlement.settle", fn)
+	default:
+		return fmt.Errorf("invalid OrderSettlementService tx role %q", s.txRole)
+	}
+}
+
+// runQuarantineTx executes quarantineNonINR and amount_mismatch inside a single
+// transaction serialized by cf_unmatched:<cfPaymentID>. While privileged, it checks
+// global payments.cf_payment_id state and resolves missing intent.PropertyID
+// authoritatively from payment_intents. Unless an exact settled match suppresses
+// a duplicate delivery, it switches to property-scoped pgapp_app in the same
+// transaction (keeping the advisory lock held) and persists the unmatched receipt.
+func (s *OrderSettlementService) runQuarantineTx(
+	ctx context.Context,
+	orderID string,
+	cfPaymentID string,
+	intent *domain.PaymentIntent,
+	amountPaise int64,
+	storeCurr string,
+	reason string,
+	rawPayload []byte,
+	suppressIfExactSettled bool,
+) (SettlementOutcome, error) {
+	evtID, hasEvtID := WebhookEventIDFromContext(ctx)
+	outcome := OutcomeQuarantined
+
+	txErr := s.runSingleTx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "cf_unmatched:"+cfPaymentID); err != nil {
+			return fmt.Errorf("acquire unmatched receipt advisory lock: %w", err)
+		}
+
+		var intentIDPtr *uuid.UUID
+		var resolvedPropID uuid.UUID
+		if intent != nil {
+			if intent.ID != uuid.Nil {
+				id := intent.ID
+				intentIDPtr = &id
+			}
+			resolvedPropID = intent.PropertyID
+		}
+
+		// Resolve authoritative property_id from payment_intents while still privileged.
+		if resolvedPropID == uuid.Nil {
+			if strings.TrimSpace(orderID) == "" {
+				return errors.New("quarantine unmatched receipt: order_id is required when resolving missing property_id")
+			}
+			var lookedUpID, lookedUpProp uuid.UUID
+			var lookedUpOrder, lookedUpProvider string
+			var lookupErr error
+			if intentIDPtr != nil {
+				lookupErr = tx.QueryRow(ctx, `
+					SELECT id, COALESCE(property_id, '00000000-0000-0000-0000-000000000000'::uuid), COALESCE(provider_order_id, ''), COALESCE(provider, '')
+					FROM payment_intents
+					WHERE id = $1`, *intentIDPtr).Scan(&lookedUpID, &lookedUpProp, &lookedUpOrder, &lookedUpProvider)
+			} else {
+				lookupErr = tx.QueryRow(ctx, `
+					SELECT id, COALESCE(property_id, '00000000-0000-0000-0000-000000000000'::uuid), COALESCE(provider_order_id, ''), COALESCE(provider, '')
+					FROM payment_intents
+					WHERE provider = 'cashfree' AND provider_order_id = $1
+					ORDER BY created_at DESC LIMIT 1`, orderID).Scan(&lookedUpID, &lookedUpProp, &lookedUpOrder, &lookedUpProvider)
+			}
+			if lookupErr != nil {
+				return fmt.Errorf("resolve authoritative property_id for quarantine: %w", lookupErr)
+			}
+			if lookedUpProp == uuid.Nil || lookedUpProvider != "cashfree" || lookedUpOrder != orderID {
+				return errors.New("quarantine unmatched receipt: payment intent identity or property_id invalid")
+			}
+			resolvedPropID = lookedUpProp
+			if intentIDPtr == nil {
+				intentIDPtr = &lookedUpID
+			}
+		}
+
+		// Global lookup on payments.cf_payment_id before downgrading to pgapp_app.
+		var existing existingPaymentState
+		errPay := tx.QueryRow(ctx, `
+			SELECT p.id,
+			       p.amount,
+			       COALESCE(p.property_id, '00000000-0000-0000-0000-000000000000'::uuid),
+			       COALESCE(p.provider, ''),
+			       p.is_unapplied,
+			       COALESCE(pi.provider_order_id, ''),
+			       COALESCE(pi.status, ''),
+			       EXISTS (SELECT 1 FROM payment_allocations pa WHERE pa.payment_id = p.id) AS has_allocations
+			FROM payments p
+			LEFT JOIN payment_intents pi ON pi.cf_payment_id = p.cf_payment_id AND pi.provider = 'cashfree'
+			WHERE p.cf_payment_id = $1
+			ORDER BY (CASE WHEN pi.provider_order_id = $2 THEN 0 ELSE 1 END), pi.created_at DESC NULLS LAST
+			LIMIT 1`, cfPaymentID, orderID).Scan(
+			&existing.id,
+			&existing.amount,
+			&existing.propertyID,
+			&existing.provider,
+			&existing.isUnapplied,
+			&existing.providerOrderID,
+			&existing.intentStatus,
+			&existing.hasAllocations,
+		)
+		if errPay != nil && !errors.Is(errPay, pgx.ErrNoRows) {
+			return fmt.Errorf("check existing payment for quarantine: %w", errPay)
+		}
+
+		txPayRepo := postgres.NewPaymentRepo(tx)
+		if suppressIfExactSettled && errPay == nil && isExactSettledPaymentMatch(existing, orderID, resolvedPropID, amountPaise) {
+			outcome = OutcomeAlreadyProcessed
+			if hasEvtID {
+				if err := txPayRepo.UpdateWebhookEventStatus(ctx, evtID, "processed", nil); err != nil {
+					return fmt.Errorf("update webhook event status for already-settled delivery: %w", err)
+				}
+			}
+			return nil
+		}
+
+		// Check for a prior held receipt on this globally unique (cashfree, cf_payment_id) while
+		// still privileged so a conflicting USD/amount_mismatch delivery cannot be silently swallowed
+		// by RecordUnmatchedReceiptWithCurrency's ON CONFLICT DO NOTHING and overwritten by a later INR delivery.
+		var priorReceiptID uuid.UUID
+		var priorPropID *uuid.UUID
+		var priorCurr, priorReason, priorOrder string
+		var priorAmt int64
+		errPriorRec := tx.QueryRow(ctx, `
+			SELECT id, property_id, COALESCE(provider_order_id, ''), amount_paise,
+			       UPPER(BTRIM(COALESCE(currency, ''))), BTRIM(COALESCE(failure_reason, ''))
+			FROM unmatched_gateway_receipts
+			WHERE provider = 'cashfree' AND provider_payment_id = $1 AND status = 'held'
+			ORDER BY created_at DESC, id ASC
+			LIMIT 1
+			FOR UPDATE`, cfPaymentID).Scan(&priorReceiptID, &priorPropID, &priorOrder, &priorAmt, &priorCurr, &priorReason)
+		if errPriorRec != nil && !errors.Is(errPriorRec, pgx.ErrNoRows) {
+			return fmt.Errorf("check prior unmatched receipt for quarantine: %w", errPriorRec)
+		}
+
+		// Cross-property conflict over a prior held UNKNOWN / currency_missing receipt:
+		// because uq_unmatched_provider_payment is global, ON CONFLICT DO NOTHING would
+		// silently drop this conflict and let a later INR delivery for priorPropID auto-settle.
+		// Escalate failure_reason while still privileged using a non-leaking generic note
+		// (zero incoming property/order/amount details written onto the other property's row).
+		if errPriorRec == nil &&
+			(priorPropID == nil || *priorPropID != resolvedPropID) &&
+			priorCurr == "UNKNOWN" && priorReason == "currency_missing" {
+			genericNote := "conflict escalated: conflicting capture detected for same provider payment id"
+			tag, err := tx.Exec(ctx, `
+				UPDATE unmatched_gateway_receipts
+				SET failure_reason = 'duplicate_payment',
+				    resolution_notes = CASE
+				        WHEN COALESCE(resolution_notes, '') = '' THEN $2
+				        ELSE resolution_notes || '; ' || $2
+				    END,
+				    updated_at = NOW()
+				WHERE id = $1
+				  AND status = 'held'
+				  AND UPPER(BTRIM(currency)) = 'UNKNOWN'
+				  AND BTRIM(failure_reason) = 'currency_missing'`,
+				priorReceiptID, genericNote)
+			if err != nil {
+				return fmt.Errorf("escalate cross-property held unknown receipt: %w", err)
+			}
+			if tag.RowsAffected() != 1 {
+				return fmt.Errorf("escalate cross-property held unknown receipt affected %d rows, want 1", tag.RowsAffected())
+			}
+			if hasEvtID {
+				r := reason
+				if err := txPayRepo.UpdateWebhookEventStatus(ctx, evtID, "unmatched", &r); err != nil {
+					return fmt.Errorf("update webhook event status for cross-property quarantine: %w", err)
+				}
+			}
+			return nil
+		}
+
+		// Drop to property-scoped pgapp_app inside the SAME transaction (advisory lock remains held).
+		propStr := resolvedPropID.String()
+		if _, err := tx.Exec(ctx, `SELECT set_config('role', 'pgapp_app', true), set_config('app.current_user_id', '', true), set_config('app.current_property_id', $1, true), set_config('app.current_tenant_id', '', true), set_config('app.current_role', '', true)`, propStr); err != nil {
+			return fmt.Errorf("drop quarantine tx to pgapp_app: %w", err)
+		}
+		var activeRole, activeProp string
+		if err := tx.QueryRow(ctx, `SELECT current_user, COALESCE(current_setting('app.current_property_id', true), '')`).Scan(&activeRole, &activeProp); err != nil {
+			return fmt.Errorf("verify quarantine tx role and property scope: %w", err)
+		}
+		if activeRole != "pgapp_app" || activeProp != propStr {
+			return fmt.Errorf("unexpected quarantine tx scope role=%q property=%q, want pgapp_app/%q", activeRole, activeProp, propStr)
+		}
+
+		escalatePrior := errPriorRec == nil &&
+			priorPropID != nil && *priorPropID == resolvedPropID &&
+			priorCurr == "UNKNOWN" && priorReason == "currency_missing" &&
+			(storeCurr != "UNKNOWN" || reason != "currency_missing" || amountPaise != priorAmt || orderID != priorOrder)
+
+		if escalatePrior {
+			newCurr := priorCurr
+			if storeCurr != "" && storeCurr != "UNKNOWN" {
+				newCurr = storeCurr
+			}
+			newReason := reason
+			if newReason == "" || newReason == "currency_missing" {
+				if amountPaise != priorAmt {
+					newReason = "amount_mismatch"
+				} else if orderID != priorOrder {
+					newReason = "duplicate_payment"
+				} else if newReason == "" {
+					newReason = priorReason
+				}
+			}
+			note := fmt.Sprintf("conflict escalated from currency_missing (incoming currency=%s reason=%s amount=%d order=%s)", storeCurr, reason, amountPaise, orderID)
+			tag, err := tx.Exec(ctx, `
+				UPDATE unmatched_gateway_receipts
+				SET currency = $2,
+				    failure_reason = $3,
+				    resolution_notes = CASE
+				        WHEN COALESCE(resolution_notes, '') = '' THEN $4
+				        ELSE resolution_notes || '; ' || $4
+				    END,
+				    updated_at = NOW()
+				WHERE id = $1
+				  AND status = 'held'
+				  AND property_id = $5
+				  AND UPPER(BTRIM(currency)) = 'UNKNOWN'
+				  AND BTRIM(failure_reason) = 'currency_missing'`,
+				priorReceiptID, newCurr, newReason, note, resolvedPropID)
+			if err != nil {
+				return fmt.Errorf("escalate held unknown receipt on conflict: %w", err)
+			}
+			if tag.RowsAffected() != 1 {
+				return fmt.Errorf("escalate held unknown receipt affected %d rows, want 1", tag.RowsAffected())
+			}
+		} else if err := txPayRepo.RecordUnmatchedReceiptWithCurrency(ctx, orderID, cfPaymentID, intentIDPtr, amountPaise, storeCurr, reason, rawPayload); err != nil {
+			return err
+		}
+		if hasEvtID {
+			r := reason
+			if err := txPayRepo.UpdateWebhookEventStatus(ctx, evtID, "unmatched", &r); err != nil {
+				return fmt.Errorf("update webhook event status for quarantine: %w", err)
+			}
+		}
+		return nil
+	})
+	if txErr != nil {
+		return "", txErr
+	}
+	return outcome, nil
+}
+
 func (s *OrderSettlementService) quarantineNonINR(
 	ctx context.Context,
 	orderID string,
@@ -219,24 +499,8 @@ func (s *OrderSettlementService) quarantineNonINR(
 		intentIDPtr = &intent.ID
 	}
 	if s.pool != nil {
-		evtID, hasEvtID := WebhookEventIDFromContext(ctx)
-		err := postgres.WithinTx(ctx, s.pool, func(tx pgx.Tx) error {
-			txPayRepo := postgres.NewPaymentRepo(tx)
-			if err := txPayRepo.RecordUnmatchedReceiptWithCurrency(ctx, orderID, cfPaymentID, intentIDPtr, amountPaise, storeCurr, reason, rawPayload); err != nil {
-				return err
-			}
-			if hasEvtID {
-				r := reason
-				if err := txPayRepo.UpdateWebhookEventStatus(ctx, evtID, "unmatched", &r); err != nil {
-					return fmt.Errorf("update webhook event status for currency quarantine: %w", err)
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return "", err
-		}
-		return OutcomeQuarantined, nil
+		suppress := storeCurr == "UNKNOWN" && reason == "currency_missing"
+		return s.runQuarantineTx(ctx, orderID, cfPaymentID, intent, amountPaise, storeCurr, reason, rawPayload, suppress)
 	}
 	if s.gatewayPaymentRepo == nil {
 		return "", errors.New("quarantine repository unavailable for non-INR capture")
@@ -251,6 +515,46 @@ func (s *OrderSettlementService) quarantineNonINR(
 		return "", err
 	}
 	return OutcomeQuarantined, nil
+}
+
+type priorHeldReceipt struct {
+	id            uuid.UUID
+	orderID       string
+	propertyID    *uuid.UUID
+	amountPaise   int64
+	currency      string
+	failureReason string
+}
+
+type priorReceiptQuarantineError struct {
+	reason string
+}
+
+func (e *priorReceiptQuarantineError) Error() string {
+	return "prior held receipt failed INR recovery validation: " + e.reason
+}
+
+// evaluatePriorHeldReceipt enforces all five P-5 predicates before an existing
+// held receipt can be auto-recovered upon authoritative INR verification:
+// provider_order_id, amount_paise, property_id, currency == 'UNKNOWN', and
+// failure_reason == 'currency_missing'.
+func evaluatePriorHeldReceipt(prior priorHeldReceipt, orderID string, expectedPropID uuid.UUID, amountPaise int64) (string, bool) {
+	if strings.ToUpper(strings.TrimSpace(prior.currency)) != "UNKNOWN" {
+		return "prior_receipt_currency_mismatch", false
+	}
+	if strings.TrimSpace(prior.failureReason) != "currency_missing" {
+		return "prior_receipt_reason_not_currency_missing", false
+	}
+	if strings.TrimSpace(orderID) == "" || prior.orderID != orderID {
+		return "prior_receipt_order_mismatch", false
+	}
+	if prior.amountPaise != amountPaise {
+		return "prior_receipt_amount_mismatch", false
+	}
+	if expectedPropID == uuid.Nil || prior.propertyID == nil || *prior.propertyID != expectedPropID {
+		return "prior_receipt_property_mismatch", false
+	}
+	return "", true
 }
 
 func (s *OrderSettlementService) SettleGatewayOrder(
@@ -296,22 +600,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 	if amountPaise != intent.AmountPaise {
 		reason := "amount_mismatch"
 		if s.pool != nil {
-			evtID, hasEvtID := WebhookEventIDFromContext(ctx)
-			txErr := postgres.WithinTx(ctx, s.pool, func(tx pgx.Tx) error {
-				txPayRepo := postgres.NewPaymentRepo(tx)
-				if err := txPayRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, &intent.ID, amountPaise, reason, rawPayload); err != nil {
-					return fmt.Errorf("record unmatched receipt for amount mismatch: %w", err)
-				}
-				if hasEvtID {
-					if err := txPayRepo.UpdateWebhookEventStatus(ctx, evtID, "unmatched", &reason); err != nil {
-						return fmt.Errorf("update webhook event status for amount mismatch: %w", err)
-					}
-				}
-				return nil
-			})
-			if txErr != nil {
-				return "", txErr
-			}
+			return s.runQuarantineTx(ctx, orderID, cfPaymentID, intent, amountPaise, "INR", reason, rawPayload, true)
 		} else if s.gatewayPaymentRepo != nil {
 			if err := s.gatewayPaymentRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, &intent.ID, amountPaise, reason, rawPayload); err != nil {
 				return "", fmt.Errorf("record unmatched receipt for amount mismatch: %w", err)
@@ -326,30 +615,69 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 		}
 		evtID, hasEvtID := WebhookEventIDFromContext(ctx)
 		outcome := OutcomeSettled
-		txErr := postgres.WithinTx(ctx, s.pool, func(tx pgx.Tx) error {
+		var quarantineReason string
+		txErr := s.runSingleTx(ctx, func(tx pgx.Tx) error {
+			// Serialize prior-receipt visibility and settlement for this globally unique
+			// (provider, provider_payment_id) in ONE transaction to eliminate TOCTOU races
+			// across properties and NULL-property held receipts.
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "cf_unmatched:"+cfPaymentID); err != nil {
+				return fmt.Errorf("acquire unmatched receipt advisory lock: %w", err)
+			}
+
 			txPayRepo := postgres.NewPaymentRepo(tx)
-			var priorCurr string
+			var prior priorHeldReceipt
+			var hasPriorUnknown bool
 			errPrior := tx.QueryRow(ctx, `
-				SELECT UPPER(COALESCE(currency, ''))
+				SELECT id,
+				       COALESCE(provider_order_id, ''),
+				       property_id,
+				       amount_paise,
+				       UPPER(COALESCE(currency, '')),
+				       COALESCE(failure_reason, '')
 				FROM unmatched_gateway_receipts
 				WHERE provider = 'cashfree' AND provider_payment_id = $1 AND status = 'held'
-				ORDER BY created_at DESC LIMIT 1 FOR UPDATE
-			`, cfPaymentID).Scan(&priorCurr)
+				ORDER BY created_at DESC, id ASC
+				LIMIT 1
+				FOR UPDATE
+			`, cfPaymentID).Scan(
+				&prior.id,
+				&prior.orderID,
+				&prior.propertyID,
+				&prior.amountPaise,
+				&prior.currency,
+				&prior.failureReason,
+			)
 			if errPrior == nil {
-				if priorCurr != "" && priorCurr != "UNKNOWN" && priorCurr != "INR" {
-					// Previously confirmed non-INR vs later INR: hold for investigation.
+				if reason, ok := evaluatePriorHeldReceipt(prior, orderID, intent.PropertyID, amountPaise); !ok {
 					outcome = OutcomeQuarantined
+					quarantineReason = reason
+					if hasEvtID {
+						if err := txPayRepo.UpdateWebhookEventStatus(ctx, evtID, "unmatched", &quarantineReason); err != nil {
+							return fmt.Errorf("update webhook event status for prior receipt quarantine: %w", err)
+						}
+					}
 					return nil
 				}
-				if _, err := tx.Exec(ctx, `
-					UPDATE unmatched_gateway_receipts
-					SET status = 'resolved', currency = 'INR', updated_at = NOW()
-					WHERE provider = 'cashfree' AND provider_payment_id = $1 AND status = 'held' AND currency = 'UNKNOWN'
-				`, cfPaymentID); err != nil {
-					return fmt.Errorf("resolve unknown-currency unmatched receipt: %w", err)
-				}
+				hasPriorUnknown = true
 			} else if !errors.Is(errPrior, pgx.ErrNoRows) {
 				return fmt.Errorf("check prior unmatched receipt currency: %w", errPrior)
+			}
+
+			// Drop down to property-scoped pgapp_app in the SAME transaction while keeping
+			// both the advisory lock and the FOR UPDATE row lock held until COMMIT.
+			propGUC := ""
+			if intent.PropertyID != uuid.Nil {
+				propGUC = intent.PropertyID.String()
+			}
+			if _, err := tx.Exec(ctx, `SELECT set_config('role', 'pgapp_app', true), set_config('app.current_user_id', '', true), set_config('app.current_property_id', $1, true), set_config('app.current_tenant_id', '', true), set_config('app.current_role', '', true)`, propGUC); err != nil {
+				return fmt.Errorf("drop settlement tx to pgapp_app: %w", err)
+			}
+			var activeRole string
+			if err := tx.QueryRow(ctx, `SELECT current_user`).Scan(&activeRole); err != nil {
+				return fmt.Errorf("verify settlement tx role: %w", err)
+			}
+			if activeRole != "pgapp_app" {
+				return fmt.Errorf("unexpected settlement tx role %q, want pgapp_app", activeRole)
 			}
 
 			if err := func() error {
@@ -379,6 +707,9 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 				due0, err := txDueRepo.GetByID(ctx, snapshot[0].DueID)
 				if err != nil {
 					return err
+				}
+				if hasPriorUnknown && (prior.propertyID == nil || *prior.propertyID != due0.PropertyID) {
+					return &priorReceiptQuarantineError{reason: "prior_receipt_property_mismatch"}
 				}
 				tenantID := due0.TenantID
 				ctx = requestscope.WithPropertyID(ctx, due0.PropertyID)
@@ -442,8 +773,10 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 					} else if lockedIntent.Status == "superseded" {
 						failureReason = "session_superseded"
 					}
-					if err := txPayRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, &intent.ID, amountPaise, failureReason, rawPayload); err != nil {
-						return err
+					if !hasPriorUnknown {
+						if err := txPayRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, &intent.ID, amountPaise, failureReason, rawPayload); err != nil {
+							return err
+						}
 					}
 
 					note := "unapplied duplicate: dues already closed, pending owner refund or manual allocation"
@@ -473,7 +806,30 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 						}
 						return err
 					}
-					if err := txPayRepo.LinkUnmatchedReceiptPaymentByProvider(ctx, orderID, cfPaymentID, p.ID); err != nil {
+					if hasPriorUnknown {
+						// P-5: Keep receipt 'held' on closed/superseded orders so owner can resolve via credit or refund,
+						// while recording verified INR currency, accurate failure_reason, and linked payment_id.
+						tag, err := tx.Exec(ctx, `
+							UPDATE unmatched_gateway_receipts
+							SET currency = 'INR',
+							    failure_reason = $2,
+							    payment_id = $3,
+							    updated_at = NOW()
+							WHERE id = $1
+							  AND status = 'held'
+							  AND UPPER(BTRIM(currency)) = 'UNKNOWN'
+							  AND BTRIM(failure_reason) = 'currency_missing'
+							  AND provider_order_id = $4
+							  AND amount_paise = $5
+							  AND property_id = $6`,
+							prior.id, failureReason, p.ID, orderID, amountPaise, due0.PropertyID)
+						if err != nil {
+							return fmt.Errorf("update unknown-currency held receipt for unapplied capture: %w", err)
+						}
+						if tag.RowsAffected() != 1 {
+							return fmt.Errorf("update unknown-currency held receipt affected %d rows, want 1", tag.RowsAffected())
+						}
+					} else if err := txPayRepo.LinkUnmatchedReceiptPaymentByProvider(ctx, orderID, cfPaymentID, p.ID); err != nil {
 						return err
 					}
 
@@ -614,6 +970,41 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 						return err
 					}
 				}
+				if hasPriorUnknown {
+					// P-5: Resolve atomically with verified INR currency, resolved_at, resolution_action,
+					// and linked payment_id only after full settlement and conservation checks succeed.
+					tag, err := tx.Exec(ctx, `
+						UPDATE unmatched_gateway_receipts
+						SET status = 'resolved',
+						    currency = 'INR',
+						    resolved_at = NOW(),
+						    resolved_by = NULL,
+						    resolution_action = $2,
+						    resolution_notes = $3,
+						    payment_id = $4,
+						    updated_at = NOW()
+						WHERE id = $1
+						  AND status = 'held'
+						  AND UPPER(BTRIM(currency)) = 'UNKNOWN'
+						  AND BTRIM(failure_reason) = 'currency_missing'
+						  AND provider_order_id = $5
+						  AND amount_paise = $6
+						  AND property_id = $7`,
+						prior.id,
+						domain.ReceiptActionSettledAfterCurrencyVerified,
+						"auto-settled after authoritative INR currency verification",
+						p.ID,
+						orderID,
+						amountPaise,
+						due0.PropertyID,
+					)
+					if err != nil {
+						return fmt.Errorf("resolve unknown-currency unmatched receipt after settlement: %w", err)
+					}
+					if tag.RowsAffected() != 1 {
+						return fmt.Errorf("resolve unknown-currency unmatched receipt affected %d rows, want 1", tag.RowsAffected())
+					}
+				}
 				outcome = OutcomeSettled
 				return nil
 			}(); err != nil {
@@ -624,6 +1015,10 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 				var reasonPtr *string
 				if outcome == OutcomeQuarantined {
 					statusToSet = "unmatched"
+					if quarantineReason != "" {
+						r := quarantineReason
+						reasonPtr = &r
+					}
 				}
 				if err := txPayRepo.UpdateWebhookEventStatus(ctx, evtID, statusToSet, reasonPtr); err != nil {
 					return fmt.Errorf("update webhook event status: %w", err)
@@ -633,6 +1028,16 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 		})
 		if txErr == nil {
 			return outcome, nil
+		}
+		var qErr *priorReceiptQuarantineError
+		if errors.As(txErr, &qErr) {
+			if hasEvtID {
+				r := qErr.reason
+				if uErr := postgres.NewPaymentRepo(s.pool).UpdateWebhookEventStatus(ctx, evtID, "unmatched", &r); uErr != nil {
+					return "", fmt.Errorf("update webhook event status after prior receipt quarantine: %w", uErr)
+				}
+			}
+			return OutcomeQuarantined, nil
 		}
 		var coll *settlementCollisionError
 		if errors.As(txErr, &coll) {

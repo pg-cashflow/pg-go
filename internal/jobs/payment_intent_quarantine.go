@@ -284,6 +284,7 @@ func (j *PaymentIntentQuarantineJob) settleIfPaidResult(ctx context.Context, ite
 	if intent.ID == (domain.PaymentIntent{}).ID {
 		intent = domain.PaymentIntent{
 			ID:              item.PaymentIntentID,
+			PropertyID:      item.PropertyID,
 			DueID:           item.DueID,
 			Provider:        "cashfree",
 			ProviderOrderID: item.ProviderOrderID,
