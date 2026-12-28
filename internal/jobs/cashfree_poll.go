@@ -311,26 +311,20 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 		}
 		if amount != intent.AmountPaise {
 			log.Error("cashfree poll amount mismatch", "order", intent.ProviderOrderID, "got", amount, "want", intent.AmountPaise)
-			j.recordUnmatched(ctx, log, intent.ProviderOrderID, cfID, &intent.ID, amount, "amount_mismatch")
-			if tErr := j.Intents.Touch(ctx, intent.ID); tErr != nil {
-				log.Error("cashfree poll touch intent", "order", intent.ProviderOrderID, "err", tErr)
-			}
-			continue
 		}
 		bankRefTrimmed := strings.TrimSpace(bankRef)
 		intentCopy := intent
 		if _, err := j.OrderSettler.SettleGatewayOrder(settleCtx, intent.ProviderOrderID, cfID, bankRefTrimmed, amount, paymentCurrency, &intentCopy, nil); err != nil {
 			log.Error("cashfree poll settle order", "order", intent.ProviderOrderID, "err", err)
+			if amount != intent.AmountPaise {
+				continue
+			}
 		}
 		if tErr := j.Intents.Touch(ctx, intent.ID); tErr != nil {
 			log.Error("cashfree poll touch intent", "order", intent.ProviderOrderID, "err", tErr)
 		}
 	}
 	return nil
-}
-
-func (j *CashfreePollJob) recordUnmatched(ctx context.Context, log *slog.Logger, orderID, cfPaymentID string, intentID *uuid.UUID, amountPaise int64, reason string) {
-	j.recordUnmatchedWithCurrency(ctx, log, orderID, cfPaymentID, intentID, amountPaise, "INR", reason, reason)
 }
 
 func (j *CashfreePollJob) recordUnmatchedWithCurrency(ctx context.Context, log *slog.Logger, orderID, cfPaymentID string, intentID *uuid.UUID, amountPaise int64, currency, reason, detail string) {

@@ -605,6 +605,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 			if err := s.gatewayPaymentRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, &intent.ID, amountPaise, reason, rawPayload); err != nil {
 				return "", fmt.Errorf("record unmatched receipt for amount mismatch: %w", err)
 			}
+			return OutcomeQuarantined, nil
 		}
 		return "", fmt.Errorf("settle amount mismatch: expected %d paise, got %d paise", intent.AmountPaise, amountPaise)
 	}

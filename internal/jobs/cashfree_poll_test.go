@@ -99,6 +99,9 @@ func (s *pollStubOrderSettler) SettleGatewayOrder(
 		return "", s.err
 	}
 	if s.intents != nil && intent != nil && cfPaymentID != "" {
+		if amountPaise != intent.AmountPaise {
+			return payment.OutcomeQuarantined, nil
+		}
 		_ = s.intents.MarkPaid(ctx, intent.ID, cfPaymentID)
 	}
 	return payment.OutcomeSettled, nil
@@ -393,8 +396,8 @@ func TestCashfreePollSkipsAmountMismatch(t *testing.T) {
 	if err := job.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if settler.n != 0 || intents.cfPaid != "" {
-		t.Fatalf("mismatch must not settle n=%d paid=%s", settler.n, intents.cfPaid)
+	if settler.n != 1 || intents.cfPaid != "" {
+		t.Fatalf("mismatch must delegate to OrderSettler without marking paid: n=%d paid=%s", settler.n, intents.cfPaid)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/payment"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
@@ -72,6 +73,13 @@ func TestC402_Live_CashfreePollPersistsUnmatchedReceiptOnAmountMismatch(t *testi
 	})
 
 	payRepo := postgres.NewPaymentRepo(pool)
+	intentRepo := postgres.NewPaymentIntentRepo(pool)
+	settler := payment.NewOrderSettlementService(payment.OrderSettlementConfig{
+		Pool:               pool,
+		TxRole:             postgres.DBRoleMaint,
+		GatewayPaymentRepo: payRepo,
+		IntentStore:        intentRepo,
+	})
 	intent := domain.PaymentIntent{
 		ID:              intentID,
 		PropertyID:      propID,
@@ -88,7 +96,7 @@ func TestC402_Live_CashfreePollPersistsUnmatchedReceiptOnAmountMismatch(t *testi
 			amount: 50000, // Mismatch: 50000 != 100000
 			ok:     true,
 		},
-		OrderSettler:      &batch2PollSettler{},
+		OrderSettler:      settler,
 		UnmatchedReceipts: payRepo,
 	}
 

@@ -386,19 +386,10 @@ func (h *Handlers) OwnerApproveRefundRequest(c *gin.Context) {
 
 	updatedReq, err := h.RefundApprovalRepo.RecordApprovalAtomic(ctx, requestID, decision, requiredApprovals, onApproved)
 	if err != nil {
-		var vErr *refundValidationErr
-		switch {
-		case errors.As(err, &vErr):
-			status := vErr.status
-			if status == 0 {
-				status = http.StatusUnprocessableEntity
-			}
-			if vErr.code != "" {
-				apierr.RespondClientErr(c, status, vErr.msg, vErr.code)
-			} else {
-				c.JSON(status, gin.H{"error": vErr.msg})
-			}
+		if respondRefundValidationErr(c, err, http.StatusUnprocessableEntity) {
 			return
+		}
+		switch {
 		case errors.Is(err, domain.ErrMakerCannotApprove):
 			apierr.RespondClientErr(c, http.StatusForbidden, "maker cannot approve own refund request; self-approval prohibited", apierr.CodeRefundMakerCannotApprove)
 			return

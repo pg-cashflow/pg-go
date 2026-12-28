@@ -484,24 +484,6 @@ func (h *Handlers) handlePaymentSuccessWebhook(c *gin.Context, succ cashfree.Suc
 		return
 	}
 
-	if succ.AmountPaise != intent.AmountPaise {
-		if h.GatewayPaymentRepo != nil {
-			if err := h.GatewayPaymentRepo.RecordUnmatchedReceipt(ctx, succ.OrderID, succ.CFPaymentID, &intent.ID, int64(succ.AmountPaise), "amount_mismatch", evtRecord.RawPayload); err != nil {
-				slog.Error("failed recording unmatched receipt for amount mismatch", "order_id", succ.OrderID, "err", err)
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "record unmatched receipt failed"})
-				return
-			}
-			if evtRecord.ID != uuid.Nil {
-				reason := "amount_mismatch"
-				if err := h.GatewayPaymentRepo.UpdateWebhookEventStatus(ctx, evtRecord.ID, "unmatched", &reason); err != nil {
-					slog.Error("PAYMENT_SUCCESS_WEBHOOK: failed updating audit event status for amount mismatch", "order_id", succ.OrderID, "err", err)
-				}
-			}
-		}
-		c.Status(http.StatusOK)
-		return
-	}
-
 	bankRef := succ.BankRef()
 	settleCtx := ctx
 	if evtRecord.ID != uuid.Nil {

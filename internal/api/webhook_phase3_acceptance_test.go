@@ -629,16 +629,12 @@ func TestPhase3_PaymentGateway_AmountAndCurrencyMismatchQuarantine(t *testing.T)
 		if w.Code != http.StatusOK {
 			t.Fatalf("expected 200 OK, got %d", w.Code)
 		}
-		// Zero settlement calls
-		if settler.settleCalls != 0 {
-			t.Fatalf("expected 0 settlement calls on amount mismatch, got %d", settler.settleCalls)
+		// Delegated to canonical OrderSettler (no direct RecordUnmatchedReceipt bypass)
+		if settler.settleCalls != 1 {
+			t.Fatalf("expected 1 OrderSettler call on amount mismatch, got %d", settler.settleCalls)
 		}
-		// Exactly 1 unmatched receipt recorded
-		if repo.unmatchedCount != 1 {
-			t.Fatalf("expected 1 unmatched receipt recorded, got %d", repo.unmatchedCount)
-		}
-		if repo.unmatchedRows[0]["failure_reason"] != "amount_mismatch" {
-			t.Fatalf("expected failure_reason 'amount_mismatch', got %v", repo.unmatchedRows[0]["failure_reason"])
+		if repo.unmatchedCount != 0 {
+			t.Fatalf("expected 0 direct unmatched receipt inserts bypassing OrderSettler, got %d", repo.unmatchedCount)
 		}
 	})
 }

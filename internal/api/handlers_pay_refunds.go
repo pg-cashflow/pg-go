@@ -681,6 +681,26 @@ type refundValidationErr struct {
 
 func (e *refundValidationErr) Error() string { return e.msg }
 
+// respondRefundValidationErr unwraps a *refundValidationErr (including wrapped errors),
+// applies defaultStatus when vErr.status == 0, and writes the matching client error response.
+// Returns false without writing if err is not a *refundValidationErr.
+func respondRefundValidationErr(c *gin.Context, err error, defaultStatus int) bool {
+	var vErr *refundValidationErr
+	if !errors.As(err, &vErr) {
+		return false
+	}
+	status := vErr.status
+	if status == 0 {
+		status = defaultStatus
+	}
+	if vErr.code != "" {
+		apierr.RespondClientErr(c, status, vErr.msg, vErr.code)
+	} else {
+		c.JSON(status, gin.H{"error": vErr.msg})
+	}
+	return true
+}
+
 // OwnerRefundPayment handles POST /owner/payments/:id/refund.
 func (h *Handlers) OwnerRefundPayment(c *gin.Context) {
 	pid, ok := propertyIDFromClaims(c)
@@ -1702,17 +1722,7 @@ func (h *Handlers) executePaymentRefundAuthorized(c *gin.Context, pid, uid uuid.
 
 	_, err := runner.PrepareRefund(ctx, pid, p, req, rfRow)
 	if err != nil {
-		var vErr *refundValidationErr
-		if errors.As(err, &vErr) {
-			status := vErr.status
-			if status == 0 {
-				status = http.StatusBadRequest
-			}
-			if vErr.code != "" {
-				apierr.RespondClientErr(c, status, vErr.msg, vErr.code)
-			} else {
-				c.JSON(status, gin.H{"error": vErr.msg})
-			}
+		if respondRefundValidationErr(c, err, http.StatusBadRequest) {
 			return nil, err
 		}
 		if errors.Is(err, postgres.ErrCapabilityDenied) || errors.Is(err, postgres.ErrManagerInactive) {

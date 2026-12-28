@@ -647,6 +647,9 @@ func (h *Handlers) processRefundUnappliedReceipt(c *gin.Context, pid, uid uuid.U
 
 	if txErr != nil {
 		slog.Error("unapplied receipt refund transaction failed", "receipt_id", receiptID, "err", txErr)
+		if respondRefundValidationErr(c, txErr, http.StatusBadRequest) {
+			return
+		}
 		if errors.Is(txErr, postgres.ErrCapabilityDenied) || errors.Is(txErr, postgres.ErrManagerInactive) {
 			apierr.RespondClientErr(c, http.StatusForbidden, "manager lacks required permission to issue refunds", apierr.CodeFinanceForbidden)
 			return

@@ -50,6 +50,7 @@ type batch2UnmatchedCall struct {
 }
 
 type batch2UnmatchedRecorder struct {
+	payment.GatewayPaymentRepository
 	calls []batch2UnmatchedCall
 }
 
@@ -71,12 +72,15 @@ func TestBatch2_C402_C403_PollerRecordsUnmatchedOnMismatchAndMultiCapture(t *tes
 		Status:          domain.IntentCreated,
 	}
 
-	t.Run("C4-02 amount mismatch persists unmatched receipt", func(t *testing.T) {
+	t.Run("C4-02 amount mismatch delegates to OrderSettler and persists unmatched receipt", func(t *testing.T) {
 		rec := &batch2UnmatchedRecorder{}
+		settler := payment.NewOrderSettlementService(payment.OrderSettlementConfig{
+			GatewayPaymentRepo: rec,
+		})
 		job := &CashfreePollJob{
 			Intents:           &batch2PollIntentRepo{intents: []domain.PaymentIntent{intent}},
 			Client:            &batch2PollFetcher{cfID: "cf_1", amount: 50000, ok: true},
-			OrderSettler:      &batch2PollSettler{},
+			OrderSettler:      settler,
 			UnmatchedReceipts: rec,
 		}
 		if err := job.Run(context.Background()); err != nil {
