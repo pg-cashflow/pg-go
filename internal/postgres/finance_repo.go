@@ -229,38 +229,41 @@ func (r *FinanceRepo) InsertCapital(ctx context.Context, tx *domain.CapitalTrans
 }
 
 func (r *FinanceRepo) InsertCapitalAtomic(ctx context.Context, txRecord *domain.CapitalTransaction, lines []domain.JournalLine) error {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
+	if txRecord == nil {
+		return errors.New("capital transaction is required")
 	}
-	defer tx.Rollback(ctx)
-
-	err = tx.QueryRow(ctx, `
+	txCtx, err := resolveAppPropertyScope(ctx, r.txRole, txRecord.PropertyID)
+	if err != nil {
+		return err
+	}
+	return withinConfiguredTx(txCtx, r.pool, r.txRole, "finance_repo:insert_capital_atomic", func(tx pgx.Tx) error {
+		err := tx.QueryRow(txCtx, `
 		INSERT INTO capital_transactions (id, property_id, owner_user_id, kind, amount_paise, purpose, reference, idempotency_key, occurred_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING created_at`,
-		txRecord.ID, txRecord.PropertyID, txRecord.OwnerUserID, txRecord.Kind, txRecord.AmountPaise, txRecord.Purpose, txRecord.Reference, txRecord.IdempotencyKey, txRecord.OccurredAt,
-	).Scan(&txRecord.CreatedAt)
-	if isUnique(err) {
-		return domain.ErrDuplicateIdempotency
-	}
-	if err != nil {
-		return fmt.Errorf("insert capital: %w", err)
-	}
-
-	for _, l := range lines {
-		_, err = tx.Exec(ctx, `
-			INSERT INTO financial_journal_entries (id, property_id, account_code, debit_paise, credit_paise, source_type, source_id, line_kind, occurred_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-			l.ID, l.PropertyID, l.AccountCode, l.DebitPaise, l.CreditPaise, l.SourceType, l.SourceID, l.LineKind, l.OccurredAt)
+			txRecord.ID, txRecord.PropertyID, txRecord.OwnerUserID, txRecord.Kind, txRecord.AmountPaise, txRecord.Purpose, txRecord.Reference, txRecord.IdempotencyKey, txRecord.OccurredAt,
+		).Scan(&txRecord.CreatedAt)
 		if isUnique(err) {
 			return domain.ErrDuplicateIdempotency
 		}
 		if err != nil {
-			return fmt.Errorf("insert journal line: %w", err)
+			return fmt.Errorf("insert capital: %w", err)
 		}
-	}
 
-	return tx.Commit(ctx)
+		for _, l := range lines {
+			_, err = tx.Exec(txCtx, `
+			INSERT INTO financial_journal_entries (id, property_id, account_code, debit_paise, credit_paise, source_type, source_id, line_kind, occurred_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+				l.ID, l.PropertyID, l.AccountCode, l.DebitPaise, l.CreditPaise, l.SourceType, l.SourceID, l.LineKind, l.OccurredAt)
+			if isUnique(err) {
+				return domain.ErrDuplicateIdempotency
+			}
+			if err != nil {
+				return fmt.Errorf("insert journal line: %w", err)
+			}
+		}
+
+		return nil
+	})
 }
 
 func (r *FinanceRepo) ListCapital(ctx context.Context, propertyID uuid.UUID) ([]domain.CapitalTransaction, error) {
@@ -656,69 +659,72 @@ func (r *FinanceRepo) UpdateApproval(ctx context.Context, a *domain.ApprovalRequ
 }
 
 func (r *FinanceRepo) DecideApprovalAtomic(ctx context.Context, a *domain.ApprovalRequest, expenseStatus *domain.ExpenseStatus, lines []domain.JournalLine) error {
-	tx, err := r.pool.Begin(ctx)
+	if a == nil {
+		return errors.New("approval request is required")
+	}
+	txCtx, err := resolveAppPropertyScope(ctx, r.txRole, a.PropertyID)
 	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
+		return err
 	}
-	defer tx.Rollback(ctx)
-
-	var appStatus string
-	var appPropID uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT status, property_id FROM approval_requests WHERE id = $1 FOR UPDATE`, a.ID).Scan(&appStatus, &appPropID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("approval not found: %w", domain.ErrNotFound)
-	}
-	if err != nil {
-		return fmt.Errorf("lock approval: %w", err)
-	}
-	if appPropID != a.PropertyID {
-		return domain.ErrForbidden
-	}
-	if appStatus != "pending" {
-		return domain.ErrForbidden
-	}
-
-	if expenseStatus != nil {
-		res, err := tx.Exec(ctx, `UPDATE expenses SET status=$2 WHERE id=$1 AND status='pending_approval'`, a.SubjectID, *expenseStatus)
+	return withinConfiguredTx(txCtx, r.pool, r.txRole, "finance_repo:decide_approval_atomic", func(tx pgx.Tx) error {
+		var appStatus string
+		var appPropID uuid.UUID
+		err := tx.QueryRow(txCtx, `SELECT status, property_id FROM approval_requests WHERE id = $1 FOR UPDATE`, a.ID).Scan(&appStatus, &appPropID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("approval not found: %w", domain.ErrNotFound)
+		}
 		if err != nil {
-			return fmt.Errorf("update expense status: %w", err)
+			return fmt.Errorf("lock approval: %w", err)
 		}
-		if res.RowsAffected() == 0 {
-			var exists bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM expenses WHERE id=$1)`, a.SubjectID).Scan(&exists); err != nil {
-				return fmt.Errorf("check expense exists: %w", err)
-			}
-			if !exists {
-				return fmt.Errorf("expense not found: %w", domain.ErrNotFound)
-			}
-			return domain.ErrExpenseStateChanged
+		if appPropID != a.PropertyID {
+			return domain.ErrForbidden
 		}
-	}
+		if appStatus != "pending" {
+			return domain.ErrForbidden
+		}
 
-	for _, l := range lines {
-		_, err = tx.Exec(ctx, `
+		if expenseStatus != nil {
+			res, err := tx.Exec(txCtx, `UPDATE expenses SET status=$2 WHERE id=$1 AND status='pending_approval'`, a.SubjectID, *expenseStatus)
+			if err != nil {
+				return fmt.Errorf("update expense status: %w", err)
+			}
+			if res.RowsAffected() == 0 {
+				var exists bool
+				if err := tx.QueryRow(txCtx, `SELECT EXISTS (SELECT 1 FROM expenses WHERE id=$1)`, a.SubjectID).Scan(&exists); err != nil {
+					return fmt.Errorf("check expense exists: %w", err)
+				}
+				if !exists {
+					return fmt.Errorf("expense not found: %w", domain.ErrNotFound)
+				}
+				return domain.ErrExpenseStateChanged
+			}
+		}
+
+		for _, l := range lines {
+			_, err = tx.Exec(txCtx, `
 			INSERT INTO financial_journal_entries (id, property_id, account_code, debit_paise, credit_paise, source_type, source_id, line_kind, occurred_at)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-			l.ID, l.PropertyID, l.AccountCode, l.DebitPaise, l.CreditPaise, l.SourceType, l.SourceID, l.LineKind, l.OccurredAt)
-		if isUnique(err) {
-			return domain.ErrDuplicateIdempotency
+				l.ID, l.PropertyID, l.AccountCode, l.DebitPaise, l.CreditPaise, l.SourceType, l.SourceID, l.LineKind, l.OccurredAt)
+			if isUnique(err) {
+				return domain.ErrDuplicateIdempotency
+			}
+			if err != nil {
+				return fmt.Errorf("insert journal line: %w", err)
+			}
 		}
-		if err != nil {
-			return fmt.Errorf("insert journal line: %w", err)
-		}
-	}
 
-	res, err := tx.Exec(ctx, `
+		res, err := tx.Exec(txCtx, `
 		UPDATE approval_requests SET status=$2, decided_by=$3, decided_at=$4, note=$5 WHERE id=$1 AND status='pending'`,
-		a.ID, a.Status, a.DecidedBy, a.DecidedAt, nullIfEmpty(a.Note))
-	if err != nil {
-		return fmt.Errorf("update approval: %w", err)
-	}
-	if res.RowsAffected() == 0 {
-		return domain.ErrForbidden
-	}
+			a.ID, a.Status, a.DecidedBy, a.DecidedAt, nullIfEmpty(a.Note))
+		if err != nil {
+			return fmt.Errorf("update approval: %w", err)
+		}
+		if res.RowsAffected() == 0 {
+			return domain.ErrForbidden
+		}
 
-	return tx.Commit(ctx)
+		return nil
+	})
 }
 
 func (r *FinanceRepo) InsertKPI(ctx context.Context, s *domain.KPISnapshot) error {

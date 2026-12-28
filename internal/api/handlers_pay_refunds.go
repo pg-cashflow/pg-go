@@ -177,6 +177,27 @@ func prepareRefundTx(ctx context.Context, tx pgx.Tx, pid uuid.UUID, p *domain.Pa
 		return errors.New("payment due changed concurrently during refund preparation; retry")
 	}
 
+	// Explicit double-dip guard (M-3 follow-up #3): never refund a payment already
+	// resolved as tenant advance credit, even if provider_payment_at is backfilled.
+	var alreadyCredited bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM unmatched_gateway_receipts
+			WHERE payment_id = $1
+			  AND property_id = $2
+			  AND tenant_id = $3
+			  AND status = 'resolved'
+			  AND resolution_action = $4
+		)`, p.ID, pid, p.TenantID, domain.ReceiptActionCredit).Scan(&alreadyCredited); err != nil {
+		return fmt.Errorf("check credited unmatched receipt guard: %w", err)
+	}
+	if alreadyCredited {
+		return &refundValidationErr{
+			msg:    "payment was already credited to tenant advance balance and cannot be refunded directly",
+			status: http.StatusConflict,
+		}
+	}
+
 	// 4. Lock Payment Allocations (Level 4)
 	if _, err := tx.Exec(ctx, `
 		SELECT id FROM payment_allocations

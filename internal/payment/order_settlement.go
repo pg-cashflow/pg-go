@@ -371,8 +371,11 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 					if err != nil {
 						return err
 					}
+					if d.PropertyID != due0.PropertyID || d.TenantID != tenantID {
+						return fmt.Errorf("snapshot due %s belongs to different property/tenant than primary due %s", d.ID, due0.ID)
+					}
 					lockedDues[d.ID] = d
-					if d.Status == domain.DueStatusPending || d.Status == domain.DueStatusPartial {
+					if (d.Status == domain.DueStatusPending || d.Status == domain.DueStatusPartial) && d.Amount > 0 {
 						allClosed = false
 					}
 				}
@@ -483,8 +486,10 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 				}
 
 				providerPaymentAt, _ := ProviderPaymentAtFromContext(ctx)
+				propIDCopy := due0.PropertyID
 				p := &domain.Payment{
-					DueID:             snapshot[0].DueID,
+					PropertyID:        &propIDCopy,
+					DueID:             gatewayPaymentDueID(snapshot),
 					TenantID:          tenantID,
 					UPITxnID:          nil,
 					BankReference:     nonEmptyStrPtr(bankRef),
@@ -514,12 +519,9 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 						break
 					}
 					targetDue := lockedDues[item.DueID]
-					if targetDue.Status != domain.DueStatusPending && targetDue.Status != domain.DueStatusPartial {
+					allocPaise := computeDueAllocationPaise(targetDue, remainingPaise)
+					if allocPaise <= 0 {
 						continue
-					}
-					allocPaise := int64(targetDue.Amount)
-					if allocPaise > remainingPaise {
-						allocPaise = remainingPaise
 					}
 					if err := txPayRepo.CreateAllocation(ctx, p.ID, targetDue.ID, allocPaise); err != nil {
 						return err
@@ -562,22 +564,13 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 							DueKind:     string(a.DueKind),
 						})
 					}
-					if len(allocPayloads) == 0 {
-						allocPayloads = append(allocPayloads, domain.PaymentAllocationItemPayload{
-							AmountPaise: int64(p.Amount),
-							DueKind:     string(due0.Kind),
-						})
+					mirrorPayload, err := buildSettledPaymentMirrorPayload(
+						due0.PropertyID, p.ID, int64(p.Amount), p.MatchedBy, p.MatchedAt, due0.Kind, allocPayloads, unappliedPaise,
+					)
+					if err != nil {
+						return err
 					}
-					payload, err := json.Marshal(domain.PaymentMirrorPayload{
-						PropertyID:     due0.PropertyID,
-						PaymentID:      p.ID,
-						Allocations:    allocPayloads,
-						UnappliedPaise: unappliedPaise,
-						IsUnapplied:    false,
-						MatchedAt:      p.MatchedAt,
-						MatchedBy:      p.MatchedBy,
-						AmountPaise:    int64(p.Amount),
-					})
+					payload, err := json.Marshal(mirrorPayload)
 					if err != nil {
 						return err
 					}
@@ -793,4 +786,83 @@ func (s *OrderSettlementService) handlePostRollbackCollision(
 		return "", fmt.Errorf("record unmatched receipt after collision (%s): %w", coll.constraintName, recErr)
 	}
 	return "", coll
+}
+
+// gatewayPaymentDueID returns snapshot[0].DueID for single-due settlements (preserving
+// legacy single-due payment linkage) and uuid.Nil (SQL NULL) for multi-due settlements
+// so PaymentRepo.Create and trg_payments_auto_allocate never auto-allocate the full
+// payment amount to snapshot[0].
+func gatewayPaymentDueID(snapshot []domain.PaymentIntentDue) uuid.UUID {
+	if len(snapshot) == 1 {
+		return snapshot[0].DueID
+	}
+	return uuid.Nil
+}
+
+// computeDueAllocationPaise returns the positive amount (in paise) to allocate to
+// targetDue from remainingPaise, or 0 if the due is closed/ineligible or has <= 0 remaining.
+func computeDueAllocationPaise(targetDue *domain.Due, remainingPaise int64) int64 {
+	if targetDue == nil || remainingPaise <= 0 {
+		return 0
+	}
+	if targetDue.Status != domain.DueStatusPending && targetDue.Status != domain.DueStatusPartial {
+		return 0
+	}
+	if targetDue.Amount <= 0 {
+		return 0
+	}
+	allocPaise := int64(targetDue.Amount)
+	if allocPaise > remainingPaise {
+		allocPaise = remainingPaise
+	}
+	return allocPaise
+}
+
+// buildSettledPaymentMirrorPayload builds a balanced PaymentMirrorPayload where
+// sum(allocations) + unappliedPaise == amountPaise. Only falls back to due0 when both
+// allocations and unappliedPaise are empty/zero.
+func buildSettledPaymentMirrorPayload(
+	propertyID, paymentID uuid.UUID,
+	amountPaise int64,
+	matchedBy domain.MatchedBy,
+	matchedAt time.Time,
+	due0Kind domain.DueKind,
+	allocPayloads []domain.PaymentAllocationItemPayload,
+	unappliedPaise int64,
+) (domain.PaymentMirrorPayload, error) {
+	if amountPaise <= 0 {
+		return domain.PaymentMirrorPayload{}, fmt.Errorf("payment mirror amount must be positive, got %d", amountPaise)
+	}
+	if unappliedPaise < 0 {
+		return domain.PaymentMirrorPayload{}, fmt.Errorf("payment mirror unappliedPaise must be non-negative, got %d", unappliedPaise)
+	}
+	outAllocs := make([]domain.PaymentAllocationItemPayload, 0, len(allocPayloads))
+	var allocSum int64
+	for _, a := range allocPayloads {
+		if a.AmountPaise <= 0 {
+			return domain.PaymentMirrorPayload{}, fmt.Errorf("payment mirror allocation must be positive, got %d", a.AmountPaise)
+		}
+		allocSum += a.AmountPaise
+		outAllocs = append(outAllocs, a)
+	}
+	if len(outAllocs) == 0 && unappliedPaise == 0 {
+		outAllocs = append(outAllocs, domain.PaymentAllocationItemPayload{
+			AmountPaise: amountPaise,
+			DueKind:     string(due0Kind),
+		})
+		allocSum = amountPaise
+	}
+	if allocSum+unappliedPaise != amountPaise {
+		return domain.PaymentMirrorPayload{}, fmt.Errorf("payment mirror conservation violated: allocations(%d) + unapplied(%d) != amount(%d)", allocSum, unappliedPaise, amountPaise)
+	}
+	return domain.PaymentMirrorPayload{
+		PropertyID:     propertyID,
+		PaymentID:      paymentID,
+		Allocations:    outAllocs,
+		UnappliedPaise: unappliedPaise,
+		IsUnapplied:    false,
+		MatchedAt:      matchedAt,
+		MatchedBy:      matchedBy,
+		AmountPaise:    amountPaise,
+	}, nil
 }

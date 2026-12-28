@@ -45,23 +45,29 @@ func (r *SQLSummaryRepository) QueryReconciliation(ctx context.Context, property
 		depositsRefunded int64
 	)
 	// One round-trip: scalar aggregates + channel GROUP BY via json_object_agg.
+	// Uses payment_allocations (excluding corrected original payments per M-1) so multi-due
+	// gateway payments with payments.due_id IS NULL (M-4) are counted accurately by due kind.
 	err := r.DB.QueryRow(ctx, `
 		SELECT
 			COALESCE((
-				SELECT SUM(p.amount)::bigint
-				FROM payments p
-				JOIN dues d ON d.id = p.due_id
+				SELECT SUM(pa.amount_paise)::bigint
+				FROM payment_allocations pa
+				JOIN payments p ON p.id = pa.payment_id
+				JOIN dues d ON d.id = pa.due_id
 				WHERE d.property_id = $1 AND d.kind = 'rent'
 				  AND p.matched_at >= $2 AND p.matched_at < $3
+				  AND NOT EXISTS (SELECT 1 FROM financial_corrections fc WHERE fc.original_payment_id = pa.payment_id)
 			), 0),
 			COALESCE((
 				SELECT json_object_agg(matched_by, total)
 				FROM (
-					SELECT p.matched_by::text AS matched_by, SUM(p.amount)::bigint AS total
-					FROM payments p
-					JOIN dues d ON d.id = p.due_id
+					SELECT p.matched_by::text AS matched_by, SUM(pa.amount_paise)::bigint AS total
+					FROM payment_allocations pa
+					JOIN payments p ON p.id = pa.payment_id
+					JOIN dues d ON d.id = pa.due_id
 					WHERE d.property_id = $1 AND d.kind = 'rent'
 					  AND p.matched_at >= $2 AND p.matched_at < $3
+					  AND NOT EXISTS (SELECT 1 FROM financial_corrections fc WHERE fc.original_payment_id = pa.payment_id)
 					GROUP BY p.matched_by
 				) s
 			), '{}'::json),

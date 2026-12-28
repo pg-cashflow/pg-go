@@ -359,14 +359,39 @@ func (h *Handlers) TenantPayments(c *gin.Context) {
 		NetAmountPaise          int64  `json:"net_amount_paise"`
 	}
 
+	// Load unmatched receipts once (zero extra DB round-trips) for both held display
+	// and distinguishing credited PaymentID==nil payments from still-held unapplied payments.
+	var allReceipts []domain.UnmatchedGatewayReceipt
+	creditedByPaymentID := make(map[uuid.UUID]bool)
+	if h.UnmatchedReceipts != nil {
+		receipts, err := h.UnmatchedReceipts.ListUnmatchedReceiptsByTenant(ctx, t.ID)
+		if err == nil {
+			allReceipts = receipts
+			for _, r := range receipts {
+				if r.PaymentID != nil &&
+					r.Status == domain.ReceiptStatusResolved &&
+					r.ResolutionAction != nil && *r.ResolutionAction == domain.ReceiptActionCredit &&
+					r.PropertyID != nil && *r.PropertyID == t.PropertyID &&
+					r.TenantID != nil && *r.TenantID == t.ID {
+					creditedByPaymentID[*r.PaymentID] = true
+				}
+			}
+		}
+	}
+
 	knownPaymentIDs := make(map[uuid.UUID]bool)
 	respPayments := make([]TenantPaymentResponseItem, 0, len(list))
 	for _, p := range list {
 		knownPaymentIDs[p.ID] = true
 		item := TenantPaymentResponseItem{Payment: p}
 		if p.IsUnapplied {
-			item.UIStatus = "HELD_UNAPPLIED"
-			item.StatusMessage = domain.TenantUIStatusHeld
+			if creditedByPaymentID[p.ID] {
+				item.UIStatus = "APPLIED_AS_CREDIT"
+				item.StatusMessage = "Added to advance credit balance."
+			} else {
+				item.UIStatus = "HELD_UNAPPLIED"
+				item.StatusMessage = domain.TenantUIStatusHeld
+			}
 			item.ReconciliationStatus = domain.ReconciliationStatusClear
 			item.NetAmountPaise = p.Amount
 			respPayments = append(respPayments, item)
@@ -387,34 +412,29 @@ func (h *Handlers) TenantPayments(c *gin.Context) {
 
 	// Also surface held/resolving unmatched receipts that have not created a payment row yet (e.g. amount mismatch)
 	var heldReceipts []domain.UnmatchedGatewayReceipt
-	if h.UnmatchedReceipts != nil {
-		receipts, err := h.UnmatchedReceipts.ListUnmatchedReceiptsByTenant(ctx, t.ID)
-		if err == nil {
-			for _, r := range receipts {
-				if r.Status == domain.ReceiptStatusHeld || r.Status == domain.ReceiptStatusResolving {
-					heldReceipts = append(heldReceipts, r)
-					if r.PaymentID == nil || !knownPaymentIDs[*r.PaymentID] {
-						var cfPaymentID *string
-						if r.ProviderPaymentID != "" {
-							cfPaymentID = &r.ProviderPaymentID
-						}
-						respPayments = append(respPayments, TenantPaymentResponseItem{
-							Payment: domain.Payment{
-								ID:          r.ID,
-								TenantID:    t.ID,
-								Amount:      r.AmountPaise,
-								Provider:    r.Provider,
-								CFPaymentID: cfPaymentID,
-								IsUnapplied: true,
-								CreatedAt:   r.CreatedAt,
-							},
-							UIStatus:             "HELD_UNAPPLIED",
-							StatusMessage:        domain.TenantUIStatusHeld,
-							ReconciliationStatus: domain.ReconciliationStatusClear,
-							NetAmountPaise:       r.AmountPaise,
-						})
-					}
+	for _, r := range allReceipts {
+		if r.Status == domain.ReceiptStatusHeld || r.Status == domain.ReceiptStatusResolving {
+			heldReceipts = append(heldReceipts, r)
+			if r.PaymentID == nil || !knownPaymentIDs[*r.PaymentID] {
+				var cfPaymentID *string
+				if r.ProviderPaymentID != "" {
+					cfPaymentID = &r.ProviderPaymentID
 				}
+				respPayments = append(respPayments, TenantPaymentResponseItem{
+					Payment: domain.Payment{
+						ID:          r.ID,
+						TenantID:    t.ID,
+						Amount:      r.AmountPaise,
+						Provider:    r.Provider,
+						CFPaymentID: cfPaymentID,
+						IsUnapplied: true,
+						CreatedAt:   r.CreatedAt,
+					},
+					UIStatus:             "HELD_UNAPPLIED",
+					StatusMessage:        domain.TenantUIStatusHeld,
+					ReconciliationStatus: domain.ReconciliationStatusClear,
+					NetAmountPaise:       r.AmountPaise,
+				})
 			}
 		}
 	}

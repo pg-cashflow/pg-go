@@ -2,9 +2,15 @@ package domain
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
+)
+
+var (
+	ErrInsufficientCredit = errors.New("tenant: insufficient credit balance")
+	ErrTenantNotFound     = errors.New("tenant: not found")
 )
 
 type TenantStatus string

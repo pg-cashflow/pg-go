@@ -91,7 +91,7 @@ func (h *Handlers) OwnerGetUnappliedReceipt(c *gin.Context) {
 		return
 	}
 
-	if receipt.PropertyID != nil && *receipt.PropertyID != pid {
+	if receipt.PropertyID == nil || *receipt.PropertyID != pid {
 		c.JSON(http.StatusNotFound, gin.H{"error": "unapplied receipt not found for property"})
 		return
 	}
@@ -148,7 +148,7 @@ func (h *Handlers) OwnerApplyUnappliedReceiptCredit(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to query receipt"})
 		return
 	}
-	if receipt.PropertyID != nil && *receipt.PropertyID != pid {
+	if receipt.PropertyID == nil || *receipt.PropertyID != pid {
 		c.JSON(http.StatusNotFound, gin.H{"error": "unapplied receipt not found for property"})
 		return
 	}
@@ -176,6 +176,14 @@ func (h *Handlers) OwnerApplyUnappliedReceiptCredit(c *gin.Context) {
 	// 3. Atomically apply credit to tenant and mark receipt resolved
 	p, err := h.UnmatchedReceipts.ResolveUnmatchedReceiptAsCredit(c.Request.Context(), receiptID, uid, idempotencyKey, req.Notes)
 	if err != nil {
+		if errors.Is(err, postgres.ErrReceiptNotHeld) {
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, postgres.ErrReceiptCreditInvalid) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		slog.Error("failed to resolve unmatched receipt as credit", "receipt_id", receiptID, "err", err)
 		respondErr(c, err)
 		return

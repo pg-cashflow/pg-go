@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"time"
@@ -453,24 +454,54 @@ func (r *TenantRepo) GetByIDForUpdate(ctx context.Context, id uuid.UUID) (*domai
 	return scanTenant(r.db.QueryRow(ctx, `SELECT `+tenantCols+` FROM tenants WHERE id=$1 FOR UPDATE`, id))
 }
 
+func (r *TenantRepo) classifyCreditUpdateMiss(ctx context.Context, tenantID uuid.UUID) error {
+	var exists int
+	err := r.db.QueryRow(ctx, `SELECT 1 FROM tenants WHERE id = $1`, tenantID).Scan(&exists)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrTenantNotFound
+		}
+		return fmt.Errorf("check tenant existence for credit update: %w", err)
+	}
+	return domain.ErrInsufficientCredit
+}
+
 func (r *TenantRepo) AddCredit(ctx context.Context, tenantID uuid.UUID, deltaPaise int64) error {
-	_, err := r.db.Exec(ctx, `
-		UPDATE tenants 
-		SET credit_balance_paise = GREATEST(0, credit_balance_paise + $2),
+	tag, err := r.db.Exec(ctx, `
+		UPDATE tenants
+		SET credit_balance_paise = credit_balance_paise + $2,
 		    updated_at = NOW()
-		WHERE id = $1`, tenantID, deltaPaise)
-	return err
+		WHERE id = $1
+		  AND credit_balance_paise + $2 >= 0`, tenantID, deltaPaise)
+	if err != nil {
+		return fmt.Errorf("add tenant credit: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return r.classifyCreditUpdateMiss(ctx, tenantID)
+	}
+	return nil
 }
 
 func (r *TenantRepo) DeductCredit(ctx context.Context, tenantID uuid.UUID, amountPaise int64) (int64, error) {
+	if amountPaise <= 0 {
+		return 0, domain.ErrInvalidAmount
+	}
 	var remaining int64
 	err := r.db.QueryRow(ctx, `
 		UPDATE tenants
-		SET credit_balance_paise = GREATEST(0, credit_balance_paise - $2),
+		SET credit_balance_paise = credit_balance_paise - $2,
 		    updated_at = NOW()
 		WHERE id = $1
+		  AND $2 > 0
+		  AND credit_balance_paise >= $2
 		RETURNING credit_balance_paise`, tenantID, amountPaise).Scan(&remaining)
-	return remaining, err
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, r.classifyCreditUpdateMiss(ctx, tenantID)
+		}
+		return 0, fmt.Errorf("deduct tenant credit: %w", err)
+	}
+	return remaining, nil
 }
 
 func (r *TenantRepo) GetIDPhoto(ctx context.Context, id uuid.UUID) ([]byte, error) {

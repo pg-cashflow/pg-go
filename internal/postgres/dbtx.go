@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
 
 // ARCHITECTURAL CONVENTION: DBTX vs. Pool-Only vs. Dual-Mode Repositories
@@ -139,6 +140,42 @@ func checkNestedTxRole(ctx context.Context, requiredRole, auditLabel string) err
 		return fmt.Errorf("postgres: nested transaction role mismatch (%s): active=%q, requested=%q", auditLabel, activeRole, requiredRole)
 	}
 	return nil
+}
+
+// ErrPropertyScopeMismatch is returned when a DBRoleApp context already carries
+// a property scope that differs from an explicit authorized propertyID argument.
+var ErrPropertyScopeMismatch = errors.New("postgres: property scope mismatch")
+
+// ErrPropertyScopeMissing is returned when a DBRoleApp transaction requires a
+// property scope but neither ctx nor an explicit propertyID supplies one.
+var ErrPropertyScopeMissing = errors.New("postgres: property scope required")
+
+// resolveAppPropertyScope enforces fail-closed property scope rules for DBRoleApp
+// transactions. Non-app roles (DBRoleMaint, DBRoleWorker, DBRolePlatformOps) pass
+// through unchanged because their transactions explicitly clear app.current_* GUCs
+// and assume their dedicated role.
+//
+// For DBRoleApp (txRole == "" or DBRoleApp):
+//   - ctx missing, explicit non-nil    -> backfill via requestscope.WithPropertyID
+//   - ctx present == explicit non-nil  -> preserve existing ctx
+//   - ctx present != explicit non-nil  -> reject with ErrPropertyScopeMismatch
+//   - ctx missing, explicit uuid.Nil   -> reject with ErrPropertyScopeMissing
+//   - ctx present, explicit uuid.Nil   -> preserve existing ctx
+func resolveAppPropertyScope(ctx context.Context, txRole string, propertyID uuid.UUID) (context.Context, error) {
+	if txRole != "" && txRole != DBRoleApp {
+		return ctx, nil
+	}
+	ctxPropID, hasCtxProp := requestscope.PropertyIDFromContext(ctx)
+	if hasCtxProp && ctxPropID != uuid.Nil {
+		if propertyID != uuid.Nil && ctxPropID != propertyID {
+			return ctx, fmt.Errorf("%w: context=%s, explicit=%s", ErrPropertyScopeMismatch, ctxPropID, propertyID)
+		}
+		return ctx, nil
+	}
+	if propertyID == uuid.Nil {
+		return ctx, ErrPropertyScopeMissing
+	}
+	return requestscope.WithPropertyID(ctx, propertyID), nil
 }
 
 // withinConfiguredTx dispatches to the explicit transaction helper matching txRole.

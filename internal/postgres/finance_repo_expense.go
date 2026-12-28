@@ -23,42 +23,45 @@ func (r *FinanceRepo) InsertExpense(ctx context.Context, e *domain.Expense) erro
 }
 
 func (r *FinanceRepo) InsertExpenseAtomic(ctx context.Context, e *domain.Expense, lines []domain.JournalLine, approval *domain.ApprovalRequest) error {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
+	if e == nil {
+		return errors.New("expense is required")
 	}
-	defer tx.Rollback(ctx)
+	ctx, err := resolveAppPropertyScope(ctx, r.txRole, e.PropertyID)
+	if err != nil {
+		return err
+	}
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo:insert_expense_atomic", func(tx pgx.Tx) error {
 
-	if e.CreatedByRole == string(domain.RoleManager) {
-		if err := AssertCapabilityTx(ctx, tx, e.PropertyID, e.CreatedBy, e.CreatedByRole, "expenses.post"); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext(format('manager-spend:%s:%s', $1::text, $2::text)))`, e.PropertyID, e.CreatedBy); err != nil {
-			return fmt.Errorf("lock manager spend: %w", err)
-		}
+		if e.CreatedByRole == string(domain.RoleManager) {
+			if err := AssertCapabilityTx(ctx, tx, e.PropertyID, e.CreatedBy, e.CreatedByRole, "expenses.post"); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext(format('manager-spend:%s:%s', $1::text, $2::text)))`, e.PropertyID, e.CreatedBy); err != nil {
+				return fmt.Errorf("lock manager spend: %w", err)
+			}
 
-		var p domain.ApprovalPolicy
-		p.PropertyID = e.PropertyID
-		err := tx.QueryRow(ctx, `
+			var p domain.ApprovalPolicy
+			p.PropertyID = e.PropertyID
+			err := tx.QueryRow(ctx, `
 			SELECT manager_daily_limit_paise, single_expense_limit_paise, manager_monthly_limit_paise,
 			       owner_approval_threshold_paise, reimbursement_threshold_paise, emergency_bypass_enabled
 			FROM approval_policies WHERE property_id=$1`, e.PropertyID).Scan(
-			&p.ManagerDailyLimitPaise, &p.SingleExpenseLimitPaise, &p.ManagerMonthlyLimitPaise,
-			&p.OwnerApprovalThresholdPaise, &p.ReimbursementThresholdPaise, &p.EmergencyBypassEnabled)
-		if errors.Is(err, pgx.ErrNoRows) {
-			p = domain.DefaultPolicy(e.PropertyID)
-		} else if err != nil {
-			return fmt.Errorf("read approval policy: %w", err)
-		}
+				&p.ManagerDailyLimitPaise, &p.SingleExpenseLimitPaise, &p.ManagerMonthlyLimitPaise,
+				&p.OwnerApprovalThresholdPaise, &p.ReimbursementThresholdPaise, &p.EmergencyBypassEnabled)
+			if errors.Is(err, pgx.ErrNoRows) {
+				p = domain.DefaultPolicy(e.PropertyID)
+			} else if err != nil {
+				return fmt.Errorf("read approval policy: %w", err)
+			}
 
-		dayFrom := domain.DayStart(e.OccurredAt)
-		dayTo := dayFrom.AddDate(0, 0, 1)
-		monthFrom, monthTo, err := domain.PeriodBounds(e.OccurredAt.Format("2006-01"))
-		if err != nil {
-			return fmt.Errorf("calculate period bounds: %w", err)
-		}
+			dayFrom := domain.DayStart(e.OccurredAt)
+			dayTo := dayFrom.AddDate(0, 0, 1)
+			monthFrom, monthTo, err := domain.PeriodBounds(e.OccurredAt.Format("2006-01"))
+			if err != nil {
+				return fmt.Errorf("calculate period bounds: %w", err)
+			}
 
-		spendQuery := `
+			spendQuery := `
 			SELECT (
 				COALESCE((SELECT SUM(amount_paise) FROM expense_payments
 				          WHERE property_id=$1 AND payer_user_id=$2 AND payer_role='manager'
@@ -71,175 +74,196 @@ func (r *FinanceRepo) InsertExpenseAtomic(ctx context.Context, e *domain.Expense
 				            AND ex.occurred_at >= $3 AND ex.occurred_at < $4), 0)
 			)`
 
-		var daily, monthly int64
-		if err := tx.QueryRow(ctx, spendQuery, e.PropertyID, e.CreatedBy, dayFrom, dayTo).Scan(&daily); err != nil {
-			return fmt.Errorf("query daily spend: %w", err)
-		}
-		if err := tx.QueryRow(ctx, spendQuery, e.PropertyID, e.CreatedBy, monthFrom, monthTo).Scan(&monthly); err != nil {
-			return fmt.Errorf("query monthly spend: %w", err)
+			var daily, monthly int64
+			if err := tx.QueryRow(ctx, spendQuery, e.PropertyID, e.CreatedBy, dayFrom, dayTo).Scan(&daily); err != nil {
+				return fmt.Errorf("query daily spend: %w", err)
+			}
+			if err := tx.QueryRow(ctx, spendQuery, e.PropertyID, e.CreatedBy, monthFrom, monthTo).Scan(&monthly); err != nil {
+				return fmt.Errorf("query monthly spend: %w", err)
+			}
+
+			chk := domain.EvaluateManagerSpend(p, e.AmountPaise, daily, monthly, e.Emergency)
+			if chk.Reject != nil {
+				return chk.Reject
+			}
+			if chk.NeedsApproval && !(e.Emergency && p.EmergencyBypassEnabled) {
+				e.Status = domain.ExpensePendingApproval
+			} else {
+				e.Status = domain.ExpenseApproved
+			}
 		}
 
-		chk := domain.EvaluateManagerSpend(p, e.AmountPaise, daily, monthly, e.Emergency)
-		if chk.Reject != nil {
-			return chk.Reject
+		if e.RoomID != nil {
+			var roomPropID uuid.UUID
+			err = tx.QueryRow(ctx, `SELECT property_id FROM rooms WHERE id=$1`, *e.RoomID).Scan(&roomPropID)
+			if errors.Is(err, pgx.ErrNoRows) || roomPropID != e.PropertyID {
+				return fmt.Errorf("room does not belong to property: %w", domain.ErrForbidden)
+			}
+			if err != nil {
+				return err
+			}
 		}
-		if chk.NeedsApproval && !(e.Emergency && p.EmergencyBypassEnabled) {
-			e.Status = domain.ExpensePendingApproval
-		} else {
-			e.Status = domain.ExpenseApproved
-		}
-	}
 
-	if e.RoomID != nil {
-		var roomPropID uuid.UUID
-		err = tx.QueryRow(ctx, `SELECT property_id FROM rooms WHERE id=$1`, *e.RoomID).Scan(&roomPropID)
-		if errors.Is(err, pgx.ErrNoRows) || roomPropID != e.PropertyID {
-			return fmt.Errorf("room does not belong to property: %w", domain.ErrForbidden)
-		}
-		if err != nil {
-			return err
-		}
-	}
-
-	_, err = tx.Exec(ctx, `
+		_, err = tx.Exec(ctx, `
 		INSERT INTO expenses (id, property_id, category_code, vendor_name, description, amount_paise, status, emergency, room_id, created_by, created_by_role, idempotency_key, occurred_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		e.ID, e.PropertyID, e.CategoryCode, nullIfEmpty(e.VendorName), nullIfEmpty(e.Description), e.AmountPaise, e.Status, e.Emergency, e.RoomID, e.CreatedBy, e.CreatedByRole, e.IdempotencyKey, e.OccurredAt)
-	if isUnique(err) {
-		return domain.ErrDuplicateIdempotency
-	}
-	if err != nil {
-		return fmt.Errorf("insert expense: %w", err)
-	}
-
-	if e.Status == domain.ExpensePendingApproval && approval != nil {
-		approval.SubjectID = e.ID
-		_, err = tx.Exec(ctx, `
-			INSERT INTO approval_requests (id, property_id, kind, subject_id, amount_paise, requested_by, status, created_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-			approval.ID, approval.PropertyID, approval.Kind, approval.SubjectID, approval.AmountPaise, approval.RequestedBy, approval.Status, approval.CreatedAt)
+			e.ID, e.PropertyID, e.CategoryCode, nullIfEmpty(e.VendorName), nullIfEmpty(e.Description), e.AmountPaise, e.Status, e.Emergency, e.RoomID, e.CreatedBy, e.CreatedByRole, e.IdempotencyKey, e.OccurredAt)
 		if isUnique(err) {
 			return domain.ErrDuplicateIdempotency
 		}
 		if err != nil {
-			return fmt.Errorf("insert approval: %w", err)
+			return fmt.Errorf("insert expense: %w", err)
 		}
-	}
 
-	if e.Status == domain.ExpenseApproved {
-		for _, l := range lines {
+		if e.Status == domain.ExpensePendingApproval && approval != nil {
+			approval.SubjectID = e.ID
 			_, err = tx.Exec(ctx, `
+			INSERT INTO approval_requests (id, property_id, kind, subject_id, amount_paise, requested_by, status, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+				approval.ID, approval.PropertyID, approval.Kind, approval.SubjectID, approval.AmountPaise, approval.RequestedBy, approval.Status, approval.CreatedAt)
+			if isUnique(err) {
+				return domain.ErrDuplicateIdempotency
+			}
+			if err != nil {
+				return fmt.Errorf("insert approval: %w", err)
+			}
+		}
+
+		if e.Status == domain.ExpenseApproved {
+			for _, l := range lines {
+				_, err = tx.Exec(ctx, `
 				INSERT INTO financial_journal_entries (id, property_id, account_code, debit_paise, credit_paise, source_type, source_id, line_kind, occurred_at)
 				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+					l.ID, l.PropertyID, l.AccountCode, l.DebitPaise, l.CreditPaise, l.SourceType, l.SourceID, l.LineKind, l.OccurredAt)
+				if isUnique(err) {
+					return domain.ErrDuplicateIdempotency
+				}
+				if err != nil {
+					return fmt.Errorf("insert journal line: %w", err)
+				}
+			}
+		}
+
+		return nil
+	})
+}
+
+func (r *FinanceRepo) VoidExpenseAtomic(ctx context.Context, expenseID uuid.UUID, expected domain.ExpenseStatus, lines []domain.JournalLine, v domain.ExpenseVoid) error {
+	ctx, err := resolveAppPropertyScope(ctx, r.txRole, uuid.Nil)
+	if err != nil {
+		return err
+	}
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo:void_expense_atomic", func(tx pgx.Tx) error {
+
+		// 1. Resolve property_id and current status without acquiring domain row locks
+		var pid uuid.UUID
+		var cur string
+		err = tx.QueryRow(ctx, `SELECT property_id, status FROM expenses WHERE id = $1`, expenseID).Scan(&pid, &cur)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("query expense for void: %w", err)
+		}
+
+		// 2. Validate trusted actor role (fail-closed)
+		role := v.ActorRole
+		if role == "" {
+			return fmt.Errorf("void expense rejected: actor role is required")
+		}
+
+		// 3. Comply with AUTH-05: Acquire User and Capability locks first (Levels 1 & 2)
+		if role == string(domain.RoleManager) || role == string(domain.PayerManager) || role == "manager" {
+			if err := AssertCapabilityTx(ctx, tx, pid, v.VoidedBy, "manager", "expenses.void"); err != nil {
+				return err
+			}
+		} else if role != string(domain.RoleOwner) && role != "owner" {
+			return fmt.Errorf("void expense rejected: unauthorized actor role %q", role)
+		}
+
+		// 4. Lock pending approval rows in deterministic order (Level 3)
+		if _, err := tx.Exec(ctx, `
+		SELECT id FROM approval_requests
+		WHERE kind = 'expense' AND subject_id = $1 AND status = 'pending'
+		ORDER BY id FOR UPDATE`, expenseID); err != nil {
+			return fmt.Errorf("lock approvals: %w", err)
+		}
+
+		// 5. Lock expense row FOR UPDATE (Level 3)
+		var lockedPid uuid.UUID
+		err = tx.QueryRow(ctx, `SELECT status, property_id FROM expenses WHERE id = $1 FOR UPDATE`, expenseID).Scan(&cur, &lockedPid)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("lock expense: %w", err)
+		}
+
+		// 6. Revalidate immutable property and expected status
+		if lockedPid != pid {
+			return fmt.Errorf("expense property mutated during lock acquisition")
+		}
+		if domain.ExpenseStatus(cur) != expected {
+			return domain.ErrExpenseStateChanged
+		}
+
+		if _, err := tx.Exec(ctx, `
+		UPDATE expenses
+		SET status = 'cancelled', void_reason = $2, voided_by = $3, voided_at = $4
+		WHERE id = $1`, expenseID, v.Reason, v.VoidedBy, v.VoidedAt); err != nil {
+			return fmt.Errorf("update expense status: %w", err)
+		}
+
+		if _, err := tx.Exec(ctx, `
+		UPDATE approval_requests
+		SET status = 'cancelled', decided_by = $2, decided_at = $3, note = $4
+		WHERE kind = 'expense' AND subject_id = $1 AND status = 'pending'`,
+			expenseID, v.VoidedBy, v.VoidedAt, v.Reason); err != nil {
+			return fmt.Errorf("cancel pending approval: %w", err)
+		}
+
+		for _, l := range lines {
+			_, err = tx.Exec(ctx, `
+			INSERT INTO financial_journal_entries (id, property_id, account_code, debit_paise, credit_paise, source_type, source_id, line_kind, occurred_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 				l.ID, l.PropertyID, l.AccountCode, l.DebitPaise, l.CreditPaise, l.SourceType, l.SourceID, l.LineKind, l.OccurredAt)
 			if isUnique(err) {
 				return domain.ErrDuplicateIdempotency
 			}
 			if err != nil {
-				return fmt.Errorf("insert journal line: %w", err)
+				return fmt.Errorf("insert journal line: %w", mapLedgerPgErr(err))
 			}
 		}
-	}
 
-	return tx.Commit(ctx)
-}
-
-func (r *FinanceRepo) VoidExpenseAtomic(ctx context.Context, expenseID uuid.UUID, expected domain.ExpenseStatus, lines []domain.JournalLine, v domain.ExpenseVoid) error {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
-	}
-	defer tx.Rollback(ctx)
-
-	// 1. Resolve property_id and current status without acquiring domain row locks
-	var pid uuid.UUID
-	var cur string
-	err = tx.QueryRow(ctx, `SELECT property_id, status FROM expenses WHERE id = $1`, expenseID).Scan(&pid, &cur)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return domain.ErrNotFound
-	}
-	if err != nil {
-		return fmt.Errorf("query expense for void: %w", err)
-	}
-
-	// 2. Validate trusted actor role (fail-closed)
-	role := v.ActorRole
-	if role == "" {
-		return fmt.Errorf("void expense rejected: actor role is required")
-	}
-
-	// 3. Comply with AUTH-05: Acquire User and Capability locks first (Levels 1 & 2)
-	if role == string(domain.RoleManager) || role == string(domain.PayerManager) || role == "manager" {
-		if err := AssertCapabilityTx(ctx, tx, pid, v.VoidedBy, "manager", "expenses.void"); err != nil {
-			return err
-		}
-	} else if role != string(domain.RoleOwner) && role != "owner" {
-		return fmt.Errorf("void expense rejected: unauthorized actor role %q", role)
-	}
-
-	// 4. Lock pending approval rows in deterministic order (Level 3)
-	if _, err := tx.Exec(ctx, `
-		SELECT id FROM approval_requests
-		WHERE kind = 'expense' AND subject_id = $1 AND status = 'pending'
-		ORDER BY id FOR UPDATE`, expenseID); err != nil {
-		return fmt.Errorf("lock approvals: %w", err)
-	}
-
-	// 5. Lock expense row FOR UPDATE (Level 3)
-	var lockedPid uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT status, property_id FROM expenses WHERE id = $1 FOR UPDATE`, expenseID).Scan(&cur, &lockedPid)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return domain.ErrNotFound
-	}
-	if err != nil {
-		return fmt.Errorf("lock expense: %w", err)
-	}
-
-	// 6. Revalidate immutable property and expected status
-	if lockedPid != pid {
-		return fmt.Errorf("expense property mutated during lock acquisition")
-	}
-	if domain.ExpenseStatus(cur) != expected {
-		return domain.ErrExpenseStateChanged
-	}
-
-	if _, err := tx.Exec(ctx, `
-		UPDATE expenses
-		SET status = 'cancelled', void_reason = $2, voided_by = $3, voided_at = $4
-		WHERE id = $1`, expenseID, v.Reason, v.VoidedBy, v.VoidedAt); err != nil {
-		return fmt.Errorf("update expense status: %w", err)
-	}
-
-	if _, err := tx.Exec(ctx, `
-		UPDATE approval_requests
-		SET status = 'cancelled', decided_by = $2, decided_at = $3, note = $4
-		WHERE kind = 'expense' AND subject_id = $1 AND status = 'pending'`,
-		expenseID, v.VoidedBy, v.VoidedAt, v.Reason); err != nil {
-		return fmt.Errorf("cancel pending approval: %w", err)
-	}
-
-	for _, l := range lines {
-		_, err = tx.Exec(ctx, `
-			INSERT INTO financial_journal_entries (id, property_id, account_code, debit_paise, credit_paise, source_type, source_id, line_kind, occurred_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-			l.ID, l.PropertyID, l.AccountCode, l.DebitPaise, l.CreditPaise, l.SourceType, l.SourceID, l.LineKind, l.OccurredAt)
-		if isUnique(err) {
-			return domain.ErrDuplicateIdempotency
-		}
-		if err != nil {
-			return fmt.Errorf("insert journal line: %w", mapLedgerPgErr(err))
-		}
-	}
-
-	return tx.Commit(ctx)
+		return nil
+	})
 }
 
 func (r *FinanceRepo) RecordExpensePaymentAtomic(ctx context.Context, p *domain.ExpensePayment, lines []domain.JournalLine, adv *domain.ManagerAdvance) (*domain.Expense, error) {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin tx: %w", err)
+	if p == nil {
+		return nil, errors.New("expense payment is required")
 	}
-	defer tx.Rollback(ctx)
+	ctx, err := resolveAppPropertyScope(ctx, r.txRole, p.PropertyID)
+	if err != nil {
+		return nil, err
+	}
+	var result *domain.Expense
+	err = withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo:record_expense_payment_atomic", func(tx pgx.Tx) error {
+		exp, txErr := r.recordExpensePaymentTx(ctx, tx, p, lines, adv)
+		if txErr != nil {
+			return txErr
+		}
+		result = exp
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (r *FinanceRepo) recordExpensePaymentTx(ctx context.Context, tx pgx.Tx, p *domain.ExpensePayment, lines []domain.JournalLine, adv *domain.ManagerAdvance) (*domain.Expense, error) {
+	var err error
 
 	if p.PayerRole == domain.PayerManager {
 		if err := AssertCapabilityTx(ctx, tx, p.PropertyID, p.PayerUserID, string(p.PayerRole), "expenses.post"); err != nil {
@@ -374,10 +398,6 @@ func (r *FinanceRepo) RecordExpensePaymentAtomic(ctx context.Context, p *domain.
 		if err != nil {
 			return nil, fmt.Errorf("update expense status: %w", err)
 		}
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit tx: %w", err)
 	}
 
 	return &e, nil
@@ -526,53 +546,57 @@ func (r *FinanceRepo) InsertReimbursement(ctx context.Context, rm *domain.Manage
 }
 
 func (r *FinanceRepo) InsertReimbursementAtomic(ctx context.Context, rm *domain.ManagerReimbursement, lines []domain.JournalLine) error {
-	tx, err := r.pool.Begin(ctx)
+	if rm == nil {
+		return errors.New("manager reimbursement is required")
+	}
+	ctx, err := resolveAppPropertyScope(ctx, r.txRole, rm.PropertyID)
 	if err != nil {
-		return fmt.Errorf("begin tx: %w", err)
+		return err
 	}
-	defer tx.Rollback(ctx)
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo:insert_reimbursement_atomic", func(tx pgx.Tx) error {
 
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext(format('manager-reimburse:%s:%s', $1::text, $2::text)))`, rm.PropertyID, rm.ManagerUserID); err != nil {
-		return fmt.Errorf("lock manager reimbursement: %w", err)
-	}
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext(format('manager-reimburse:%s:%s', $1::text, $2::text)))`, rm.PropertyID, rm.ManagerUserID); err != nil {
+			return fmt.Errorf("lock manager reimbursement: %w", err)
+		}
 
-	var adv, re int64
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount_paise),0) FROM manager_advances WHERE property_id=$1 AND manager_user_id=$2`, rm.PropertyID, rm.ManagerUserID).Scan(&adv); err != nil {
-		return fmt.Errorf("query manager advances: %w", err)
-	}
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount_paise),0) FROM manager_reimbursements WHERE property_id=$1 AND manager_user_id=$2`, rm.PropertyID, rm.ManagerUserID).Scan(&re); err != nil {
-		return fmt.Errorf("query manager reimbursements: %w", err)
-	}
-	outstanding := adv - re
-	if rm.AmountPaise > outstanding {
-		return domain.ErrOverpay
-	}
+		var adv, re int64
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount_paise),0) FROM manager_advances WHERE property_id=$1 AND manager_user_id=$2`, rm.PropertyID, rm.ManagerUserID).Scan(&adv); err != nil {
+			return fmt.Errorf("query manager advances: %w", err)
+		}
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount_paise),0) FROM manager_reimbursements WHERE property_id=$1 AND manager_user_id=$2`, rm.PropertyID, rm.ManagerUserID).Scan(&re); err != nil {
+			return fmt.Errorf("query manager reimbursements: %w", err)
+		}
+		outstanding := adv - re
+		if rm.AmountPaise > outstanding {
+			return domain.ErrOverpay
+		}
 
-	_, err = tx.Exec(ctx, `
+		_, err = tx.Exec(ctx, `
 		INSERT INTO manager_reimbursements (id, property_id, manager_user_id, amount_paise, recorded_by, idempotency_key, occurred_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-		rm.ID, rm.PropertyID, rm.ManagerUserID, rm.AmountPaise, rm.RecordedBy, rm.IdempotencyKey, rm.OccurredAt)
-	if isUnique(err) {
-		return domain.ErrDuplicateIdempotency
-	}
-	if err != nil {
-		return fmt.Errorf("insert reimbursement: %w", err)
-	}
-
-	for _, l := range lines {
-		_, err = tx.Exec(ctx, `
-			INSERT INTO financial_journal_entries (id, property_id, account_code, debit_paise, credit_paise, source_type, source_id, line_kind, occurred_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-			l.ID, l.PropertyID, l.AccountCode, l.DebitPaise, l.CreditPaise, l.SourceType, l.SourceID, l.LineKind, l.OccurredAt)
+			rm.ID, rm.PropertyID, rm.ManagerUserID, rm.AmountPaise, rm.RecordedBy, rm.IdempotencyKey, rm.OccurredAt)
 		if isUnique(err) {
 			return domain.ErrDuplicateIdempotency
 		}
 		if err != nil {
-			return fmt.Errorf("insert journal line: %w", err)
+			return fmt.Errorf("insert reimbursement: %w", err)
 		}
-	}
 
-	return tx.Commit(ctx)
+		for _, l := range lines {
+			_, err = tx.Exec(ctx, `
+			INSERT INTO financial_journal_entries (id, property_id, account_code, debit_paise, credit_paise, source_type, source_id, line_kind, occurred_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+				l.ID, l.PropertyID, l.AccountCode, l.DebitPaise, l.CreditPaise, l.SourceType, l.SourceID, l.LineKind, l.OccurredAt)
+			if isUnique(err) {
+				return domain.ErrDuplicateIdempotency
+			}
+			if err != nil {
+				return fmt.Errorf("insert journal line: %w", err)
+			}
+		}
+
+		return nil
+	})
 }
 
 func (r *FinanceRepo) AdvanceOutstanding(ctx context.Context, propertyID uuid.UUID) (int64, error) {

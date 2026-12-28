@@ -91,6 +91,7 @@ type corrGuardFakeTx struct {
 	pgx.Tx
 	payment           *domain.Payment
 	hasCorrection     bool
+	creditedReceipt   bool // M-3 follow-up #3: payment resolved as advance credit
 	failPaymentCmdErr error
 	failOutboxErr     error
 
@@ -217,7 +218,12 @@ func (tx *corrGuardFakeTx) QueryRow(_ context.Context, sql string, _ ...any) pgx
 		}}
 	case strings.Contains(sql, "FROM gateway_refunds WHERE payment_id=$1 AND idempotency_key=$2"):
 		return corrGuardRow{scanFn: func(...any) error { return pgx.ErrNoRows }}
-	case strings.Contains(sql, "FROM financial_corrections"):
+	case strings.Contains(sql, "SELECT EXISTS") && strings.Contains(sql, "FROM unmatched_gateway_receipts"):
+		return corrGuardRow{scanFn: func(dest ...any) error {
+			*(dest[0].(*bool)) = tx.creditedReceipt
+			return nil
+		}}
+	case strings.Contains(sql, "SELECT EXISTS") && strings.Contains(sql, "FROM financial_corrections"):
 		return corrGuardRow{scanFn: func(dest ...any) error {
 			*(dest[0].(*bool)) = tx.hasCorrection
 			return nil

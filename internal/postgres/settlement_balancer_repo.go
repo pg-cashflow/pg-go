@@ -246,8 +246,8 @@ func (r *SettlementBalancerRepo) ComputeDayAggregates(ctx context.Context, prope
 	queryGWCollected := `
 		SELECT COALESCE(SUM(p.amount), 0)
 		FROM payments p
-		JOIN dues d ON p.due_id = d.id
-		WHERE d.property_id = $1
+		LEFT JOIN dues d ON p.due_id = d.id
+		WHERE COALESCE(p.property_id, d.property_id) = $1
 		  AND p.matched_by = 'cashfree'
 		  AND p.matched_at >= $2 AND p.matched_at <= $3
 	`
@@ -284,8 +284,8 @@ func (r *SettlementBalancerRepo) ComputeDayAggregates(ctx context.Context, prope
 			COALESCE((
 				SELECT SUM(p.amount)
 				FROM payments p
-				JOIN dues d ON p.due_id = d.id
-				WHERE d.property_id = $1
+				LEFT JOIN dues d ON p.due_id = d.id
+				WHERE COALESCE(p.property_id, d.property_id) = $1
 				  AND p.matched_by = 'cashfree'
 				  AND p.matched_at <= $2
 			), 0)

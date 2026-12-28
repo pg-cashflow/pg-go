@@ -753,6 +753,11 @@ func resolveQuarantineIfReceiptsAreClosed(ctx context.Context, tx pgx.Tx, paymen
 	return nil
 }
 
+var (
+	ErrReceiptNotHeld       = errors.New("cannot apply credit: receipt is not held")
+	ErrReceiptCreditInvalid = errors.New("cannot apply credit: invalid receipt")
+)
+
 func (r *PaymentRepo) ResolveUnmatchedReceiptAsCredit(ctx context.Context, receiptID uuid.UUID, resolvedBy uuid.UUID, idempotencyKey string, notes string) (*domain.Payment, error) {
 	pool, isPool := r.db.(*pgxpool.Pool)
 	if isPool {
@@ -785,9 +790,21 @@ func (r *PaymentRepo) ResolveUnmatchedReceiptAsCredit(ctx context.Context, recei
 		}
 		return nil, fmt.Errorf("receipt %s is already resolved", receiptID)
 	}
+	if receipt.Status != domain.ReceiptStatusHeld {
+		return nil, fmt.Errorf("%w: receipt status is %q, expected %q", ErrReceiptNotHeld, receipt.Status, domain.ReceiptStatusHeld)
+	}
+	if strings.ToUpper(strings.TrimSpace(receipt.Currency)) != "INR" {
+		return nil, fmt.Errorf("%w: unsupported currency %q (INR required)", ErrReceiptCreditInvalid, receipt.Currency)
+	}
+	if receipt.AmountPaise <= 0 {
+		return nil, fmt.Errorf("%w: receipt amount must be positive", ErrReceiptCreditInvalid)
+	}
+	if receipt.PropertyID == nil || *receipt.PropertyID == uuid.Nil {
+		return nil, fmt.Errorf("%w: receipt has no property assigned", ErrReceiptCreditInvalid)
+	}
 
 	if receipt.TenantID == nil {
-		return nil, errors.New("cannot apply credit: receipt has no tenant assigned")
+		return nil, fmt.Errorf("%w: receipt has no tenant assigned", ErrReceiptCreditInvalid)
 	}
 	tenantID := *receipt.TenantID
 
@@ -800,6 +817,37 @@ func (r *PaymentRepo) ResolveUnmatchedReceiptAsCredit(ctx context.Context, recei
 	txPayRepo := r.WithTx(tx)
 	var paymentID uuid.UUID
 	var p *domain.Payment
+	enqueueUnappliedMirror := func(pay *domain.Payment) error {
+		matchedBy := pay.MatchedBy
+		if matchedBy == "" {
+			matchedBy = domain.MatchedByCashfree
+		}
+		mirrorPayload := domain.PaymentMirrorPayload{
+			PropertyID:     *receipt.PropertyID,
+			PaymentID:      pay.ID,
+			UnappliedPaise: int64(pay.Amount),
+			IsUnapplied:    true,
+			MatchedAt:      pay.MatchedAt,
+			MatchedBy:      matchedBy,
+			AmountPaise:    int64(pay.Amount),
+		}
+		rawPayload, err := json.Marshal(mirrorPayload)
+		if err != nil {
+			return fmt.Errorf("marshal payment mirror outbox payload: %w", err)
+		}
+		outboxKey := fmt.Sprintf("payment_mirror:%s", pay.ID)
+		_, err = tx.Exec(ctx, `
+			INSERT INTO ledger_outbox_events (event_type, property_id, source_id, payload, idempotency_key, created_at)
+			VALUES ($1, $2, $3, $4, $5, NOW())
+			ON CONFLICT (idempotency_key) DO NOTHING`,
+			domain.LedgerOutboxPayment, *receipt.PropertyID, pay.ID, rawPayload, outboxKey,
+		)
+		if err != nil {
+			return fmt.Errorf("enqueue payment ledger outbox: %w", err)
+		}
+		return nil
+	}
+
 	if receipt.PaymentID != nil {
 		paymentID = *receipt.PaymentID
 		p, err = txPayRepo.GetByIDForUpdate(ctx, paymentID)
@@ -807,7 +855,22 @@ func (r *PaymentRepo) ResolveUnmatchedReceiptAsCredit(ctx context.Context, recei
 			return nil, fmt.Errorf("get existing payment: %w", err)
 		}
 		if p.Amount <= 0 {
-			return nil, errors.New("cannot apply credit: non-positive payment is ineligible")
+			return nil, fmt.Errorf("%w: non-positive payment is ineligible", ErrReceiptCreditInvalid)
+		}
+		if p.Amount != receipt.AmountPaise {
+			return nil, fmt.Errorf("%w: payment amount (%d) does not match receipt amount (%d)", ErrReceiptCreditInvalid, p.Amount, receipt.AmountPaise)
+		}
+		if p.PropertyID == nil || *p.PropertyID != *receipt.PropertyID {
+			return nil, fmt.Errorf("%w: payment property does not match receipt property", ErrReceiptCreditInvalid)
+		}
+		if p.TenantID != tenantID {
+			return nil, fmt.Errorf("%w: payment tenant does not match receipt tenant", ErrReceiptCreditInvalid)
+		}
+		if p.Provider != receipt.Provider {
+			return nil, fmt.Errorf("%w: payment provider %q does not match receipt provider %q", ErrReceiptCreditInvalid, p.Provider, receipt.Provider)
+		}
+		if !p.IsUnapplied {
+			return nil, fmt.Errorf("%w: payment is already applied and cannot be converted to advance credit", ErrReceiptNotHeld)
 		}
 		hasCorr, err := txPayRepo.HasCorrectionParticipation(ctx, p.ID)
 		if err != nil {
@@ -836,6 +899,9 @@ func (r *PaymentRepo) ResolveUnmatchedReceiptAsCredit(ctx context.Context, recei
 		}
 		p.IsUnapplied = false
 		p.RawNote = &note
+		if err := enqueueUnappliedMirror(p); err != nil {
+			return nil, err
+		}
 	} else {
 		paymentID = uuid.New()
 		note := "applied as advance credit by owner from unmatched receipt"
@@ -843,35 +909,39 @@ func (r *PaymentRepo) ResolveUnmatchedReceiptAsCredit(ctx context.Context, recei
 			note = notes
 		}
 		now := time.Now().UTC()
-		var dueID *uuid.UUID = receipt.DueID
+		// M-3: Keep due_id NULL and is_unapplied = true so trg_payments_auto_allocate_single_due
+		// never fires and double-allocates the receipt while tenants.credit_balance_paise is incremented.
 		p = &domain.Payment{
 			ID:                paymentID,
 			PropertyID:        receipt.PropertyID,
+			DueID:             uuid.Nil,
 			TenantID:          tenantID,
 			Amount:            receipt.AmountPaise,
 			Provider:          receipt.Provider,
 			ProviderPaymentID: &receipt.ProviderPaymentID,
 			CFPaymentID:       &receipt.ProviderPaymentID,
-			MatchedBy:         domain.MatchedByManual,
+			MatchedBy:         domain.MatchedByCashfree,
 			RecordedBy:        &resolvedBy,
 			MatchedAt:         now,
-			IsUnapplied:       false,
+			IsUnapplied:       true,
 			RawNote:           &note,
 			CreatedAt:         now,
-		}
-		if dueID != nil {
-			p.DueID = *dueID
 		}
 		_, err = tx.Exec(ctx, `
 			INSERT INTO payments (id, property_id, due_id, tenant_id, amount, provider, provider_payment_id, cf_payment_id, matched_by, recorded_by, matched_at, is_unapplied, raw_note, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-			p.ID, p.PropertyID, dueID, p.TenantID, p.Amount, p.Provider, p.ProviderPaymentID, p.CFPaymentID, p.MatchedBy, p.RecordedBy, p.MatchedAt, p.IsUnapplied, p.RawNote, p.CreatedAt,
+			p.ID, p.PropertyID, nil, p.TenantID, p.Amount, p.Provider, p.ProviderPaymentID, p.CFPaymentID, p.MatchedBy, p.RecordedBy, p.MatchedAt, p.IsUnapplied, p.RawNote, p.CreatedAt,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("insert payment from receipt: %w", err)
 		}
+		if err := enqueueUnappliedMirror(p); err != nil {
+			return nil, err
+		}
 		if receipt.PaymentIntentID != nil {
-			_, _ = tx.Exec(ctx, `UPDATE payment_intents SET status = 'paid', updated_at = NOW() WHERE id = $1 AND status <> 'paid'`, *receipt.PaymentIntentID)
+			if _, err := tx.Exec(ctx, `UPDATE payment_intents SET status = 'paid', updated_at = NOW() WHERE id = $1 AND status <> 'paid'`, *receipt.PaymentIntentID); err != nil {
+				return nil, fmt.Errorf("update payment intent status to paid: %w", err)
+			}
 		}
 	}
 
@@ -1140,7 +1210,7 @@ func (r *PaymentRepo) GetDueNetPaidPaise(ctx context.Context, dueID uuid.UUID) (
 	var netPaid int64
 	err := r.db.QueryRow(ctx, `
 		SELECT 
-			COALESCE((SELECT SUM(amount_paise) FROM payment_allocations WHERE due_id = $1), 0) -
+			COALESCE((SELECT SUM(amount_paise) FROM payment_allocations WHERE due_id = $1 AND NOT EXISTS (SELECT 1 FROM financial_corrections fc WHERE fc.original_payment_id = payment_allocations.payment_id)), 0) -
 			COALESCE((SELECT SUM(ra.amount_paise) FROM refund_allocations ra JOIN gateway_refunds gr ON gr.id = ra.refund_id WHERE ra.due_id = $1 AND gr.status = 'succeeded'), 0) -
 			COALESCE((SELECT SUM(amount_paise) FROM departure_due_adjustments WHERE due_id = $1), 0)`, dueID).Scan(&netPaid)
 	return netPaid, err
@@ -1150,7 +1220,7 @@ func (r *PaymentRepo) GetDueUnreservedPaidPaise(ctx context.Context, dueID uuid.
 	var unreserved int64
 	err := r.db.QueryRow(ctx, `
 		SELECT 
-			COALESCE((SELECT SUM(amount_paise) FROM payment_allocations WHERE due_id = $1), 0) -
+			COALESCE((SELECT SUM(amount_paise) FROM payment_allocations WHERE due_id = $1 AND NOT EXISTS (SELECT 1 FROM financial_corrections fc WHERE fc.original_payment_id = payment_allocations.payment_id)), 0) -
 			COALESCE((SELECT SUM(ra.amount_paise) FROM refund_allocations ra JOIN gateway_refunds gr ON gr.id = ra.refund_id WHERE ra.due_id = $1 AND gr.status NOT IN ('failed', 'cancelled')), 0) -
 			COALESCE((SELECT SUM(amount_paise) FROM departure_due_adjustments WHERE due_id = $1), 0)`, dueID).Scan(&unreserved)
 	return unreserved, err

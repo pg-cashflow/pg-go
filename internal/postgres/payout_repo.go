@@ -569,17 +569,33 @@ func (r *PayoutRepo) ListUnbatchedPendingPayoutItemsPaginated(
 	after *time.Time,
 	afterID *uuid.UUID,
 ) ([]domain.PayoutItem, int, error) {
-	tx, err := r.pool.Begin(ctx)
+	txCtx, err := resolveAppPropertyScope(ctx, r.txRole, propertyID)
 	if err != nil {
 		return nil, 0, err
 	}
-	defer tx.Rollback(ctx)
-
-	if propertyID != uuid.Nil {
-		if _, err := tx.Exec(ctx, "SELECT set_config('app.current_property_id', $1, true)", propertyID.String()); err != nil {
-			return nil, 0, fmt.Errorf("set local app.current_property_id: %w", err)
-		}
+	var (
+		out        []domain.PayoutItem
+		totalCount int
+	)
+	err = withinConfiguredTx(txCtx, r.pool, r.txRole, "payout_repo:list_unbatched_pending_payout_items", func(tx pgx.Tx) error {
+		var txErr error
+		out, totalCount, txErr = r.listUnbatchedPendingPayoutItemsTx(txCtx, tx, propertyID, limit, after, afterID)
+		return txErr
+	})
+	if err != nil {
+		return nil, 0, err
 	}
+	return out, totalCount, nil
+}
+
+func (r *PayoutRepo) listUnbatchedPendingPayoutItemsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	propertyID uuid.UUID,
+	limit int,
+	after *time.Time,
+	afterID *uuid.UUID,
+) ([]domain.PayoutItem, int, error) {
 
 	var totalCount int
 	if err := tx.QueryRow(ctx, `
@@ -626,9 +642,6 @@ func (r *PayoutRepo) ListUnbatchedPendingPayoutItemsPaginated(
 		out = append(out, *it)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return nil, 0, err
 	}
 	return out, totalCount, nil
@@ -725,17 +738,33 @@ func (r *PayoutRepo) CreateBatchFromUnbatchedItems(
 	checksumSecret []byte,
 	notes *string,
 ) (*domain.PayoutBatch, []domain.PayoutItem, error) {
-	tx, err := r.pool.Begin(ctx)
+	txCtx, err := resolveAppPropertyScope(ctx, r.txRole, propertyID)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer tx.Rollback(ctx)
-
-	if propertyID != uuid.Nil {
-		if _, err := tx.Exec(ctx, "SELECT set_config('app.current_property_id', $1, true)", propertyID.String()); err != nil {
-			return nil, nil, fmt.Errorf("set local app.current_property_id: %w", err)
-		}
+	var (
+		batch *domain.PayoutBatch
+		items []domain.PayoutItem
+	)
+	err = withinConfiguredTx(txCtx, r.pool, r.txRole, "payout_repo:create_batch_from_unbatched", func(tx pgx.Tx) error {
+		var txErr error
+		batch, items, txErr = r.createBatchFromUnbatchedItemsTx(txCtx, tx, propertyID, ownerID, batchNumber, checksumSecret, notes)
+		return txErr
+	})
+	if err != nil {
+		return nil, nil, err
 	}
+	return batch, items, nil
+}
+
+func (r *PayoutRepo) createBatchFromUnbatchedItemsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	propertyID, ownerID uuid.UUID,
+	batchNumber string,
+	checksumSecret []byte,
+	notes *string,
+) (*domain.PayoutBatch, []domain.PayoutItem, error) {
 
 	// Lock up to MaxPayoutBatchItems pending unbatched items for this property deterministically.
 	rows, err := tx.Query(ctx, `
@@ -852,9 +881,6 @@ func (r *PayoutRepo) CreateBatchFromUnbatchedItems(
 		return nil, nil, err
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, nil, err
-	}
 	return batch, items, nil
 }
 
@@ -893,6 +919,13 @@ type PayoutDispatchLease struct {
 // atomically increments payout_batches.dispatch_fence_generation, and returns a lease-owned context
 // that is cancelled immediately when heartbeat renewal fails or ownership cannot be confirmed.
 func (r *PayoutRepo) TryLockBatchDispatch(ctx context.Context, batchID uuid.UUID) (*PayoutDispatchLease, bool, error) {
+	txCtx, err := resolveAppPropertyScope(ctx, r.txRole, uuid.Nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if _, inTx := TxFromContext(txCtx); inTx {
+		return nil, false, errors.New("payout repo: TryLockBatchDispatch cannot run inside an existing transaction")
+	}
 	if r.pool == nil {
 		return nil, false, errors.New("payout repo: pool is not configured")
 	}
@@ -906,8 +939,24 @@ func (r *PayoutRepo) TryLockBatchDispatch(ctx context.Context, batchID uuid.UUID
 		heartbeatInterval = 40 * time.Second
 	}
 
+	var scopedPropID uuid.UUID
+	if r.txRole == "" || r.txRole == DBRoleApp {
+		scopedPropID, _ = requestscope.PropertyIDFromContext(txCtx)
+		// Verify RLS visibility of the target batch BEFORE acquiring a global resource_lease,
+		// preventing cross-property lease contention leakage or transient lock hijacking.
+		var batchVisible bool
+		if visErr := withinConfiguredTx(txCtx, r.pool, r.txRole, "payout_repo:check_batch_scope", func(tx pgx.Tx) error {
+			return tx.QueryRow(txCtx, `SELECT EXISTS (SELECT 1 FROM payout_batches WHERE id = $1)`, batchID).Scan(&batchVisible)
+		}); visErr != nil {
+			return nil, false, fmt.Errorf("verify payout batch visibility: %w", visErr)
+		}
+		if !batchVisible {
+			return nil, false, domain.ErrNotFound
+		}
+	}
+
 	manager := NewResourceLeaseManager(r.pool)
-	lease, acquired, err := manager.TryAcquireLease(ctx, "payout_batch", batchID.String(), "payout-dispatcher", ttl)
+	lease, acquired, err := manager.TryAcquireLease(txCtx, "payout_batch", batchID.String(), "payout-dispatcher", ttl)
 	if err != nil {
 		return nil, false, fmt.Errorf("try payout batch lease lock: %w", err)
 	}
@@ -915,45 +964,53 @@ func (r *PayoutRepo) TryLockBatchDispatch(ctx context.Context, batchID uuid.UUID
 		return nil, false, nil
 	}
 
-	// Atomically bind lease token and increment monotonic fencing generation on payout_batches.
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		_ = manager.ReleaseLease(context.Background(), lease)
-		return nil, false, fmt.Errorf("begin fence increment tx: %w", err)
-	}
-	valid, valErr := manager.ValidateLeaseTx(ctx, tx, lease)
-	if valErr != nil || !valid {
-		_ = tx.Rollback(ctx)
-		_ = manager.ReleaseLease(context.Background(), lease)
-		if valErr != nil {
-			return nil, false, fmt.Errorf("validate acquired batch lease: %w", valErr)
-		}
-		return nil, false, nil
-	}
-	var fenceGen int64
-	err = tx.QueryRow(ctx, `
-		UPDATE payout_batches
-		SET dispatch_fence_generation = dispatch_fence_generation + 1,
-		    dispatch_lease_token = $2,
-		    updated_at = NOW()
-		WHERE id = $1
-		RETURNING dispatch_fence_generation`,
-		batchID, lease.LeaseToken,
-	).Scan(&fenceGen)
-	if err != nil {
-		_ = tx.Rollback(ctx)
-		_ = manager.ReleaseLease(context.Background(), lease)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, false, domain.ErrNotFound
-		}
-		return nil, false, fmt.Errorf("increment batch dispatch fence generation: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		_ = manager.ReleaseLease(context.Background(), lease)
-		return nil, false, fmt.Errorf("commit batch dispatch fence generation: %w", err)
+	releaseWithTimeout := func() {
+		relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer relCancel()
+		_ = manager.ReleaseLease(relCtx, lease)
 	}
 
-	leaseCtx, leaseCancel := context.WithCancel(ctx)
+	// Atomically bind lease token and increment monotonic fencing generation on payout_batches.
+	var (
+		fenceGen   int64
+		leaseValid = true
+	)
+	err = withinConfiguredTx(txCtx, r.pool, r.txRole, "payout_repo:try_lock_batch_dispatch", func(tx pgx.Tx) error {
+		valid, valErr := manager.ValidateLeaseTx(txCtx, tx, lease)
+		if valErr != nil {
+			return fmt.Errorf("validate acquired batch lease: %w", valErr)
+		}
+		if !valid {
+			leaseValid = false
+			return nil
+		}
+		rowErr := tx.QueryRow(txCtx, `
+			UPDATE payout_batches
+			SET dispatch_fence_generation = dispatch_fence_generation + 1,
+			    dispatch_lease_token = $2,
+			    updated_at = NOW()
+			WHERE id = $1
+			RETURNING dispatch_fence_generation`,
+			batchID, lease.LeaseToken,
+		).Scan(&fenceGen)
+		if rowErr != nil {
+			if errors.Is(rowErr, pgx.ErrNoRows) {
+				return domain.ErrNotFound
+			}
+			return fmt.Errorf("increment batch dispatch fence generation: %w", rowErr)
+		}
+		return nil
+	})
+	if err != nil {
+		releaseWithTimeout()
+		return nil, false, err
+	}
+	if !leaseValid {
+		releaseWithTimeout()
+		return nil, false, nil
+	}
+
+	leaseCtx, leaseCancel := context.WithCancel(txCtx)
 	stopHeartbeat := make(chan struct{})
 	heartbeatDone := make(chan struct{})
 
@@ -969,6 +1026,9 @@ func (r *PayoutRepo) TryLockBatchDispatch(ctx context.Context, batchID uuid.UUID
 				return
 			case <-ticker.C:
 				renewCtx, renewCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				if scopedPropID != uuid.Nil {
+					renewCtx = requestscope.WithPropertyID(renewCtx, scopedPropID)
+				}
 				renewed, err := manager.RenewLease(renewCtx, lease, ttl)
 				if err != nil || !renewed {
 					renewCancel()
@@ -977,13 +1037,15 @@ func (r *PayoutRepo) TryLockBatchDispatch(ctx context.Context, batchID uuid.UUID
 					return
 				}
 				var stillOwned int
-				chkErr := r.pool.QueryRow(renewCtx, `
-					SELECT 1 FROM payout_batches
-					WHERE id = $1
-					  AND dispatch_fence_generation = $2
-					  AND dispatch_lease_token = $3`,
-					batchID, fenceGen, lease.LeaseToken,
-				).Scan(&stillOwned)
+				chkErr := withinConfiguredTx(renewCtx, r.pool, r.txRole, "payout_repo:heartbeat_batch_dispatch", func(tx pgx.Tx) error {
+					return tx.QueryRow(renewCtx, `
+						SELECT 1 FROM payout_batches
+						WHERE id = $1
+						  AND dispatch_fence_generation = $2
+						  AND dispatch_lease_token = $3`,
+						batchID, fenceGen, lease.LeaseToken,
+					).Scan(&stillOwned)
+				})
 				renewCancel()
 				if chkErr != nil || stillOwned != 1 {
 					leaseCancel()
@@ -1001,15 +1063,23 @@ func (r *PayoutRepo) TryLockBatchDispatch(ctx context.Context, batchID uuid.UUID
 			close(stopHeartbeat)
 			<-heartbeatDone
 			relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if scopedPropID != uuid.Nil {
+				relCtx = requestscope.WithPropertyID(relCtx, scopedPropID)
+			}
 			defer cancel()
-			_, _ = r.pool.Exec(relCtx, `
-				UPDATE payout_batches
-				SET dispatch_lease_token = NULL
-				WHERE id = $1
-				  AND dispatch_fence_generation = $2
-				  AND dispatch_lease_token = $3`,
-				batchID, fenceGen, lease.LeaseToken,
-			)
+			if unlockErr := withinConfiguredTx(relCtx, r.pool, r.txRole, "payout_repo:unlock_batch_dispatch", func(tx pgx.Tx) error {
+				_, execErr := tx.Exec(relCtx, `
+					UPDATE payout_batches
+					SET dispatch_lease_token = NULL
+					WHERE id = $1
+					  AND dispatch_fence_generation = $2
+					  AND dispatch_lease_token = $3`,
+					batchID, fenceGen, lease.LeaseToken,
+				)
+				return execErr
+			}); unlockErr != nil {
+				slog.Warn("payout batch lease unlock failed to clear dispatch_lease_token", "batch_id", batchID, "generation", fenceGen, "error", unlockErr)
+			}
 			_ = manager.ReleaseLease(relCtx, lease)
 		})
 	}
@@ -1061,23 +1131,32 @@ func (r *PayoutRepo) verifyDispatchFenceTx(ctx context.Context, tx pgx.Tx, lease
 // InitiateBatchTransferTx atomically transitions an approved batch and its pending items to 'processing'
 // and enqueues a durable outbox event for asynchronous Cashfree dispatch.
 func (r *PayoutRepo) InitiateBatchTransferTx(ctx context.Context, batchID uuid.UUID) (*domain.PayoutBatch, []domain.PayoutItem, error) {
+	txCtx, err := resolveAppPropertyScope(ctx, r.txRole, uuid.Nil)
+	if err != nil {
+		return nil, nil, err
+	}
 	if r.pool == nil {
 		return nil, nil, errors.New("database pool unavailable")
 	}
 	if r.outbox == nil {
 		return nil, nil, errors.New("outbox repository not configured")
 	}
-	tx, err := r.pool.Begin(ctx)
+	var (
+		batch *domain.PayoutBatch
+		items []domain.PayoutItem
+	)
+	err = withinConfiguredTx(txCtx, r.pool, r.txRole, "payout_repo:initiate_batch_transfer", func(tx pgx.Tx) error {
+		var txErr error
+		batch, items, txErr = r.initiateBatchTransferInTx(txCtx, tx, batchID)
+		return txErr
+	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("begin batch transfer tx: %w", err)
+		return nil, nil, err
 	}
-	defer tx.Rollback(ctx)
+	return batch, items, nil
+}
 
-	if pid, ok := requestscope.PropertyIDFromContext(ctx); ok && pid != uuid.Nil {
-		if _, err := tx.Exec(ctx, "SELECT set_config('role', 'pgapp_app', true), set_config('app.current_property_id', $1, true)", pid.String()); err != nil {
-			return nil, nil, fmt.Errorf("set local app.current_property_id: %w", err)
-		}
-	}
+func (r *PayoutRepo) initiateBatchTransferInTx(ctx context.Context, tx pgx.Tx, batchID uuid.UUID) (*domain.PayoutBatch, []domain.PayoutItem, error) {
 
 	// 1. Lock batch FOR UPDATE
 	row := tx.QueryRow(ctx, `
@@ -1173,10 +1252,6 @@ func (r *PayoutRepo) InitiateBatchTransferTx(ctx context.Context, batchID uuid.U
 	}
 	if err := r.outbox.InsertLedgerOutboxEventTx(ctx, tx, outboxEvt); err != nil {
 		return nil, nil, fmt.Errorf("enqueue payout outbox event: %w", err)
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, nil, fmt.Errorf("commit batch transfer: %w", err)
 	}
 
 	return batch, items, nil
@@ -1882,32 +1957,28 @@ func (r *PayoutRepo) ReconcilePayoutItemWithOutbox(
 	settledAt *time.Time,
 	failureReason *string,
 ) error {
-	if r.pool == nil {
-		return r.UpdatePayoutItemStatusTx(ctx, nil, itemID, status, cfTransferID, utr, settledAt, failureReason)
-	}
-
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin reconcile payout item tx: %w", err)
-	}
-	defer tx.Rollback(ctx)
-
-	_, err = r.ReconcilePayoutItemTx(ctx, tx, domain.PayoutReconcileParams{
-		PropertyID:    propertyID,
-		ItemID:        itemID,
-		AmountPaise:   amountPaise,
-		TargetStatus:  status,
-		CFTransferID:  cfTransferID,
-		UTR:           utr,
-		SettledAt:     settledAt,
-		FailureReason: failureReason,
-		Source:        "poller:batch_reconcile",
-	})
+	txCtx, err := resolveAppPropertyScope(ctx, r.txRole, propertyID)
 	if err != nil {
 		return err
 	}
+	if r.pool == nil {
+		return r.UpdatePayoutItemStatusTx(txCtx, nil, itemID, status, cfTransferID, utr, settledAt, failureReason)
+	}
 
-	return tx.Commit(ctx)
+	return withinConfiguredTx(txCtx, r.pool, r.txRole, "payout_repo:reconcile_payout_item", func(tx pgx.Tx) error {
+		_, txErr := r.ReconcilePayoutItemTx(txCtx, tx, domain.PayoutReconcileParams{
+			PropertyID:    propertyID,
+			ItemID:        itemID,
+			AmountPaise:   amountPaise,
+			TargetStatus:  status,
+			CFTransferID:  cfTransferID,
+			UTR:           utr,
+			SettledAt:     settledAt,
+			FailureReason: failureReason,
+			Source:        "poller:batch_reconcile",
+		})
+		return txErr
+	})
 }
 
 // UpdateBatchStatusFromItemsTx evaluates all items in a batch and transitions the batch status.
@@ -2031,11 +2102,59 @@ func (r *PayoutRepo) SettleDepartureUnderLock(ctx context.Context, params Settle
 		return nil, fmt.Errorf("lookup departure: %w", err)
 	}
 
-	tx, err := r.pool.Begin(ctx)
+	txCtx, err := resolveAppPropertyScope(ctx, r.txRole, propertyID)
 	if err != nil {
-		return nil, fmt.Errorf("begin tx: %w", err)
+		return nil, err
 	}
-	defer tx.Rollback(ctx)
+
+	var out *settleDepartureTxOut
+	err = withinConfiguredTx(txCtx, r.pool, r.txRole, "payout_repo:settle_departure", func(tx pgx.Tx) error {
+		var txErr error
+		out, txErr = r.settleDepartureTx(txCtx, tx, params, tenantID, propertyID)
+		return txErr
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Post balanced financial mirror journals (inline fast path, strictly after commit)
+	if r.mirrorer != nil {
+		if err := r.mirrorer.MirrorDepartureSettlement(
+			txCtx,
+			out.result.Departure.PropertyID, out.result.Departure.ID,
+			out.result.Departure.DepositAmountPaise,
+			out.result.UnusedRentRefundPaise,
+			out.result.DeductionsPaise,
+			out.result.NetRefundPaise,
+			out.result.OutstandingDuesNettedPaise,
+			out.result.ReceivableBalancePaise,
+			out.now,
+		); err != nil {
+			slog.Warn("inline departure settlement mirror deferred to ledger outbox processor",
+				"departure_id", out.result.Departure.ID,
+				"err", err,
+			)
+		} else if r.outbox != nil && out.outboxEvt != nil {
+			r.markOutboxProcessed(txCtx, out.outboxEvt.IdempotencyKey)
+		}
+	}
+
+	return out.result, nil
+}
+
+type settleDepartureTxOut struct {
+	result    *SettleDepartureResult
+	outboxEvt *domain.LedgerOutboxEvent
+	now       time.Time
+}
+
+func (r *PayoutRepo) settleDepartureTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	params SettleDepartureParams,
+	tenantID, propertyID uuid.UUID,
+) (*settleDepartureTxOut, error) {
+	var err error
 
 	// Acquire the same advisory lock as SettleDepositAtomic BEFORE locking tenants/dues
 	// to prevent AB-BA deadlocks and cross-path double release of the deposit (C5-08).
@@ -2160,7 +2279,7 @@ func (r *PayoutRepo) SettleDepartureUnderLock(ctx context.Context, params Settle
 	var netPaid int64
 	if cycleDue != nil {
 		err = tx.QueryRow(ctx, `
-			SELECT COALESCE((SELECT SUM(amount_paise) FROM payment_allocations WHERE due_id = $1), 0)
+			SELECT COALESCE((SELECT SUM(amount_paise) FROM payment_allocations WHERE due_id = $1 AND NOT EXISTS (SELECT 1 FROM financial_corrections fc WHERE fc.original_payment_id = payment_allocations.payment_id)), 0)
 			     - COALESCE((SELECT SUM(ra.amount_paise) FROM refund_allocations ra 
 			                 JOIN gateway_refunds gr ON gr.id = ra.refund_id 
 			                 WHERE ra.due_id = $1 AND gr.status = 'succeeded'), 0)
@@ -2492,44 +2611,22 @@ func (r *PayoutRepo) SettleDepartureUnderLock(ctx context.Context, params Settle
 		return nil, fmt.Errorf("enqueue ledger outbox event: %w", err)
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit departure settlement: %w", err)
-	}
-
-	// Post balanced financial mirror journals (inline fast path)
-	if r.mirrorer != nil {
-		if err := r.mirrorer.MirrorDepartureSettlement(
-			ctx,
-			dep.PropertyID, dep.ID,
-			dep.DepositAmountPaise,
-			unusedRentRefundPaise,
-			totalDeductions,
-			netRefundPaise,
-			outstandingDuesNettedPaise,
-			receivableBalancePaise,
-			now,
-		); err != nil {
-			slog.Warn("inline departure settlement mirror deferred to ledger outbox processor",
-				"departure_id", dep.ID,
-				"err", err,
-			)
-		} else if r.outbox != nil {
-			_ = r.outbox.MarkProcessedByIdempotencyKey(ctx, outboxEvt.IdempotencyKey)
-		}
-	}
-
-	return &SettleDepartureResult{
-		Departure:                  &dep,
-		Due:                        cycleDue,
-		PayoutItem:                 payoutItem,
-		DueAdjustments:             dueAdjustments,
-		InternalPaymentID:          internalPaymentID,
-		OutstandingDuesNettedPaise: outstandingDuesNettedPaise,
-		UnusedRentRefundPaise:      unusedRentRefundPaise,
-		ProratedRentOwedPaise:      proratedRentOwedPaise,
-		DeductionsPaise:            totalDeductions,
-		NetRefundPaise:             netRefundPaise,
-		ReceivableBalancePaise:     receivableBalancePaise,
+	return &settleDepartureTxOut{
+		result: &SettleDepartureResult{
+			Departure:                  &dep,
+			Due:                        cycleDue,
+			PayoutItem:                 payoutItem,
+			DueAdjustments:             dueAdjustments,
+			InternalPaymentID:          internalPaymentID,
+			OutstandingDuesNettedPaise: outstandingDuesNettedPaise,
+			UnusedRentRefundPaise:      unusedRentRefundPaise,
+			ProratedRentOwedPaise:      proratedRentOwedPaise,
+			DeductionsPaise:            totalDeductions,
+			NetRefundPaise:             netRefundPaise,
+			ReceivableBalancePaise:     receivableBalancePaise,
+		},
+		outboxEvt: outboxEvt,
+		now:       now,
 	}, nil
 }
 
@@ -2548,12 +2645,63 @@ func (r *PayoutRepo) DisburseDepartureCashUnderLock(ctx context.Context, params 
 	if strings.TrimSpace(params.ReceiptRef) == "" {
 		return nil, errors.New("receipt_ref is required for cash refund disbursement")
 	}
-
-	tx, err := r.pool.Begin(ctx)
+	txCtx, err := resolveAppPropertyScope(ctx, r.txRole, params.PropertyID)
 	if err != nil {
-		return nil, fmt.Errorf("begin tx: %w", err)
+		return nil, err
 	}
-	defer tx.Rollback(ctx)
+
+	var out *disburseCashTxOut
+	err = withinConfiguredTx(txCtx, r.pool, r.txRole, "payout_repo:disburse_departure_cash", func(tx pgx.Tx) error {
+		var txErr error
+		out, txErr = r.disburseDepartureCashTx(txCtx, tx, params)
+		return txErr
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Post balanced financial mirror journals (inline fast path, strictly after commit)
+	if r.mirrorer != nil {
+		if err := r.mirrorer.MirrorCashRefundDisbursed(txCtx, out.dep.PropertyID, out.dep.ID, out.dep.NetRefundPaise, out.now); err != nil {
+			slog.Warn("inline cash refund mirror deferred to ledger outbox processor",
+				"departure_id", out.dep.ID,
+				"err", err,
+			)
+		} else if r.outbox != nil && out.outboxEvt != nil {
+			r.markOutboxProcessed(txCtx, out.outboxEvt.IdempotencyKey)
+		}
+	}
+
+	return out.dep, nil
+}
+
+// markOutboxProcessed marks a ledger_outbox_events row processed inside a role- and
+// property-scoped transaction so it succeeds under FORCE ROW LEVEL SECURITY on pgapp_app.
+func (r *PayoutRepo) markOutboxProcessed(ctx context.Context, idempotencyKey string) {
+	if err := withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo:mark_outbox_processed", func(tx pgx.Tx) error {
+		_, execErr := tx.Exec(ctx, `
+			UPDATE ledger_outbox_events
+			SET processed_at = now()
+			WHERE idempotency_key = $1 AND processed_at IS NULL`,
+			idempotencyKey,
+		)
+		return execErr
+	}); err != nil {
+		slog.Warn("failed to mark ledger outbox event processed after inline mirror",
+			"idempotency_key", idempotencyKey,
+			"err", err,
+		)
+	}
+}
+
+type disburseCashTxOut struct {
+	dep       *domain.TenantDeparture
+	outboxEvt *domain.LedgerOutboxEvent
+	now       time.Time
+}
+
+func (r *PayoutRepo) disburseDepartureCashTx(ctx context.Context, tx pgx.Tx, params DisburseCashParams) (*disburseCashTxOut, error) {
+	var err error
 
 	var dep domain.TenantDeparture
 	err = tx.QueryRow(ctx, `
@@ -2641,23 +2789,11 @@ func (r *PayoutRepo) DisburseDepartureCashUnderLock(ctx context.Context, params 
 		}
 	}
 
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit cash disbursement: %w", err)
-	}
-
-	// Post balanced financial mirror journals (inline fast path)
-	if r.mirrorer != nil {
-		if err := r.mirrorer.MirrorCashRefundDisbursed(ctx, dep.PropertyID, dep.ID, dep.NetRefundPaise, now); err != nil {
-			slog.Warn("inline cash refund mirror deferred to ledger outbox processor",
-				"departure_id", dep.ID,
-				"err", err,
-			)
-		} else if r.outbox != nil && outboxEvt != nil {
-			_ = r.outbox.MarkProcessedByIdempotencyKey(ctx, outboxEvt.IdempotencyKey)
-		}
-	}
-
-	return &dep, nil
+	return &disburseCashTxOut{
+		dep:       &dep,
+		outboxEvt: outboxEvt,
+		now:       now,
+	}, nil
 }
 
 // ---------------------------------------------------------

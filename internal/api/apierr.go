@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/apierr"
 	"github.com/pg-cashflow/pg-go/internal/collector"
+	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/finance"
 	"github.com/pg-cashflow/pg-go/internal/payment"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
@@ -98,6 +99,10 @@ func paymentClientErr(err error) error {
 		return clientErr(http.StatusConflict, err.Error())
 	case errors.Is(err, payment.ErrCorrectionIneligible):
 		return clientErr(http.StatusBadRequest, err.Error())
+	case errors.Is(err, domain.ErrInsufficientCredit):
+		return clientErr(http.StatusConflict, "insufficient tenant credit balance to apply adjustment")
+	case errors.Is(err, domain.ErrTenantNotFound):
+		return clientErr(http.StatusNotFound, "tenant not found")
 	default:
 		return err
 	}

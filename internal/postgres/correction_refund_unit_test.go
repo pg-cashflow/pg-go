@@ -570,6 +570,7 @@ func TestT4_ResolveUnmatchedReceiptAsCredit_LockOrderAndGuards(t *testing.T) {
 			"lock_tenant",
 			"lock_payment_for_update",
 			"update_payments",
+			"insert_ledger_outbox",
 			"update_tenants_credit",
 			"update_unmatched_receipt",
 			"insert_outbox_events",
