@@ -223,6 +223,7 @@ type Budget struct {
 	CategoryCode string    `json:"category_code"`
 	PeriodMonth  string    `json:"period_month"`
 	AmountPaise  int64     `json:"amount_paise"`
+	AutoAccrue   bool      `json:"auto_accrue"`
 }
 
 type RewardLiabilityTxn struct {

@@ -233,6 +233,18 @@ func TestGate07_LockSafetyStaticLinter(t *testing.T) {
 				t.Errorf("migration %s introduces ALTER TABLE without SET lock_timeout", e.Name())
 			}
 		}
+
+		// C2-MIG-01: For any new migration (> 189), enforce lock_timeout when CREATE POLICY
+		// or DROP POLICY is present (policy DDL acquires ACCESS EXCLUSIVE lock).
+		// Historical migrations <= 189 (including applied 183_fix_payout_batches_maint_rls_nullif.sql)
+		// remain immutable to preserve schema_migrations checksum integrity.
+		upperContent := strings.ToUpper(content)
+		if len(e.Name()) >= 3 && e.Name()[:3] > "189" &&
+			(strings.Contains(upperContent, "CREATE POLICY") || strings.Contains(upperContent, "DROP POLICY")) {
+			if !strings.Contains(strings.ToLower(content), "lock_timeout") {
+				t.Errorf("migration %s introduces CREATE/DROP POLICY without SET lock_timeout", e.Name())
+			}
+		}
 	}
 }
 

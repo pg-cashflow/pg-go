@@ -94,9 +94,9 @@ func TestIDORMatrix_CrossPropertyAndCrossTenant(t *testing.T) {
 	dueA2 := &domain.Due{ID: uuid.MustParse("d0000002-0000-0000-0000-000000000002"), PropertyID: propA, TenantID: tenantA2ID, Kind: domain.DueKindRent, DueCode: "RENT-A2", Amount: 1100000, OriginalAmount: 1100000, Status: domain.DueStatusPending, PeriodStart: now, PeriodEnd: now.AddDate(0, 1, 0), DueDate: now.AddDate(0, 0, 5)}
 	dueB := &domain.Due{ID: uuid.MustParse("d0000003-0000-0000-0000-000000000003"), PropertyID: propB, TenantID: tenantBID, Kind: domain.DueKindRent, DueCode: "RENT-B", Amount: 1200000, OriginalAmount: 1200000, Status: domain.DueStatusPending, PeriodStart: now, PeriodEnd: now.AddDate(0, 1, 0), DueDate: now.AddDate(0, 0, 5)}
 
-	payA1 := domain.Payment{ID: uuid.MustParse("e0000001-0000-0000-0000-000000000001"), PropertyID: &propA, TenantID: tenantA1ID, DueID: dueA1.ID, Amount: 1000000}
-	payA2 := domain.Payment{ID: uuid.MustParse("e0000002-0000-0000-0000-000000000002"), PropertyID: &propA, TenantID: tenantA2ID, DueID: dueA2.ID, Amount: 1100000}
-	payB := domain.Payment{ID: uuid.MustParse("e0000003-0000-0000-0000-000000000003"), PropertyID: &propB, TenantID: tenantBID, DueID: dueB.ID, Amount: 1200000}
+	payA1 := domain.Payment{ID: uuid.MustParse("e0000001-0000-0000-0000-000000000001"), PropertyID: &propA, TenantID: tenantA1ID, DueID: dueA1.ID, Amount: 1000000, MatchedAt: now}
+	payA2 := domain.Payment{ID: uuid.MustParse("e0000002-0000-0000-0000-000000000002"), PropertyID: &propA, TenantID: tenantA2ID, DueID: dueA2.ID, Amount: 1100000, MatchedAt: now}
+	payB := domain.Payment{ID: uuid.MustParse("e0000003-0000-0000-0000-000000000003"), PropertyID: &propB, TenantID: tenantBID, DueID: dueB.ID, Amount: 1200000, MatchedAt: now}
 
 	propStore := &scopeTestPropertyStore{
 		props: map[uuid.UUID]*domain.Property{
@@ -157,20 +157,21 @@ func TestIDORMatrix_CrossPropertyAndCrossTenant(t *testing.T) {
 	}
 
 	router := NewRouter(Deps{
-		JWTSecret:       jwtSecret,
-		PropertyStore:   propStore,
-		AuthUserRepo:    authRepo,
-		AuthTenantRepo:  tenantStore,
-		UserStore:       userStore,
-		TenantStore:     tenantStore,
-		Tenants:         tenant.NewService(tenantStore, nil, nil, nil),
-		DueStore:        dueStore,
-		PaymentStore:    paymentStore,
-		Finance:         finance.NewService(finStore, nil),
-		FinanceEnabled:  true,
-		CapabilityStore: capStore,
-		Collector:       collector.New(nil, nil),
-		KYCSvc:          verifiedKYCSvc(),
+		JWTSecret:          jwtSecret,
+		PropertyStore:      propStore,
+		AuthUserRepo:       authRepo,
+		AuthTenantRepo:     tenantStore,
+		UserStore:          userStore,
+		TenantStore:        tenantStore,
+		Tenants:            tenant.NewService(tenantStore, nil, nil, nil),
+		DueStore:           dueStore,
+		PaymentStore:       paymentStore,
+		GatewayPaymentRepo: &isolationGatewayRepo{},
+		Finance:            finance.NewService(finStore, nil),
+		FinanceEnabled:     true,
+		CapabilityStore:    capStore,
+		Collector:          collector.New(nil, nil),
+		KYCSvc:             verifiedKYCSvc(),
 	})
 
 	doReq := func(method, path, token, propHdr, body string) *httptest.ResponseRecorder {
@@ -285,6 +286,25 @@ func TestIDORMatrix_CrossPropertyAndCrossTenant(t *testing.T) {
 
 	// 3. Tenant A1 <-> Tenant A2 (same property!) and Tenant A1 <-> Tenant B (cross-property)
 	t.Run("Tenant same-property A1 vs A2 and cross-property A1 vs B isolation", func(t *testing.T) {
+		// A1 reading A2's receipt (same property) -> 404 even when GatewayPaymentRepo is nil
+		nilGwRouter := NewRouter(Deps{
+			JWTSecret:      jwtSecret,
+			PropertyStore:  propStore,
+			AuthUserRepo:   authRepo,
+			AuthTenantRepo: tenantStore,
+			UserStore:      userStore,
+			TenantStore:    tenantStore,
+			PaymentStore:   paymentStore,
+			KYCSvc:         verifiedKYCSvc(),
+		})
+		reqNilGw := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/tenant/payments/%s/receipt", payA2.ID), nil)
+		reqNilGw.Header.Set("Authorization", "Bearer "+tokTenantA1)
+		wNilGw := httptest.NewRecorder()
+		nilGwRouter.ServeHTTP(wNilGw, reqNilGw)
+		if wNilGw.Code != http.StatusNotFound {
+			t.Fatalf("Tenant A1 reading Tenant A2 receipt with nil GatewayPaymentRepo: want 404, got %d body=%s", wNilGw.Code, wNilGw.Body.String())
+		}
+
 		// A1 reading A2's receipt (same property) -> 404
 		wReceiptA2 := doReq(http.MethodGet, fmt.Sprintf("/api/tenant/payments/%s/receipt", payA2.ID), tokTenantA1, "", "")
 		if wReceiptA2.Code != http.StatusNotFound {

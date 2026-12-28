@@ -405,7 +405,9 @@ func TestTenantAndManagerSelfServiceRoutes_T4c(t *testing.T) {
 	})
 
 	t.Run("TenantMealRSVP submit and retrieve", func(t *testing.T) {
-		tomorrow := time.Now().UTC().AddDate(0, 0, 1).Format("2006-01-02")
+		// Use UTC+2 days so the target date is always before the 8:00 PM IST previous-day cutoff
+		// even during the 14:30-23:59 UTC (20:00-05:29 IST) window.
+		tomorrow := time.Now().UTC().AddDate(0, 0, 2).Format("2006-01-02")
 
 		// Submit RSVP
 		body, _ := json.Marshal(map[string]any{

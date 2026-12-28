@@ -228,11 +228,12 @@ func TestFinanceRepo_ScopedDBWiring(t *testing.T) {
 						*dest[5].(*int64) = 450000
 						*dest[6].(*domain.ExpenseStatus) = domain.ExpenseApproved
 						*dest[7].(*bool) = false
-						*dest[8].(**uuid.UUID) = nil
-						*dest[9].(*uuid.UUID) = uuid.New()
-						*dest[10].(*string) = "manager"
-						*dest[11].(*time.Time) = now
+						*dest[8].(*bool) = true
+						*dest[9].(**uuid.UUID) = nil
+						*dest[10].(*uuid.UUID) = uuid.New()
+						*dest[11].(*string) = "manager"
 						*dest[12].(*time.Time) = now
+						*dest[13].(*time.Time) = now
 						return nil
 					},
 				}
@@ -246,6 +247,9 @@ func TestFinanceRepo_ScopedDBWiring(t *testing.T) {
 		}
 		if e.AmountPaise != 450000 {
 			t.Fatalf("expected amount 450000, got %d", e.AmountPaise)
+		}
+		if !e.IsRecurring {
+			t.Fatalf("expected IsRecurring=true from scanned row")
 		}
 	})
 

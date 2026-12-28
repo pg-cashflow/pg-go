@@ -37,6 +37,7 @@ type MemoryStore struct {
 	ownerUsers    map[uuid.UUID]uuid.UUID
 	idempotency   map[string]struct{}
 	tenantCredits map[uuid.UUID]int64
+	catBehaviors  map[string]string
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -54,6 +55,24 @@ func NewMemoryStore() *MemoryStore {
 		imports:       map[string]domain.ExpenseImportSuggestion{},
 		idempotency:   map[string]struct{}{},
 		tenantCredits: map[uuid.UUID]int64{},
+		catBehaviors: map[string]string{
+			"sys:lease":              "fixed",
+			"sys:salary":             "fixed",
+			"sys:internet":           "fixed",
+			"sys:food":               "variable",
+			"sys:electricity":        "variable",
+			"sys:water":              "variable",
+			"sys:cleaning":           "variable",
+			"sys:maintenance":        "semi_variable",
+			"sys:repairs":            "variable",
+			"sys:vendor":             "semi_variable",
+			"sys:marketing":          "variable",
+			"sys:payment_processing": "variable",
+			"sys:loyalty_reward":     "variable",
+			"sys:security":           "fixed",
+			"sys:gas":                "variable",
+			"sys:utilities":          "variable",
+		},
 	}
 }
 
@@ -229,7 +248,7 @@ func (m *MemoryStore) InsertExpenseAtomic(_ context.Context, e *domain.Expense, 
 		}
 		if chk.NeedsApproval && !(e.Emergency && pol.EmergencyBypassEnabled) {
 			e.Status = domain.ExpensePendingApproval
-		} else {
+		} else if e.Status != domain.ExpensePendingApproval {
 			e.Status = domain.ExpenseApproved
 		}
 	}
@@ -291,7 +310,11 @@ func (m *MemoryStore) VoidExpenseAtomic(_ context.Context, expenseID uuid.UUID, 
 			a.Status = "cancelled"
 			a.DecidedBy = &by
 			a.DecidedAt = &at
-			a.Note = v.Reason
+			if a.Note != "" && v.Reason != "" {
+				a.Note = a.Note + " | void: " + v.Reason
+			} else if a.Note == "" {
+				a.Note = v.Reason
+			}
 			m.approvals[k] = a
 		}
 	}
@@ -697,6 +720,24 @@ func (m *MemoryStore) ListBudgets(_ context.Context, propertyID uuid.UUID, perio
 		}
 	}
 	return out, nil
+}
+
+func (m *MemoryStore) SetCategoryCostBehavior(propertyID uuid.UUID, categoryCode, behavior string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.catBehaviors[propertyID.String()+":"+categoryCode] = behavior
+}
+
+func (m *MemoryStore) GetCategoryCostBehavior(_ context.Context, propertyID uuid.UUID, categoryCode string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if b, ok := m.catBehaviors[propertyID.String()+":"+categoryCode]; ok {
+		return b, nil
+	}
+	if b, ok := m.catBehaviors["sys:"+categoryCode]; ok {
+		return b, nil
+	}
+	return "", ErrNotFound
 }
 
 func (m *MemoryStore) InsertRewardLiability(_ context.Context, t *domain.RewardLiabilityTxn) error {

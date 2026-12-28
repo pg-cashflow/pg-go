@@ -459,13 +459,13 @@ func (h *Handlers) TenantPaymentReceipt(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "payments unavailable"})
 		return
 	}
-	if h.GatewayPaymentRepo == nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "refund status unavailable"})
-		return
-	}
 	p, err := h.PaymentStore.GetByID(c.Request.Context(), id)
 	if err != nil || p == nil || p.TenantID != t.ID || p.PropertyID == nil || *p.PropertyID != t.PropertyID || p.IsUnapplied || p.MatchedAt.IsZero() {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+		return
+	}
+	if h.GatewayPaymentRepo == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "refund status unavailable"})
 		return
 	}
 

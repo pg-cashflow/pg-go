@@ -164,15 +164,30 @@ func (s *Service) GetCapitalPaybackReport(ctx context.Context, propertyID uuid.U
 	netDeployed := invested - withdrawn
 
 	// Cumulative revenue (rent + utility recovery)
-	rent, _ := s.Store.SumAccountNetCredit(ctx, propertyID, domain.AcctRentRevenue, time.Time{}, now.Add(24*time.Hour))
-	util, _ := s.Store.SumAccountNetCredit(ctx, propertyID, domain.AcctUtilityRecoveryRevenue, time.Time{}, now.Add(24*time.Hour))
+	rent, err := s.Store.SumAccountNetCredit(ctx, propertyID, domain.AcctRentRevenue, time.Time{}, now.Add(24*time.Hour))
+	if err != nil {
+		return nil, fmt.Errorf("sum rent revenue: %w", err)
+	}
+	util, err := s.Store.SumAccountNetCredit(ctx, propertyID, domain.AcctUtilityRecoveryRevenue, time.Time{}, now.Add(24*time.Hour))
+	if err != nil {
+		return nil, fmt.Errorf("sum utility recovery revenue: %w", err)
+	}
 	rev := rent + util
 
-	// Cumulative opex (operating_expense + payment_processing_expense + loyalty_expense)
-	opexDr, _, _ := s.Store.SumAccount(ctx, propertyID, domain.AcctOperatingExpense, time.Time{}, now.Add(24*time.Hour))
-	tdrDr, _, _ := s.Store.SumAccount(ctx, propertyID, domain.AcctPaymentProcessingExpense, time.Time{}, now.Add(24*time.Hour))
-	loyaltyDr, _, _ := s.Store.SumAccount(ctx, propertyID, domain.AcctLoyaltyExpense, time.Time{}, now.Add(24*time.Hour))
-	opex := opexDr + tdrDr + loyaltyDr
+	// Cumulative net opex (operating_expense + payment_processing_expense + loyalty_expense), netting credit reversals
+	opexDr, opexCr, err := s.Store.SumAccount(ctx, propertyID, domain.AcctOperatingExpense, time.Time{}, now.Add(24*time.Hour))
+	if err != nil {
+		return nil, fmt.Errorf("sum operating expense: %w", err)
+	}
+	tdrDr, tdrCr, err := s.Store.SumAccount(ctx, propertyID, domain.AcctPaymentProcessingExpense, time.Time{}, now.Add(24*time.Hour))
+	if err != nil {
+		return nil, fmt.Errorf("sum payment processing expense: %w", err)
+	}
+	loyaltyDr, loyaltyCr, err := s.Store.SumAccount(ctx, propertyID, domain.AcctLoyaltyExpense, time.Time{}, now.Add(24*time.Hour))
+	if err != nil {
+		return nil, fmt.Errorf("sum loyalty expense: %w", err)
+	}
+	opex := (opexDr - opexCr) + (tdrDr - tdrCr) + (loyaltyDr - loyaltyCr)
 
 	cumulativeOCF := rev - opex
 	unrecovered := netDeployed - cumulativeOCF

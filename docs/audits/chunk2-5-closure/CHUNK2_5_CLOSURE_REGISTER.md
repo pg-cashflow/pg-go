@@ -1,7 +1,7 @@
 # Chunks 2–5 Closure Register
 
-**Date:** 2026-12-23  
-**Release Decision:** **NO-GO**  
+**Date:** 2026-12-29 (updated from 2026-12-23 baseline)  
+**Release Decision:** **NO-GO** (Production deployment remains on **HOLD**)  
 **Scoring Model:** Three equally weighted milestone gates per chunk — (1) Implementation, (2) Local Verification, (3) External Acceptance (33.3% each).
 
 ---
@@ -10,13 +10,13 @@
 
 | Chunk | Gate 1: Implementation | Gate 2: Local Verification | Gate 3: External Acceptance | Verified Progress | Remaining |
 |---|---|---|---|---|---|
-| **2. Auth & Access** | Complete | Complete (Windows offline + WSL `-race` `auth`/`mfa-bootstrap`; live RLS/IDOR rerun blocked on `TEST_DATABASE_URL`) | Open (`AUTH-01`/`AUTH-05`, `AUTH-03`, `AUTH-06`, 3-role staging journey) | **66.7%** (2/3) | **33.3%** |
-| **3. KYC & DigiLocker** | Complete | Complete (Windows offline + WSL `-race` `kyc` + Gate 07 + `pg-react` i18n/tests) | Open (`C3-CF-01`, `KYC-06`/`C3-WH-01`, `KYC-05`/`C3-RET-02`, KMS drill) | **66.7%** (2/3) | **33.3%** |
-| **4. Payments** | Complete | Complete (Windows offline + WSL `-race` `finance`; live PG17 blocked) | Open (final live PG17, timeout/webhook ordering, ledger-to-settlement recon) | **66.7%** (2/3) | **33.3%** |
-| **5. Refunds & Payouts** | Complete (`REF-01` accepted, UI complete) | Complete (Windows offline + WSL `-race` `finance` + `pg-react` 59/59) | Open (`REF-02`, `POUT-01`, provider/settlement recon, M7 go-live checks) | **66.7%** (2/3) | **33.3%** |
+| **2. Auth & Access** | Complete | Complete (Windows `go test ./...` PASS + WSL `-race ./...` PASS, 0 races; `C2-REG-01`/`C2-FLAKE-01`/`C2-MIG-01` remediated) | Open (`AUTH-01`/`AUTH-05`, `AUTH-03`, `AUTH-06`, `C2-JOURNEY`, `AUTH-A1`) | **66.7%** (2/3) | **33.3%** |
+| **3. KYC & DigiLocker** | Complete | Complete (Windows + WSL `-race` PASS + Gate 07 + `pg-react` 74/74 files, 388/388 tests, 1,446 i18n keys) | Open (`C3-CF-01`, `KYC-06`/`C3-WH-01`, `KYC-05`/`C3-RET-02`, `C3-KMS`) | **66.7%** (2/3) | **33.3%** |
+| **4. Payments** | Complete | Complete (Windows + WSL `-race` PASS, 0 races; `C4-REG-01`/`C4-REG-02`/`C4-CI-01` remediated; live PG17 pending CI) | Open (`PG17-2E`, `C4-LIVE`, `C4-WEBHOOK`, `C4-RECON`, `CI-RACE-LINUX`) | **66.7%** (2/3) | **33.3%** |
+| **5. Refunds & Payouts** | Complete (`REF-01` accepted, UI complete) | Complete (Windows + WSL `-race` PASS + `pg-react` 74/74 + `test_backup_db_pgpass.sh` 5/5) | Open (`REF-02`, `POUT-01`, `C5-RECON`, `M7`) | **66.7%** (2/3) | **33.3%** |
 | **Overall (12 gates)** | **4 / 4** | **4 / 4** | **0 / 4** | **66.7%** (8/12) | **33.3%** (4/12) |
 
-> **Honesty note:** This session independently reproduced local offline Go/frontend verification and added WSL Ubuntu Linux `-race` coverage on 6 core packages plus `test_backup_db_pgpass.sh`. Because zero external acceptance gates were executed and live PostgreSQL 17 (`TEST_DATABASE_URL`) remains unavailable, overall milestone closure remains **66.7% (8/12)** — external acceptance evidence cannot be assumed.
+> **Honesty note (2026-12-29):** Post-December 23 regressions (`C2-REG-01`/`C4-REG-02`, `C4-REG-01`, `WEB-REG-01`, `C4-CI-01`, `C2-FLAKE-01`, `HYG-01`, `C2-MIG-01`) were remediated and re-verified with full Windows `go vet`/`go test -count=1 ./...`, full WSL Ubuntu `go test -race -count=1 ./...` (`RACE_EXIT=0`, 0 data races across all 56 tested packages), `test_backup_db_pgpass.sh` (5/5), and `pg-react` (`check:error-codes` 101/101, `lint` 0 errors/0 warnings, `npm test` 74/74 files and 388/388 tests). Overall milestone closure is restored to **66.7% (8/12)**; all 4 external acceptance gates and exact PostgreSQL 17 hosted CI remain open.
 
 ---
 
@@ -71,3 +71,22 @@
 - **Full WSL Ubuntu `go test -race -count=1 ./...` (`d0a8c77`, owner terminal):** **0 data races across entire repo**; all packages **PASS** (including `internal/api` `61.074s`, `internal/app` `1.686s`, `internal/apierr` `1.254s`, `internal/kyc` `5.019s`, `internal/payment` `2.246s`, `internal/postgres` `19.441s`, `internal/jobs` `224.448s`). The lone parallel-load `httptest` timeout in `internal/notification` (`TestMetaWhatsAppSender_SendText_Success`, `3.04s`) was subsequently fixed and verified in `09fbbbc` (`-race -count=5`, `1.168s`, 0 data races).
 - **Hosted CI PG `17.x` readiness (`.github/workflows/ci.yml`):** Verified workflow uses `pgvector/pgvector:pg17`, runs `go run ./cmd/migrate`, sets `REQUIRE_DB=1` and `TEST_DATABASE_URL`, runs `go test -race -v -coverprofile=coverage.out ./...`, and fails on any skip via `scripts/audit_skips.go`. Ready to run once push is authorized.
 - **Open items retained:** hosted Linux CI `CI-RACE-LINUX`, exact PG `17.x` parity (`PG17-2E` / `PG17-2F` pending CI), 12 preserved extra locale keys (9 backend-emitted, 2 UI fallbacks, 1 contract-documented), external console/sandbox/legal gates, and rotation of the previously exposed `neondb_owner` password.
+
+---
+
+## 5. Post-December 23 Remediation Snapshot (2026-12-29)
+
+- **Baseline prior to remediation:** `pg-go` at `ce80778` (migrations `180`–`189` committed); `pg-react` at `5225b06` (clean).
+- **Remediated findings (uncommitted pending push authorization):**
+  - `C2-REG-01` / `C4-REG-02` (P1): `internal/api/handlers_tenant.go` (`TenantPaymentReceipt`) now enforces `PaymentStore.GetByID` and tenant/property ownership (`404`) before `GatewayPaymentRepo == nil` (`503`); wired `isolationGatewayRepo` and `MatchedAt` in `idor_matrix_test.go` and `tenant_isolation_test.go` with negative nil-repo cross-tenant assertion.
+  - `C4-REG-01` (P1): Confirmed production-wide `SettleGatewayOrder` amount-mismatch quarantine contract (`OutcomeQuarantined, nil` on durable quarantine; non-nil error on persistence failure across `order_settlement.go`, `handlers_pay_webhooks.go`, `handlers_pay_checkout.go`, `cashfree_poll.go`) and updated `TestOrderSettlementService_AmountMismatch` with both durable-quarantine and fail-closed subtests.
+  - `WEB-REG-01` (P2): Updated `internal/web/embed_test.go` (`TestCacheControlHeaders`) to discover embedded `.woff2` font assets dynamically under `dist/fonts`.
+  - `C4-CI-01` (P2): Updated `internal/jobs/jobs_cli_test.go` (`buildGate12BinaryOnce`) to build stripped binaries into per-binary `t.TempDir()` directories, eliminating repeated `go run .` timeouts and temp-disk accumulation.
+  - `C2-FLAKE-01` (P3): Added nil `MagicLink` guard in `internal/api/handlers_public.go` (`PaymentPage`) to eliminate nil-pointer panics and rate-limiter refill flakes in `TestPublicPaymentLink_HasRateLimit`; fixed midnight IST/UTC cutoff fixture in `handlers_tenant_manager_test.go` (`AddDate(0, 0, 2)`) and stripped canonical UUIDs before the 12-digit Aadhaar regex in `privacy_pii_test.go`.
+  - `HYG-01` (P3): Deleted stray root file `auditsUX_UI_AUDIT_REPORT.md -TotalCount 45`.
+  - `C2-MIG-01` (P3): Extended `TestGate07_LockSafetyStaticLinter` (`internal/postgres/migration_gate07_test.go`) to require `lock_timeout` on new migrations `> 189` containing `CREATE POLICY` or `DROP POLICY` (preserving immutability of applied migration `183`).
+  - `C3-DOC-01` / `C5-DOC-01` (P3): Synchronized this closure register and `CHUNK2_5_EXTERNAL_RUNBOOK.md` to current migration `189` and current test counts.
+- **Fresh verification results (2026-12-29, DB env vars unset):**
+  - Windows Go `1.26.12`: `go vet ./...` **PASS** (`0`), `go test -count=1 ./...` **PASS** (`0`, all 56 tested packages).
+  - WSL Ubuntu Go `1.26.12`: `bash deploy/systemd/tests/test_backup_db_pgpass.sh` **PASS** (`0`, 5/5), `go test -race -count=1 ./...` **PASS** (`0`, all 56 tested packages, `0` data races, `9m48s`).
+  - `pg-react` (`5225b06`): `npm run check:error-codes` **PASS** (`101/101` byte-for-byte), `npm run lint` **PASS** (`oxlint` 0 errors/0 warnings, 1,446 i18n keys 100%, ratchet 525/552, policy v`2026.11.3`), `npm test` **PASS** (`74/74` files, `388/388` tests).

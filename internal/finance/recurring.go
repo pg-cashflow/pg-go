@@ -66,22 +66,38 @@ func (s *RecurringExpenseScheduler) ProcessRecurringExpenses(ctx context.Context
 			continue
 		}
 		for _, b := range budgets {
-			if b.AmountPaise <= 0 {
+			if b.AmountPaise <= 0 || !b.AutoAccrue {
+				continue
+			}
+			behavior, err := s.Store.GetCategoryCostBehavior(ctx, prop.ID, b.CategoryCode)
+			if err != nil {
+				log.Warn("skipping recurring expense: unmapped or invalid category", "property_id", b.PropertyID, "category", b.CategoryCode, "err", err)
+				continue
+			}
+			if behavior != "fixed" {
+				log.Warn("skipping recurring expense: non-fixed category", "property_id", b.PropertyID, "category", b.CategoryCode, "cost_behavior", behavior)
 				continue
 			}
 			idem := fmt.Sprintf("recurring:budget:%s:%s:%s", b.PropertyID, b.CategoryCode, period)
+			approvalNote := fmt.Sprintf(
+				"source_budget_id=%s period=%s category=%s amount_paise=%d source_ref=%s",
+				b.ID, period, b.CategoryCode, b.AmountPaise, idem,
+			)
 			in := CreateExpenseInput{
-				PropertyID:     b.PropertyID,
-				ActorID:        ownerID,
-				ActorRole:      string(domain.RoleOwner),
-				CategoryCode:   b.CategoryCode,
-				VendorName:     fmt.Sprintf("Recurring: %s", b.CategoryCode),
-				Description:    fmt.Sprintf("Scheduled recurring budget expense for %s (%s)", b.CategoryCode, period),
-				AmountPaise:    b.AmountPaise,
-				IdempotencyKey: idem,
-				OccurredAt:     asOf,
+				PropertyID:      b.PropertyID,
+				ActorID:         ownerID,
+				ActorRole:       "system",
+				CategoryCode:    b.CategoryCode,
+				VendorName:      fmt.Sprintf("Recurring: %s", b.CategoryCode),
+				Description:     fmt.Sprintf("Scheduled recurring budget expense for %s (%s)", b.CategoryCode, period),
+				AmountPaise:     b.AmountPaise,
+				IsRecurring:     true,
+				RequireApproval: true,
+				ApprovalNote:    approvalNote,
+				IdempotencyKey:  idem,
+				OccurredAt:      asOf,
 			}
-			_, _, err := s.Finance.CreateExpense(ctx, in)
+			_, _, err = s.Finance.CreateExpense(ctx, in)
 			if err != nil {
 				if errors.Is(err, domain.ErrDuplicateIdempotency) || errors.Is(err, ErrDuplicateIdempotency) {
 					// Already created for this cycle, idempotent skip
@@ -89,7 +105,7 @@ func (s *RecurringExpenseScheduler) ProcessRecurringExpenses(ctx context.Context
 				}
 				log.Error("failed to process recurring expense", "property_id", b.PropertyID, "category", b.CategoryCode, "err", err)
 			} else {
-				log.Info("processed recurring expense", "property_id", b.PropertyID, "category", b.CategoryCode, "amount_paise", b.AmountPaise)
+				log.Info("queued recurring expense for approval", "property_id", b.PropertyID, "budget_id", b.ID, "category", b.CategoryCode, "amount_paise", b.AmountPaise)
 			}
 		}
 	}

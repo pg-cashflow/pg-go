@@ -202,6 +202,10 @@ func (h *Handlers) PaymentPage(c *gin.Context) {
 	c.Header("Pragma", "no-cache")
 	c.Header("Referrer-Policy", "no-referrer")
 
+	if h.MagicLink == nil {
+		c.String(http.StatusServiceUnavailable, "Payment links are unavailable.")
+		return
+	}
 	view, err := h.MagicLink.ResolveToken(c.Request.Context(), c.Param("token"))
 	if err != nil {
 		status := http.StatusNotFound

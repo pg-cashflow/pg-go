@@ -13,9 +13,9 @@ import (
 
 func (r *FinanceRepo) InsertExpense(ctx context.Context, e *domain.Expense) error {
 	_, err := r.db.Exec(ctx, `
-		INSERT INTO expenses (id, property_id, category_code, vendor_name, description, amount_paise, status, emergency, room_id, created_by, created_by_role, idempotency_key, occurred_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		e.ID, e.PropertyID, e.CategoryCode, nullIfEmpty(e.VendorName), nullIfEmpty(e.Description), e.AmountPaise, e.Status, e.Emergency, e.RoomID, e.CreatedBy, e.CreatedByRole, e.IdempotencyKey, e.OccurredAt)
+		INSERT INTO expenses (id, property_id, category_code, vendor_name, description, amount_paise, status, emergency, is_recurring, room_id, created_by, created_by_role, idempotency_key, occurred_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+		e.ID, e.PropertyID, e.CategoryCode, nullIfEmpty(e.VendorName), nullIfEmpty(e.Description), e.AmountPaise, e.Status, e.Emergency, e.IsRecurring, e.RoomID, e.CreatedBy, e.CreatedByRole, e.IdempotencyKey, e.OccurredAt)
 	if isUnique(err) {
 		return domain.ErrDuplicateIdempotency
 	}
@@ -88,7 +88,7 @@ func (r *FinanceRepo) InsertExpenseAtomic(ctx context.Context, e *domain.Expense
 			}
 			if chk.NeedsApproval && !(e.Emergency && p.EmergencyBypassEnabled) {
 				e.Status = domain.ExpensePendingApproval
-			} else {
+			} else if e.Status != domain.ExpensePendingApproval {
 				e.Status = domain.ExpenseApproved
 			}
 		}
@@ -105,9 +105,9 @@ func (r *FinanceRepo) InsertExpenseAtomic(ctx context.Context, e *domain.Expense
 		}
 
 		_, err = tx.Exec(ctx, `
-		INSERT INTO expenses (id, property_id, category_code, vendor_name, description, amount_paise, status, emergency, room_id, created_by, created_by_role, idempotency_key, occurred_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-			e.ID, e.PropertyID, e.CategoryCode, nullIfEmpty(e.VendorName), nullIfEmpty(e.Description), e.AmountPaise, e.Status, e.Emergency, e.RoomID, e.CreatedBy, e.CreatedByRole, e.IdempotencyKey, e.OccurredAt)
+		INSERT INTO expenses (id, property_id, category_code, vendor_name, description, amount_paise, status, emergency, is_recurring, room_id, created_by, created_by_role, idempotency_key, occurred_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+			e.ID, e.PropertyID, e.CategoryCode, nullIfEmpty(e.VendorName), nullIfEmpty(e.Description), e.AmountPaise, e.Status, e.Emergency, e.IsRecurring, e.RoomID, e.CreatedBy, e.CreatedByRole, e.IdempotencyKey, e.OccurredAt)
 		if isUnique(err) {
 			return domain.ErrDuplicateIdempotency
 		}
@@ -118,9 +118,9 @@ func (r *FinanceRepo) InsertExpenseAtomic(ctx context.Context, e *domain.Expense
 		if e.Status == domain.ExpensePendingApproval && approval != nil {
 			approval.SubjectID = e.ID
 			_, err = tx.Exec(ctx, `
-			INSERT INTO approval_requests (id, property_id, kind, subject_id, amount_paise, requested_by, status, created_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-				approval.ID, approval.PropertyID, approval.Kind, approval.SubjectID, approval.AmountPaise, approval.RequestedBy, approval.Status, approval.CreatedAt)
+			INSERT INTO approval_requests (id, property_id, kind, subject_id, amount_paise, requested_by, status, note, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+				approval.ID, approval.PropertyID, approval.Kind, approval.SubjectID, approval.AmountPaise, approval.RequestedBy, approval.Status, nullIfEmpty(approval.Note), approval.CreatedAt)
 			if isUnique(err) {
 				return domain.ErrDuplicateIdempotency
 			}
@@ -216,7 +216,14 @@ func (r *FinanceRepo) VoidExpenseAtomic(ctx context.Context, expenseID uuid.UUID
 
 		if _, err := tx.Exec(ctx, `
 		UPDATE approval_requests
-		SET status = 'cancelled', decided_by = $2, decided_at = $3, note = $4
+		SET status = 'cancelled',
+		    decided_by = $2,
+		    decided_at = $3,
+		    note = CASE
+		        WHEN NULLIF(note, '') IS NOT NULL AND NULLIF($4, '') IS NOT NULL THEN note || ' | void: ' || $4
+		        WHEN NULLIF(note, '') IS NOT NULL THEN note
+		        ELSE $4
+		    END
 		WHERE kind = 'expense' AND subject_id = $1 AND status = 'pending'`,
 			expenseID, v.VoidedBy, v.VoidedAt, v.Reason); err != nil {
 			return fmt.Errorf("cancel pending approval: %w", err)
@@ -407,9 +414,9 @@ func (r *FinanceRepo) GetExpense(ctx context.Context, id uuid.UUID) (*domain.Exp
 	e := &domain.Expense{}
 	var vendor, desc *string
 	err := r.db.QueryRow(ctx, `
-		SELECT id, property_id, category_code, vendor_name, description, amount_paise, status, emergency, room_id, created_by, created_by_role, occurred_at, created_at
+		SELECT id, property_id, category_code, vendor_name, description, amount_paise, status, emergency, is_recurring, room_id, created_by, created_by_role, occurred_at, created_at
 		FROM expenses WHERE id=$1`, id).Scan(
-		&e.ID, &e.PropertyID, &e.CategoryCode, &vendor, &desc, &e.AmountPaise, &e.Status, &e.Emergency, &e.RoomID, &e.CreatedBy, &e.CreatedByRole, &e.OccurredAt, &e.CreatedAt)
+		&e.ID, &e.PropertyID, &e.CategoryCode, &vendor, &desc, &e.AmountPaise, &e.Status, &e.Emergency, &e.IsRecurring, &e.RoomID, &e.CreatedBy, &e.CreatedByRole, &e.OccurredAt, &e.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrNotFound
 	}
@@ -427,7 +434,7 @@ func (r *FinanceRepo) ListExpensesPaginated(ctx context.Context, propertyID uuid
 		limit = 50
 	}
 	q := `
-		SELECT id, property_id, category_code, COALESCE(vendor_name,''), COALESCE(description,''), amount_paise, status, emergency, room_id, created_by, created_by_role, occurred_at, created_at
+		SELECT id, property_id, category_code, COALESCE(vendor_name,''), COALESCE(description,''), amount_paise, status, emergency, is_recurring, room_id, created_by, created_by_role, occurred_at, created_at
 		FROM expenses WHERE property_id=$1`
 	args := []any{propertyID}
 	argIdx := 2
@@ -451,7 +458,7 @@ func (r *FinanceRepo) ListExpensesPaginated(ctx context.Context, propertyID uuid
 	var out []domain.Expense
 	for rows.Next() {
 		var e domain.Expense
-		if err := rows.Scan(&e.ID, &e.PropertyID, &e.CategoryCode, &e.VendorName, &e.Description, &e.AmountPaise, &e.Status, &e.Emergency, &e.RoomID, &e.CreatedBy, &e.CreatedByRole, &e.OccurredAt, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.PropertyID, &e.CategoryCode, &e.VendorName, &e.Description, &e.AmountPaise, &e.Status, &e.Emergency, &e.IsRecurring, &e.RoomID, &e.CreatedBy, &e.CreatedByRole, &e.OccurredAt, &e.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, e)

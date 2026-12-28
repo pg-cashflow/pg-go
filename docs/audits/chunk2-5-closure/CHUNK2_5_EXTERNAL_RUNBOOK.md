@@ -184,11 +184,11 @@ $env:TEST_DATABASE_URL = "postgres://<user>:<pass>@<host>:5432/pg_test?sslmode=r
 ```
 
 Specifically confirm:
-- Migration dry-run/apply through latest migration (`178_platform_ops_payout_approval_snapshots.sql`).
+- Migration dry-run/apply through latest migration (`189_fix_remaining_maint_rls_nullif.sql`).
 - `TestLiveKYCRepo_DigiLockerDocFetchAtomicityAndBoundaries`
 - All 8 live RLS tests + 6 live route-level IDOR batch tests.
 - `pgapp_worker` permissions for `settings.Get` and `joins.RejectStalePendingForProperty` (`WWO-04`).
-- `platform_refund_repo.go` 7 outer `WithinTx` sites (`DB-01`/`DB-04`).
+- `platform_refund_repo.go` `WithinRefundRecoveryTx` role boundaries (`DB-05`, verified on PG 18.7; exact PG 17.x parity pending hosted CI).
 - SQL control scripts (`ledger_controls_test.sql`, `ledger_trigger_coverage_test.sql`, `rls_coverage_test.sql`, `rls_property_scope_ratchet.sql`).
 
 ### 5.2 Phase 2F — `DB-05` Migration
@@ -202,8 +202,7 @@ Execute only after Phase 2E passes on live PostgreSQL 17 `pg_test`.
 1. Trigger `.github/workflows/ci.yml` on GitHub Actions (`ubuntu-latest`) to verify:
    - All 13 SHA-pinned workflows execute cleanly on their first live run.
    - Full `go test -race ./...` passes on hosted Linux CI with PostgreSQL 17 service container.
-   - Frontend job passes (`npm ci`, `npm audit --audit-level=high`, `npm run lint`, `npm run check:error-codes`, `npm run test`, `npm run build`).
-   - **Pre-requisite blocker discovered 2026-12-22:** Resolve `check:error-codes` drift (`push.endpointInvalid` and `push.endpointConflict` present in `pg-react` [100 codes], missing from `pg-go` [98 codes]) before CI frontend job can go green.
+   - Frontend job passes (`npm ci`, `npm audit --audit-level=high`, `npm run lint`, `npm run check:error-codes` [101/101 codes synced], `npm run test` [74/74 files, 388/388 tests], `npm run build`).
 2. Execute native Linux backup verification in CI/staging host (`deploy/systemd/tests/test_backup_db_pgpass.sh`) and full encrypted restore drill (`scripts/restore-test.sh` with `BACKUP_AGE_IDENTITY` against a real `.dump.age` artifact).
 
 ### 5.4 Deployment Hold

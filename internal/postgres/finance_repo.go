@@ -432,19 +432,22 @@ func (r *FinanceRepo) UpsertBudget(ctx context.Context, b *domain.Budget) error 
 		b.ID = uuid.New()
 	}
 	err := r.db.QueryRow(ctx, `
-		INSERT INTO budgets (id, property_id, category_code, period_month, amount_paise)
-		VALUES ($1,$2,$3,$4,$5)
-		ON CONFLICT (property_id, category_code, period_month) DO UPDATE SET amount_paise=EXCLUDED.amount_paise, updated_at=NOW()
-		RETURNING id`, b.ID, b.PropertyID, b.CategoryCode, b.PeriodMonth, b.AmountPaise).Scan(&b.ID)
+		INSERT INTO budgets (id, property_id, category_code, period_month, amount_paise, auto_accrue)
+		VALUES ($1,$2,$3,$4,$5,$6)
+		ON CONFLICT (property_id, category_code, period_month) DO UPDATE SET
+			amount_paise=EXCLUDED.amount_paise,
+			auto_accrue=EXCLUDED.auto_accrue,
+			updated_at=NOW()
+		RETURNING id`, b.ID, b.PropertyID, b.CategoryCode, b.PeriodMonth, b.AmountPaise, b.AutoAccrue).Scan(&b.ID)
 	return err
 }
 
 func (r *FinanceRepo) GetBudget(ctx context.Context, propertyID uuid.UUID, category, period string) (*domain.Budget, error) {
 	b := &domain.Budget{}
 	err := r.db.QueryRow(ctx, `
-		SELECT id, property_id, category_code, period_month, amount_paise FROM budgets
+		SELECT id, property_id, category_code, period_month, amount_paise, auto_accrue FROM budgets
 		WHERE property_id=$1 AND category_code=$2 AND period_month=$3`, propertyID, category, period).
-		Scan(&b.ID, &b.PropertyID, &b.CategoryCode, &b.PeriodMonth, &b.AmountPaise)
+		Scan(&b.ID, &b.PropertyID, &b.CategoryCode, &b.PeriodMonth, &b.AmountPaise, &b.AutoAccrue)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrNotFound
 	}
@@ -452,7 +455,7 @@ func (r *FinanceRepo) GetBudget(ctx context.Context, propertyID uuid.UUID, categ
 }
 
 func (r *FinanceRepo) ListBudgets(ctx context.Context, propertyID uuid.UUID, period string) ([]domain.Budget, error) {
-	rows, err := r.db.Query(ctx, `SELECT id, property_id, category_code, period_month, amount_paise FROM budgets WHERE property_id=$1 AND ($2='' OR period_month=$2)`, propertyID, period)
+	rows, err := r.db.Query(ctx, `SELECT id, property_id, category_code, period_month, amount_paise, auto_accrue FROM budgets WHERE property_id=$1 AND ($2='' OR period_month=$2)`, propertyID, period)
 	if err != nil {
 		return nil, err
 	}
@@ -460,12 +463,26 @@ func (r *FinanceRepo) ListBudgets(ctx context.Context, propertyID uuid.UUID, per
 	var out []domain.Budget
 	for rows.Next() {
 		var b domain.Budget
-		if err := rows.Scan(&b.ID, &b.PropertyID, &b.CategoryCode, &b.PeriodMonth, &b.AmountPaise); err != nil {
+		if err := rows.Scan(&b.ID, &b.PropertyID, &b.CategoryCode, &b.PeriodMonth, &b.AmountPaise, &b.AutoAccrue); err != nil {
 			return nil, err
 		}
 		out = append(out, b)
 	}
 	return out, rows.Err()
+}
+
+func (r *FinanceRepo) GetCategoryCostBehavior(ctx context.Context, propertyID uuid.UUID, categoryCode string) (string, error) {
+	var behavior string
+	err := r.db.QueryRow(ctx, `
+		SELECT cost_behavior
+		FROM financial_categories
+		WHERE code = $1 AND (property_id = $2 OR property_id IS NULL)
+		ORDER BY (property_id IS NOT NULL) DESC
+		LIMIT 1`, categoryCode, propertyID).Scan(&behavior)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", domain.ErrNotFound
+	}
+	return behavior, err
 }
 
 func (r *FinanceRepo) InsertRewardLiability(ctx context.Context, t *domain.RewardLiabilityTxn) error {
@@ -564,7 +581,7 @@ func (r *FinanceRepo) ReopenTieOut(ctx context.Context, propertyID uuid.UUID, pe
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext(format('ledger-period:%s:%s', $1::text, $2::text)))`, propertyID, period); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, "SET LOCAL app.actor = $1", actor); err != nil {
+		if _, err := tx.Exec(ctx, "SELECT set_config('app.actor', $1, true)", actor); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, "SET LOCAL app.reopen_period = 'on'"); err != nil {

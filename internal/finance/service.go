@@ -112,18 +112,20 @@ func (s *Service) AddCapital(ctx context.Context, propertyID, ownerID uuid.UUID,
 }
 
 type CreateExpenseInput struct {
-	PropertyID     uuid.UUID
-	ActorID        uuid.UUID
-	ActorRole      string
-	CategoryCode   string
-	VendorName     string
-	Description    string
-	AmountPaise    int64
-	Emergency      bool
-	IsRecurring    bool
-	RoomID         *uuid.UUID
-	IdempotencyKey string
-	OccurredAt     time.Time
+	PropertyID      uuid.UUID
+	ActorID         uuid.UUID
+	ActorRole       string
+	CategoryCode    string
+	VendorName      string
+	Description     string
+	AmountPaise     int64
+	Emergency       bool
+	IsRecurring     bool
+	RequireApproval bool
+	ApprovalNote    string
+	RoomID          *uuid.UUID
+	IdempotencyKey  string
+	OccurredAt      time.Time
 }
 
 func (s *Service) CreateExpense(ctx context.Context, in CreateExpenseInput) (*domain.Expense, *domain.ApprovalRequest, error) {
@@ -141,6 +143,10 @@ func (s *Service) CreateExpense(ctx context.Context, in CreateExpenseInput) (*do
 	if at.IsZero() {
 		at = s.Now()
 	}
+	initialStatus := domain.ExpenseApproved
+	if in.RequireApproval {
+		initialStatus = domain.ExpensePendingApproval
+	}
 	e := &domain.Expense{
 		ID:             uuid.New(),
 		PropertyID:     in.PropertyID,
@@ -148,7 +154,7 @@ func (s *Service) CreateExpense(ctx context.Context, in CreateExpenseInput) (*do
 		VendorName:     in.VendorName,
 		Description:    in.Description,
 		AmountPaise:    in.AmountPaise,
-		Status:         domain.ExpenseApproved,
+		Status:         initialStatus,
 		Emergency:      in.Emergency,
 		IsRecurring:    in.IsRecurring,
 		RoomID:         in.RoomID,
@@ -159,12 +165,16 @@ func (s *Service) CreateExpense(ctx context.Context, in CreateExpenseInput) (*do
 		CreatedAt:      at,
 	}
 
-	lines, err := MakeLines(e.PropertyID, e.ID, "expense", e.OccurredAt, []LineSpec{
-		{Account: domain.AcctOperatingExpense, Debit: e.AmountPaise, LineKind: "expense_dr"},
-		{Account: domain.AcctAccountsPayable, Credit: e.AmountPaise, LineKind: "payable_cr"},
-	})
-	if err != nil {
-		return nil, nil, err
+	var lines []domain.JournalLine
+	if !in.RequireApproval {
+		var err error
+		lines, err = MakeLines(e.PropertyID, e.ID, "expense", e.OccurredAt, []LineSpec{
+			{Account: domain.AcctOperatingExpense, Debit: e.AmountPaise, LineKind: "expense_dr"},
+			{Account: domain.AcctAccountsPayable, Credit: e.AmountPaise, LineKind: "payable_cr"},
+		})
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	approval := &domain.ApprovalRequest{
@@ -175,6 +185,7 @@ func (s *Service) CreateExpense(ctx context.Context, in CreateExpenseInput) (*do
 		AmountPaise: e.AmountPaise,
 		RequestedBy: in.ActorID,
 		Status:      "pending",
+		Note:        in.ApprovalNote,
 		CreatedAt:   at,
 	}
 
@@ -429,7 +440,11 @@ func (s *Service) DecideApproval(ctx context.Context, propertyID, ownerID, appro
 	now := s.Now()
 	a.DecidedBy = &ownerID
 	a.DecidedAt = &now
-	a.Note = note
+	if a.Note != "" && note != "" {
+		a.Note = a.Note + " | decision: " + note
+	} else if a.Note == "" {
+		a.Note = note
+	}
 
 	var expenseStatus *domain.ExpenseStatus
 	var lines []domain.JournalLine
@@ -658,13 +673,34 @@ func (s *Service) OperatingSummary(ctx context.Context, propertyID uuid.UUID, pe
 	if err != nil {
 		return nil, err
 	}
-	util, _ := s.Store.SumAccountNetCredit(ctx, propertyID, domain.AcctUtilityRecoveryRevenue, from, to)
-	opexDr, _, _ := s.Store.SumAccount(ctx, propertyID, domain.AcctOperatingExpense, from, to)
-	tdrDr, _, _ := s.Store.SumAccount(ctx, propertyID, domain.AcctPaymentProcessingExpense, from, to)
-	loyaltyDr, _, _ := s.Store.SumAccount(ctx, propertyID, domain.AcctLoyaltyExpense, from, to)
-	adv, _ := s.Store.AdvanceOutstanding(ctx, propertyID)
-	st, _ := s.Store.GetSettings(ctx, propertyID)
-	opex := opexDr + tdrDr + loyaltyDr
+	util, err := s.Store.SumAccountNetCredit(ctx, propertyID, domain.AcctUtilityRecoveryRevenue, from, to)
+	if err != nil {
+		return nil, err
+	}
+	opexDr, opexCr, err := s.Store.SumAccount(ctx, propertyID, domain.AcctOperatingExpense, from, to)
+	if err != nil {
+		return nil, err
+	}
+	tdrDr, tdrCr, err := s.Store.SumAccount(ctx, propertyID, domain.AcctPaymentProcessingExpense, from, to)
+	if err != nil {
+		return nil, err
+	}
+	loyaltyDr, loyaltyCr, err := s.Store.SumAccount(ctx, propertyID, domain.AcctLoyaltyExpense, from, to)
+	if err != nil {
+		return nil, err
+	}
+	adv, err := s.Store.AdvanceOutstanding(ctx, propertyID)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.Store.GetSettings(ctx, propertyID)
+	if err != nil {
+		return nil, err
+	}
+	opexNet := opexDr - opexCr
+	tdrNet := tdrDr - tdrCr
+	loyaltyNet := loyaltyDr - loyaltyCr
+	opex := opexNet + tdrNet + loyaltyNet
 	rev := rent + util
 	return &OperatingSummary{
 		PeriodMonth:               period,
@@ -673,9 +709,9 @@ func (s *Service) OperatingSummary(ctx context.Context, propertyID uuid.UUID, pe
 		OpexPaise:                 opex,
 		OCFPaise:                  rev - opex,
 		ManagerAdvanceOutstanding: adv,
-		TDRExpensePaise:           tdrDr,
+		TDRExpensePaise:           tdrNet,
 		TDRIsEstimated:            st.TDRIsEstimated,
-		LoyaltyIssuedPaise:        loyaltyDr,
+		LoyaltyIssuedPaise:        loyaltyNet,
 		LabelCollections:          "Collections (reconciliation)",
 		LabelOperating:            "Operating view (ledger)",
 	}, nil

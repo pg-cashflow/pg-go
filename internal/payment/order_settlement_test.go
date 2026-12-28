@@ -165,29 +165,57 @@ func TestOrderSettlementService_Deduplication(t *testing.T) {
 }
 
 func TestOrderSettlementService_AmountMismatch(t *testing.T) {
-	gwRepo := newMockGatewayPaymentRepo()
-	intentID := uuid.New()
-	intentRepo := &mockPaymentIntentRepo{
-		intent: &domain.PaymentIntent{
-			ID:              intentID,
-			ProviderOrderID: "order-mismatch",
-			AmountPaise:     50000,
-			Status:          domain.IntentCreated,
-		},
-	}
-	svc := NewOrderSettlementService(OrderSettlementConfig{
-		GatewayPaymentRepo: gwRepo,
-		IntentStore:        intentRepo,
+	t.Run("durable quarantine returns OutcomeQuarantined and nil error", func(t *testing.T) {
+		gwRepo := newMockGatewayPaymentRepo()
+		intentID := uuid.New()
+		intentRepo := &mockPaymentIntentRepo{
+			intent: &domain.PaymentIntent{
+				ID:              intentID,
+				ProviderOrderID: "order-mismatch",
+				AmountPaise:     50000,
+				Status:          domain.IntentCreated,
+			},
+		}
+		svc := NewOrderSettlementService(OrderSettlementConfig{
+			GatewayPaymentRepo: gwRepo,
+			IntentStore:        intentRepo,
+		})
+
+		ctx := context.Background()
+		outcome, err := svc.SettleGatewayOrder(ctx, "order-mismatch", "cf_pay_err", "txn_err", 40000, "INR", nil, nil)
+		if err != nil {
+			t.Fatalf("expected nil error on durable amount-mismatch quarantine, got %v", err)
+		}
+		if outcome != OutcomeQuarantined {
+			t.Fatalf("expected OutcomeQuarantined, got %q", outcome)
+		}
+		if gwRepo.unmatchedCount != 1 {
+			t.Errorf("expected 1 unmatched receipt recorded, got %d", gwRepo.unmatchedCount)
+		}
 	})
 
-	ctx := context.Background()
-	_, err := svc.SettleGatewayOrder(ctx, "order-mismatch", "cf_pay_err", "txn_err", 40000, "INR", nil, nil)
-	if err == nil {
-		t.Fatal("expected error on amount mismatch, got nil")
-	}
-	if gwRepo.unmatchedCount != 1 {
-		t.Errorf("expected 1 unmatched receipt recorded, got %d", gwRepo.unmatchedCount)
-	}
+	t.Run("fails closed with error when no persistence backend is configured", func(t *testing.T) {
+		intentID := uuid.New()
+		intentRepo := &mockPaymentIntentRepo{
+			intent: &domain.PaymentIntent{
+				ID:              intentID,
+				ProviderOrderID: "order-mismatch-nobackend",
+				AmountPaise:     50000,
+				Status:          domain.IntentCreated,
+			},
+		}
+		svc := NewOrderSettlementService(OrderSettlementConfig{
+			IntentStore: intentRepo,
+		})
+
+		outcome, err := svc.SettleGatewayOrder(context.Background(), "order-mismatch-nobackend", "cf_pay_err2", "txn_err2", 40000, "INR", nil, nil)
+		if err == nil {
+			t.Fatal("expected error when quarantine persistence is unavailable, got nil")
+		}
+		if outcome != "" {
+			t.Fatalf("expected empty outcome on error, got %q", outcome)
+		}
+	})
 }
 
 func TestOrderSettlementService_SupersededIntentIsHeldAsUnmatchedReceipt(t *testing.T) {

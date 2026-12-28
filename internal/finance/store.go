@@ -56,6 +56,7 @@ type Store interface {
 	UpsertBudget(ctx context.Context, b *domain.Budget) error
 	GetBudget(ctx context.Context, propertyID uuid.UUID, category, period string) (*domain.Budget, error)
 	ListBudgets(ctx context.Context, propertyID uuid.UUID, period string) ([]domain.Budget, error)
+	GetCategoryCostBehavior(ctx context.Context, propertyID uuid.UUID, categoryCode string) (string, error)
 
 	InsertRewardLiability(ctx context.Context, t *domain.RewardLiabilityTxn) error
 	SumRewardLiability(ctx context.Context, propertyID uuid.UUID, kind string, from, to time.Time) (int64, error)

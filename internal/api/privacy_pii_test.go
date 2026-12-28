@@ -328,9 +328,13 @@ func TestGate14_ZeroPIILeakInAPIHandlers(t *testing.T) {
 
 	logs := logBuf.String()
 
-	// Regulatory check: Zero 12-digit Aadhaar numbers in application logs
+	// Regulatory check: Zero 12-digit Aadhaar numbers in application logs.
+	// Strip canonical UUIDs first so random UUID node tails (e.g. -776463117214) do not
+	// produce false positives against the 12-digit numeric Aadhaar pattern.
+	uuidRegex := regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
+	logsWithoutUUIDs := uuidRegex.ReplaceAllString(logs, "<uuid>")
 	aadhaarRegex := regexp.MustCompile(`\b[2-9]{1}[0-9]{3}[0-9]{4}[0-9]{4}\b`)
-	if matches := aadhaarRegex.FindAllString(logs, -1); len(matches) > 0 {
+	if matches := aadhaarRegex.FindAllString(logsWithoutUUIDs, -1); len(matches) > 0 {
 		t.Fatalf("[LEAK DETECTED] Raw 12-digit Aadhaar number found in log output: %v", matches)
 	}
 

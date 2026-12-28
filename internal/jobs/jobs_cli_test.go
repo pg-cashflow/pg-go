@@ -36,6 +36,33 @@ var allBinaries = []string{
 	"waitlist-offer-expiry",
 }
 
+// buildGate12BinaryOnce compiles cmd/<bin> into dir (typically t.TempDir()) with stripped
+// symbols so the executable is reused across subtests for that binary and removed immediately
+// when the subtest completes, avoiding accumulation of all 14 binaries on disk.
+func buildGate12BinaryOnce(t *testing.T, dir, bin string) string {
+	t.Helper()
+	cmdPath := filepath.Join("..", "..", "cmd", bin)
+	if _, err := os.Stat(cmdPath); err != nil {
+		t.Fatalf("binary path %s does not exist: %v", cmdPath, err)
+	}
+
+	exeName := bin
+	if runtime.GOOS == "windows" {
+		exeName += ".exe"
+	}
+	exePath := filepath.Join(dir, exeName)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	buildCmd := exec.CommandContext(ctx, "go", "build", "-ldflags=-s -w", "-o", exePath, ".")
+	buildCmd.Dir = cmdPath
+	buildCmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOPROXY=off")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build cmd/%s failed: %v (out: %s)", bin, err, string(out))
+	}
+	return exePath
+}
+
 // TestGate12_BinariesMissingEnvFailFast is the canonical CLI contract.
 // cmd/*/main_test.go only points here.
 // It validates that all cmd/ binaries
@@ -47,15 +74,13 @@ func TestGate12_BinariesMissingEnvFailFast(t *testing.T) {
 	}
 	for _, bin := range allBinaries {
 		t.Run(bin, func(t *testing.T) {
+			exePath := buildGate12BinaryOnce(t, t.TempDir(), bin)
 			cmdPath := filepath.Join("..", "..", "cmd", bin)
-			if _, err := os.Stat(cmdPath); err != nil {
-				t.Fatalf("binary path %s does not exist: %v", cmdPath, err)
-			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 
-			cmd := exec.CommandContext(ctx, "go", "run", ".")
+			cmd := exec.CommandContext(ctx, exePath)
 			cmd.Dir = cmdPath
 
 			// Pass isolated environment stripped of DATABASE_URL / secrets
@@ -111,38 +136,41 @@ func TestGate12_HelpFlagAndInvalidFlag(t *testing.T) {
 		t.Skip("skipping slow exec CLI test in short mode")
 	}
 	for _, bin := range allBinaries {
-		t.Run(bin+"_help", func(t *testing.T) {
+		t.Run(bin, func(t *testing.T) {
+			exePath := buildGate12BinaryOnce(t, t.TempDir(), bin)
 			cmdPath := filepath.Join("..", "..", "cmd", bin)
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-			defer cancel()
 
-			cmd := exec.CommandContext(ctx, "go", "run", ".", "-help")
-			cmd.Dir = cmdPath
-			cmd.Env = isolatedTestEnv("GOTOOLCHAIN=local", "GOPROXY=off")
+			t.Run("help", func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
 
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("expected binary %s -help to exit 0, got err: %v (out: %s)", bin, err, string(out))
-			}
-		})
+				cmd := exec.CommandContext(ctx, exePath, "-help")
+				cmd.Dir = cmdPath
+				cmd.Env = isolatedTestEnv("GOTOOLCHAIN=local", "GOPROXY=off")
 
-		t.Run(bin+"_invalid_flag", func(t *testing.T) {
-			cmdPath := filepath.Join("..", "..", "cmd", bin)
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-			defer cancel()
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("expected binary %s -help to exit 0, got err: %v (out: %s)", bin, err, string(out))
+				}
+			})
 
-			cmd := exec.CommandContext(ctx, "go", "run", ".", "-invalid-unknown-flag-xyz")
-			cmd.Dir = cmdPath
-			cmd.Env = isolatedTestEnv("GOTOOLCHAIN=local", "GOPROXY=off")
+			t.Run("invalid_flag", func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
 
-			out, err := cmd.CombinedOutput()
-			if err == nil {
-				t.Fatalf("expected binary %s with invalid flag to exit non-zero, got success: %s", bin, string(out))
-			}
-			exitErr, ok := err.(*exec.ExitError)
-			if !ok || exitErr.ExitCode() == 0 {
-				t.Fatalf("expected non-zero exit code for flag error on %s, got %v (out: %s)", bin, err, string(out))
-			}
+				cmd := exec.CommandContext(ctx, exePath, "-invalid-unknown-flag-xyz")
+				cmd.Dir = cmdPath
+				cmd.Env = isolatedTestEnv("GOTOOLCHAIN=local", "GOPROXY=off")
+
+				out, err := cmd.CombinedOutput()
+				if err == nil {
+					t.Fatalf("expected binary %s with invalid flag to exit non-zero, got success: %s", bin, string(out))
+				}
+				exitErr, ok := err.(*exec.ExitError)
+				if !ok || exitErr.ExitCode() == 0 {
+					t.Fatalf("expected non-zero exit code for flag error on %s, got %v (out: %s)", bin, err, string(out))
+				}
+			})
 		})
 	}
 }
@@ -247,7 +275,7 @@ func TestGate12_MigrateExecution(t *testing.T) {
 	cfg := testutil.LoadTestConfig(t, dbURL, 15*time.Second)
 
 	cmdPath := filepath.Join("..", "..", "cmd", "migrate")
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	migrationsDir, _ := filepath.Abs(filepath.Join("..", "..", "migrations"))

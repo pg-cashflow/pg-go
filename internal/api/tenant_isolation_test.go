@@ -107,6 +107,18 @@ func (s *isolationDueStore) ListByTenant(_ context.Context, tenantID uuid.UUID) 
 	return list, nil
 }
 
+type isolationGatewayRepo struct {
+	GatewayPaymentRepo
+}
+
+func (r *isolationGatewayRepo) GetPaymentRefundAggregatesBatch(_ context.Context, paymentIDs []uuid.UUID) (map[uuid.UUID]domain.PaymentRefundAggregate, error) {
+	out := make(map[uuid.UUID]domain.PaymentRefundAggregate, len(paymentIDs))
+	for _, id := range paymentIDs {
+		out[id] = domain.PaymentRefundAggregate{PaymentID: id}
+	}
+	return out, nil
+}
+
 type isolationPaymentStore struct {
 	payments []domain.Payment
 }
@@ -295,15 +307,16 @@ func TestSamePropertyTenantIsolation(t *testing.T) {
 	}
 
 	router := NewRouter(Deps{
-		JWTSecret:      jwtSecret,
-		PropertyStore:  propertyStore,
-		TenantStore:    tenantStore,
-		DueStore:       dueStore,
-		PaymentStore:   paymentStore,
-		AuthTenantRepo: tenantStore,
-		AuthUserRepo:   userStore,
-		Collector:      collector.New(nil, nil),
-		KYCSvc:         verifiedKYCSvc(),
+		JWTSecret:          jwtSecret,
+		PropertyStore:      propertyStore,
+		TenantStore:        tenantStore,
+		DueStore:           dueStore,
+		PaymentStore:       paymentStore,
+		GatewayPaymentRepo: &isolationGatewayRepo{},
+		AuthTenantRepo:     tenantStore,
+		AuthUserRepo:       userStore,
+		Collector:          collector.New(nil, nil),
+		KYCSvc:             verifiedKYCSvc(),
 	})
 
 	// 1. Tenant A calls GET /api/tenant/dues -> must only list Due A, never Due B.

@@ -200,6 +200,17 @@ func TestCacheControlHeaders(t *testing.T) {
 		t.Log("warning: no hashed assets in dist/assets; building frontend dist is required for full asset cache contract")
 	}
 
+	fontAsset := ""
+	_ = fs.WalkDir(distFS, "dist/fonts", func(name string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() && strings.HasSuffix(entry.Name(), ".woff2") && fontAsset == "" {
+			fontAsset = "/" + strings.TrimPrefix(name, "dist/")
+		}
+		return nil
+	})
+	if fontAsset == "" {
+		t.Fatal("expected at least one embedded .woff2 font under dist/fonts")
+	}
+
 	cases := []struct {
 		path            string
 		expectedCode    int
@@ -212,7 +223,7 @@ func TestCacheControlHeaders(t *testing.T) {
 		{"/terms/", http.StatusOK, "no-cache, must-revalidate"},
 		{"/terms", http.StatusOK, "no-cache, must-revalidate"},
 		{"/sw.js", http.StatusOK, "no-cache, must-revalidate"},
-		{"/fonts/ibm-plex-sans-21.woff2", http.StatusOK, "public, max-age=31536000, immutable"},
+		{fontAsset, http.StatusOK, "public, max-age=31536000, immutable"},
 		{"/dashboard/active", http.StatusOK, "no-cache, must-revalidate"}, // SPA route fallback
 	}
 	if asset != "" {
