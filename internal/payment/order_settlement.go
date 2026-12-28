@@ -1,6 +1,7 @@
 package payment
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -173,6 +174,31 @@ func nonEmptyStrPtr(s string) *string {
 	return &t
 }
 
+// ensureSettlementRawPayload guarantees SettleGatewayOrder and quarantineNonINR always pass
+// valid, non-empty, PostgreSQL-JSONB-safe JSON to unmatched receipt repositories even when
+// callers (polling, quarantine, checkout verify) pass nil or malformed provider bytes.
+func ensureSettlementRawPayload(rawPayload []byte, orderID, cfPaymentID string, amountPaise int64, currency string) []byte {
+	trimmed := bytes.TrimSpace(rawPayload)
+	if len(trimmed) == 0 {
+		curr := strings.ToUpper(strings.TrimSpace(currency))
+		if curr == "" {
+			curr = "UNKNOWN"
+		}
+		fallback, err := json.Marshal(map[string]any{
+			"source":        "settlement_fallback",
+			"order_id":      orderID,
+			"cf_payment_id": cfPaymentID,
+			"amount_paise":  amountPaise,
+			"currency":      curr,
+		})
+		if err != nil {
+			return []byte("{}")
+		}
+		return fallback
+	}
+	return postgres.NormalizeUnmatchedRawPayload(trimmed)
+}
+
 // SettleGatewayOrder executes canonical, idempotent settlement for a gateway payment.
 // It enforces top-down hierarchical locking (tenants -> dues -> payment_intents),
 // natural key deduplication on cf_payment_id, snapshot-based multi-due allocation,
@@ -187,6 +213,7 @@ func (s *OrderSettlementService) quarantineNonINR(
 	reason string,
 	rawPayload []byte,
 ) (SettlementOutcome, error) {
+	rawPayload = ensureSettlementRawPayload(rawPayload, orderID, cfPaymentID, amountPaise, storeCurr)
 	var intentIDPtr *uuid.UUID
 	if intent != nil && intent.ID != uuid.Nil {
 		intentIDPtr = &intent.ID
@@ -236,6 +263,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 	intent *domain.PaymentIntent,
 	rawPayload []byte,
 ) (SettlementOutcome, error) {
+	rawPayload = ensureSettlementRawPayload(rawPayload, orderID, cfPaymentID, amountPaise, paymentCurrency)
 	bankRef := txnID
 	if strings.TrimSpace(cfPaymentID) == "" {
 		return "", errors.New("settle payment failed: cf_payment_id cannot be blank")
@@ -735,6 +763,7 @@ func (s *OrderSettlementService) handlePostRollbackCollision(
 	evtID uuid.UUID,
 	hasEvtID bool,
 ) (SettlementOutcome, error) {
+	rawPayload = ensureSettlementRawPayload(rawPayload, orderID, cfPaymentID, amountPaise, "INR")
 	var intentIDPtr *uuid.UUID
 	if intent != nil && intent.ID != uuid.Nil {
 		intentIDPtr = &intent.ID

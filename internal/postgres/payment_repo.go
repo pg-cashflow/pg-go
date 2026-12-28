@@ -1,4 +1,4 @@
-﻿package postgres
+package postgres
 
 import (
 	"bytes"
@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -512,6 +514,133 @@ func (r *PaymentRepo) RecordUnmatchedReceipt(ctx context.Context, orderID, payme
 	return r.RecordUnmatchedReceiptWithCurrency(ctx, orderID, paymentID, intentID, amountPaise, "INR", failureReason, payload)
 }
 
+const maxMalformedRawPayloadBytes = 64 * 1024
+
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	var v uint16
+	for i := 0; i < 4; i++ {
+		c := b[i]
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= uint16(c - 'a' + 10)
+		case c >= 'A' && c <= 'F':
+			v |= uint16(c - 'A' + 10)
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+// IsValidPGJSONB reports whether data is valid UTF-8, valid JSON, and free of
+// PostgreSQL JSONB-disallowed NUL bytes/escapes (\x00, \u0000) and unpaired
+// UTF-16 surrogates (\uD800-\uDFFF). Escaped backslashes (e.g. \\u0000) are
+// handled accurately via string-state scanning.
+func IsValidPGJSONB(data []byte) bool {
+	if len(data) == 0 || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 || !json.Valid(data) {
+		return false
+	}
+	inString := false
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			inString = false
+			continue
+		}
+		if c != '\\' {
+			continue
+		}
+		// Inside a JSON string after a single unescaped backslash.
+		if i+1 >= len(data) {
+			return false
+		}
+		next := data[i+1]
+		if next != 'u' {
+			// Skip escaped char (including \\, \", \n, etc.) so \\u0000 is NOT treated as \u0000.
+			i++
+			continue
+		}
+		u1, ok := parseHex4(data[i+2:])
+		if !ok {
+			return false
+		}
+		if u1 == 0x0000 {
+			return false
+		}
+		i += 5 // advance to last hex digit of \uXXXX
+		if utf16.IsSurrogate(rune(u1)) {
+			// Must be a high surrogate immediately followed by a low surrogate \uDC00-\uDFFF.
+			if u1 < 0xD800 || u1 > 0xDBFF {
+				return false
+			}
+			if i+6 >= len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
+				return false
+			}
+			u2, ok2 := parseHex4(data[i+3:])
+			if !ok2 || u2 < 0xDC00 || u2 > 0xDFFF {
+				return false
+			}
+			i += 6 // consume the paired low surrogate \uYYYY
+		}
+	}
+	return true
+}
+
+// NormalizeUnmatchedRawPayload ensures any payload written to unmatched_gateway_receipts.raw_payload
+// (JSONB NOT NULL) is valid, non-empty, PostgreSQL-JSONB-safe JSON.
+//   - nil / empty / whitespace-only -> {}
+//   - valid PG JSONB (valid UTF-8, valid JSON, no \x00/\u0000 or unpaired surrogates) -> preserved verbatim (trimmed)
+//   - malformed / invalid UTF-8 / NUL / lone-surrogate payload -> wrapped into a bounded valid JSON object
+func NormalizeUnmatchedRawPayload(payload []byte) []byte {
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return []byte("{}")
+	}
+	if IsValidPGJSONB(trimmed) {
+		return trimmed
+	}
+
+	// Strip literal NUL bytes (Go's json.Marshal would otherwise re-encode \x00 as \u0000)
+	// and coerce invalid UTF-8 to U+FFFD. Literal backslash sequences like \u0000 are
+	// escaped as \\u0000 by json.Marshal, which is valid PostgreSQL JSONB.
+	sanitized := strings.ReplaceAll(string(trimmed), "\x00", "")
+	sanitized = strings.ToValidUTF8(sanitized, "\uFFFD")
+
+	truncated := false
+	if len(sanitized) > maxMalformedRawPayloadBytes {
+		sanitized = strings.ToValidUTF8(sanitized[:maxMalformedRawPayloadBytes], "")
+		truncated = true
+	}
+
+	wrapped := map[string]any{
+		"_malformed_raw_payload": sanitized,
+	}
+	if truncated {
+		wrapped["_truncated"] = true
+	}
+	out, err := json.Marshal(wrapped)
+	if err != nil {
+		return []byte("{}")
+	}
+	return out
+}
+
+func normalizeUnmatchedRawPayload(payload []byte) []byte {
+	return NormalizeUnmatchedRawPayload(payload)
+}
+
 // RecordUnmatchedReceiptWithCurrency persists an unmatched gateway capture along
 // with its actual reported currency (using "UNKNOWN" if blank rather than defaulting to INR).
 func (r *PaymentRepo) RecordUnmatchedReceiptWithCurrency(ctx context.Context, orderID, paymentID string, intentID *uuid.UUID, amountPaise int64, currency, failureReason string, payload []byte) error {
@@ -519,6 +648,7 @@ func (r *PaymentRepo) RecordUnmatchedReceiptWithCurrency(ctx context.Context, or
 	if curr == "" {
 		curr = "UNKNOWN"
 	}
+	safePayload := normalizeUnmatchedRawPayload(payload)
 	_, err := r.db.Exec(ctx, `
 		INSERT INTO unmatched_gateway_receipts (
 			provider, provider_order_id, provider_payment_id, cf_payment_id,
@@ -547,7 +677,7 @@ func (r *PaymentRepo) RecordUnmatchedReceiptWithCurrency(ctx context.Context, or
 			LIMIT 1
 		) linked ON true
 		ON CONFLICT (provider, provider_payment_id) DO NOTHING`,
-		orderID, paymentID, intentID, amountPaise, curr, failureReason, payload)
+		orderID, paymentID, intentID, amountPaise, curr, failureReason, safePayload)
 	return err
 }
 
