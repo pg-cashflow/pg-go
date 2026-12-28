@@ -850,6 +850,9 @@ func (r *GamificationRepo) GetInspectionByID(ctx context.Context, id uuid.UUID) 
 		}
 		insp.Items = append(insp.Items, it)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate inspection items: %w", err)
+	}
 	return &insp, nil
 }
 

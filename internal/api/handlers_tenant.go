@@ -399,7 +399,7 @@ func (h *Handlers) TenantPayments(c *gin.Context) {
 		}
 		summary, sErr := derivePaymentReceiptSummary(p, aggs[p.ID], corrs[p.ID], openExcs[p.ID], excAvailable)
 		if sErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": sErr.Error()})
+			respondErr(c, sErr)
 			return
 		}
 		item.ReceiptStatus = summary.ReceiptStatus
@@ -482,7 +482,7 @@ func (h *Handlers) TenantPaymentReceipt(c *gin.Context) {
 
 	summary, sErr := derivePaymentReceiptSummary(*p, aggs[p.ID], corrs[p.ID], openExcs[p.ID], excAvailable)
 	if sErr != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": sErr.Error()})
+		respondErr(c, sErr)
 		return
 	}
 

@@ -210,6 +210,9 @@ func (r *SettlementBalancerRepo) ListDailyBalances(ctx context.Context, property
 		_ = json.Unmarshal(metadataJSON, &bal.Metadata)
 		list = append(list, &bal)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate daily balances: %w", err)
+	}
 	return list, nil
 }
 

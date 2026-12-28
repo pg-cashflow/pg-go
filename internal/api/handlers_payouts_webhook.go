@@ -252,19 +252,59 @@ func (h *Handlers) CashfreePayoutWebhook(c *gin.Context) {
 		unmarshalErr = json.Unmarshal(env.Data, &data)
 	}
 
-	// Idempotency suppression: If Cashfree retries an already-processed payout event
-	// (e.g. at Attempt 3: +10m, Attempt 4: +30m), return 200 OK before the timestamp check
-	// to prevent Cashfree from disabling the webhook endpoint after 5 consecutive 401s.
-	auditStore := h.gatewayAuditStore()
-	if auditStore != nil && unmarshalErr == nil {
+	// Compute natural deduplication reference (covering transfers, LOW_BALANCE_ALERT, and BULK_TRANSFER_REJECTED).
+	dedupRef := ""
+	if unmarshalErr == nil {
 		if refID := payoutEventRef(data, uuid.Nil); refID != uuid.Nil.String() {
-			alreadyProcessed, err := auditStore.HasProcessedEvent(c.Request.Context(), "cashfree", evtType, refID, "")
-			if err == nil && alreadyProcessed {
-				slog.Info("cashfree payout webhook duplicate delivery suppressed by transfer_id", "transfer_id", refID, "event", evtType)
-				c.Status(http.StatusOK)
-				return
+			dedupRef = refID
+		} else if evtType == "LOW_BALANCE_ALERT" {
+			dedupRef = webhookPayloadSHA256(raw)
+		} else if evtType == "BULK_TRANSFER_REJECTED" {
+			if bRef := strings.TrimSpace(data.BatchTransferID); bRef != "" {
+				dedupRef = bRef
+			} else if cfRef := strings.TrimSpace(data.CFBatchTransferID); cfRef != "" {
+				dedupRef = cfRef
 			}
 		}
+	}
+
+	// Idempotency suppression: Check HasProcessedEvent FIRST so already-processed retries
+	// always return 200 OK (CONTRACT.md) even if JSON formatting differs or timestamp drifted.
+	auditStore := h.gatewayAuditStore()
+	if auditStore != nil && dedupRef != "" {
+		alreadyProcessed, err := auditStore.HasProcessedEvent(c.Request.Context(), "cashfree", evtType, dedupRef, "")
+		if err == nil && alreadyProcessed {
+			slog.Info("cashfree payout webhook duplicate delivery suppressed", "ref_id", dedupRef, "event", evtType)
+			c.Status(http.StatusOK)
+			return
+		}
+	}
+
+	// Atomic idempotency claim (when WebhookIdempotency is configured) prevents
+	// concurrent duplicate deliveries from racing past HasProcessedEvent.
+	// Natural keys include status/confirmation state so V2 SENT_TO_BENEFICIARY -> confirmed
+	// progressions do not collide with 409 Conflict.
+	payoutClaimKey := strings.TrimSpace(c.GetHeader("x-idempotency-header"))
+	if payoutClaimKey == "" {
+		payoutClaimKey = strings.TrimSpace(c.GetHeader("x-idempotency-key"))
+	}
+	if payoutClaimKey == "" && dedupRef != "" {
+		if evtType == "LOW_BALANCE_ALERT" {
+			payoutClaimKey = "payout:LOW_BALANCE_ALERT:" + dedupRef
+		} else {
+			statusPart := strings.ToUpper(strings.TrimSpace(data.Status))
+			statusCodePart := strings.ToUpper(strings.TrimSpace(data.StatusCode))
+			ackPart := "nil"
+			if data.Acknowledged != nil {
+				ackPart = fmt.Sprintf("%d", *data.Acknowledged)
+			}
+			payoutClaimKey = "payout:" + evtType + ":" + dedupRef + ":" + statusPart + ":" + statusCodePart + ":" + ackPart
+		}
+	}
+	if cleanup, handled := h.claimWebhookIdempotency(c, "cashfree_payout", payoutClaimKey, raw); handled {
+		return
+	} else if cleanup != nil {
+		defer cleanup()
 	}
 
 	tolerance := h.WebhookToleranceSec
@@ -404,6 +444,11 @@ func (h *Handlers) CashfreePayoutWebhook(c *gin.Context) {
 				slog.Error("failed to persist payout low-balance alert", "err", err)
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed recording payout low-balance alert"})
 				return
+			}
+		}
+		if dedupRef != "" {
+			if _, rErr := audit.RecordProcessedEvent(ctx, "cashfree", evtType, dedupRef, ""); rErr != nil {
+				slog.Warn("failed to record processed LOW_BALANCE_ALERT webhook event", "err", rErr)
 			}
 		}
 		updateWebhookAuditStatus(ctx, audit, evtRecord, "processed", nil)

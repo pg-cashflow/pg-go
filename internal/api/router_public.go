@@ -1,10 +1,14 @@
 package api
 
 import (
+	"context"
+	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/singleflight"
 )
 
 // WorkerStatus captures the last-known health of a background worker.
@@ -31,6 +35,24 @@ func registerPublicRoutes(r *gin.Engine, d Deps, h *Handlers, healthHandler gin.
 }
 
 func healthHandler(d Deps) gin.HandlerFunc {
+	const dbPingCacheTTL = 2 * time.Second
+	var (
+		mu         sync.Mutex
+		lastPingAt time.Time
+		lastErr    error
+		sf         singleflight.Group
+	)
+	pingFn := d.DBPinger
+	if pingFn == nil {
+		pool := d.AppPool
+		if pool == nil {
+			pool = d.Pool
+		}
+		if pool != nil {
+			pingFn = pool.Ping
+		}
+	}
+
 	return func(c *gin.Context) {
 		if (d.AppEnv == "production" || d.AppEnv == "staging") && (d.AuthAudit == nil || d.AuthAuditOutbox == nil || d.AuthAuditReadiness == nil) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{
@@ -45,6 +67,34 @@ func healthHandler(d Deps) gin.HandlerFunc {
 				"checks": gin.H{"auth_audit": "unavailable"},
 			})
 			return
+		}
+		if pingFn != nil {
+			mu.Lock()
+			fresh := !lastPingAt.IsZero() && time.Since(lastPingAt) < dbPingCacheTTL
+			err := lastErr
+			mu.Unlock()
+
+			if !fresh {
+				_, sfErr, _ := sf.Do("db_ping", func() (any, error) {
+					pingCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					pErr := pingFn(pingCtx)
+					mu.Lock()
+					lastPingAt = time.Now()
+					lastErr = pErr
+					mu.Unlock()
+					return nil, pErr
+				})
+				err = sfErr
+			}
+			if err != nil {
+				slog.Error("healthcheck database ping failed", "request_id", RequestIDFromContext(c.Request.Context()), "err", err)
+				c.JSON(http.StatusServiceUnavailable, gin.H{
+					"status": "degraded",
+					"checks": gin.H{"database": "unavailable"},
+				})
+				return
+			}
 		}
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	}

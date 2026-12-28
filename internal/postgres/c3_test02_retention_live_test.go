@@ -30,8 +30,11 @@ func TestLiveKYCInboxRepo_C3TEST02_RetentionAndSkipLocked(t *testing.T) {
 	}
 	workerURL := strings.TrimSpace(os.Getenv("TEST_WORKER_DATABASE_URL"))
 	if workerURL == "" {
+		workerURL = strings.TrimSpace(os.Getenv("TEST_DATABASE_WORKER_URL"))
+	}
+	if workerURL == "" {
 		if os.Getenv("REQUIRE_DB") == "1" {
-			t.Fatalf("REQUIRE_DB=1 but TEST_WORKER_DATABASE_URL is missing or empty")
+			t.Fatalf("REQUIRE_DB=1 but TEST_WORKER_DATABASE_URL / TEST_DATABASE_WORKER_URL is missing or empty")
 		}
 		t.Skip("TEST_WORKER_DATABASE_URL not set, skipping live pgapp_worker retention test")
 	}

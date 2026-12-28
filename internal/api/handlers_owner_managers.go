@@ -16,6 +16,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/apierr"
 	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
 
 var delegableCapabilities = []string{
@@ -139,29 +140,22 @@ func (h *Handlers) OwnerCreateManager(c *gin.Context) {
 			return
 		}
 		if reqPID != pid {
-			authorized := false
-			if h.PropertyStore != nil {
-				if prop, err := h.PropertyStore.GetByID(c.Request.Context(), reqPID); err == nil && prop != nil {
-					claims, _ := auth.ClaimsFromContext(c)
-					var userPhone, userEmail string
-					if h.UserStore != nil {
-						if u, _ := h.UserStore.GetByID(c.Request.Context(), claims.UserID); u != nil {
-							userPhone = u.Phone
-							userEmail = u.Email
-						}
-					}
-					if userPhone != "" && prop.OwnerPhone == userPhone {
-						authorized = true
-					} else if userEmail != "" && strings.EqualFold(prop.OwnerEmail, userEmail) {
-						authorized = true
-					}
-				}
+			claims, ok := auth.ClaimsFromContext(c)
+			if !ok || h.PropertyStore == nil {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "not authorized for this property"})
+				return
+			}
+			authorized, err := checkPropertyOwner(c.Request.Context(), h.PropertyStore, reqPID, claims.UserID)
+			if err != nil {
+				respondPropertyScopeUnavailable(c)
+				return
 			}
 			if !authorized {
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "not authorized for this property"})
 				return
 			}
 			pid = reqPID
+			c.Request = c.Request.WithContext(requestscope.WithPropertyID(c.Request.Context(), pid))
 		}
 	}
 
@@ -241,6 +235,14 @@ func (h *Handlers) OwnerCreateManager(c *gin.Context) {
 			return
 		}
 		defer tx.Rollback(ctx)
+
+		// Bind PostgreSQL transaction-local RLS scope to the verified property ID
+		// so FORCE ROW LEVEL SECURITY on manager_capabilities and security_events_outbox
+		// always sees the target property when body.PropertyID switched scope.
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.current_property_id', $1, true)`, pid.String()); err != nil {
+			respondErr(c, err)
+			return
+		}
 
 		var newID uuid.UUID
 		var createdAt time.Time
@@ -411,6 +413,14 @@ func (h *Handlers) OwnerPutManagerCapabilities(c *gin.Context) {
 			return
 		}
 		defer tx.Rollback(ctx)
+
+		// Bind PostgreSQL transaction-local RLS scope to the verified property ID
+		// so FORCE ROW LEVEL SECURITY on manager_capabilities and security_events_outbox
+		// always sees the target property when body.PropertyID switched scope.
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.current_property_id', $1, true)`, pid.String()); err != nil {
+			respondErr(c, err)
+			return
+		}
 
 		// Level-1 Lock on manager user row
 		var userRole string
@@ -599,6 +609,14 @@ func (h *Handlers) OwnerReactivateManager(c *gin.Context) {
 		}
 		defer tx.Rollback(ctx)
 
+		// Bind PostgreSQL transaction-local RLS scope to the verified property ID
+		// so FORCE ROW LEVEL SECURITY on manager_capabilities and security_events_outbox
+		// always sees the target property when body.PropertyID switched scope.
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.current_property_id', $1, true)`, pid.String()); err != nil {
+			respondErr(c, err)
+			return
+		}
+
 		var role string
 		var propID *uuid.UUID
 		err = tx.QueryRow(ctx, `
@@ -692,6 +710,14 @@ func (h *Handlers) OwnerResetManagerCredentials(c *gin.Context) {
 			return
 		}
 		defer tx.Rollback(ctx)
+
+		// Bind PostgreSQL transaction-local RLS scope to the verified property ID
+		// so FORCE ROW LEVEL SECURITY on manager_capabilities and security_events_outbox
+		// always sees the target property when body.PropertyID switched scope.
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.current_property_id', $1, true)`, pid.String()); err != nil {
+			respondErr(c, err)
+			return
+		}
 
 		var role string
 		var propID *uuid.UUID
@@ -787,6 +813,11 @@ func (h *Handlers) deactivateManager(c *gin.Context, pid, managerID uuid.UUID) b
 			return false
 		}
 		defer tx.Rollback(ctx)
+
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.current_property_id', $1, true)`, pid.String()); err != nil {
+			respondErr(c, err)
+			return false
+		}
 
 		var role string
 		var propID *uuid.UUID
@@ -1153,6 +1184,14 @@ func (h *Handlers) OwnerRepairManager(c *gin.Context) {
 			return
 		}
 		defer tx.Rollback(ctx)
+
+		// Bind PostgreSQL transaction-local RLS scope to the verified property ID
+		// so FORCE ROW LEVEL SECURITY on manager_capabilities and security_events_outbox
+		// always sees the target property when body.PropertyID switched scope.
+		if _, err := tx.Exec(ctx, `SELECT set_config('app.current_property_id', $1, true)`, pid.String()); err != nil {
+			respondErr(c, err)
+			return
+		}
 
 		// Level-1 Lock
 		var role string

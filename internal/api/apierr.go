@@ -1,12 +1,20 @@
 package api
 
 import (
+	"context"
+	"database/sql"
 	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"strings"
+	"syscall"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pg-cashflow/pg-go/internal/apierr"
 	"github.com/pg-cashflow/pg-go/internal/collector"
 	"github.com/pg-cashflow/pg-go/internal/domain"
@@ -160,15 +168,56 @@ func respondErr(c *gin.Context, err error) {
 		apierr.RespondClientErr(c, ce.HTTPStatus, ce.Message, ce.Code)
 		return
 	}
-	slog.Error("unhandled internal error", "path", c.FullPath(), "method", c.Request.Method, "err", err)
+	slog.Error("unhandled internal error", "request_id", RequestIDFromContext(c.Request.Context()), "path", c.FullPath(), "method", c.Request.Method, "err", err)
 	c.JSON(http.StatusInternalServerError, apierr.ErrorEnvelope{Error: "internal error"})
 }
 
-// gamificationClientErr wraps a gamification service error as a ClientError.
-// Gamification errors are inline errors.New() strings (not package-level vars)
-// so errors.Is() cannot match them. They are authored as user-facing constraint
-// messages and are safe to expose directly.
-func gamificationClientErr(status int, err error) *ClientError {
+// isInternalInfraError detects database, network, and context errors that must
+// never be exposed verbatim in 4xx client responses.
+func isInternalInfraError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, sql.ErrConnDone) ||
+		errors.Is(err, pgx.ErrTxClosed) ||
+		errors.Is(err, pgx.ErrTxCommitRollback) ||
+		errors.Is(err, pgx.ErrNoRows) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLSTATE") ||
+		strings.Contains(msg, "failed to connect") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "closed pool") ||
+		strings.Contains(msg, "failed to acquire") ||
+		strings.Contains(msg, "marshal ") ||
+		strings.Contains(msg, "enqueue ") ||
+		strings.Contains(msg, "update departure")
+}
+
+// gamificationClientErr wraps a user-facing gamification constraint error as a
+// ClientError while allowing database/infrastructure errors to flow through
+// respondErr as HTTP 500 without leaking internal details.
+func gamificationClientErr(status int, err error) error {
+	if isInternalInfraError(err) {
+		return err
+	}
 	return &ClientError{HTTPStatus: status, Message: err.Error()}
 }
 

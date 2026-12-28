@@ -254,6 +254,13 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 			continue
 		}
 
+		if isNoTransactionMigration(string(body)) {
+			if err := applyNoTransactionMigration(ctx, pool, conn, migrationLockID, name, string(body), checksum, lfChecksum); err != nil {
+				return err
+			}
+			continue
+		}
+
 		tx, err := conn.Begin(ctx)
 		if err != nil {
 			return err
@@ -415,4 +422,100 @@ func stripGrandfatheredTopLevelTx(name, sql string) string {
 	}
 	lineTxRe := regexp.MustCompile(`(?im)^\s*(BEGIN|COMMIT)\s*;\s*$`)
 	return lineTxRe.ReplaceAllString(sql, "")
+}
+
+// isNoTransactionMigration reports whether the leading comment header of a
+// migration file opts out of Migrate()'s outer transaction wrapper (required by
+// PostgreSQL for DDL such as CREATE INDEX CONCURRENTLY).
+func isNoTransactionMigration(sql string) bool {
+	for _, line := range strings.Split(sql, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "--") {
+			return false
+		}
+		comment := strings.TrimSpace(strings.TrimPrefix(trimmed, "--"))
+		if strings.EqualFold(comment, "migrate:no-transaction") {
+			return true
+		}
+	}
+	return false
+}
+
+// validateSingleStatementNoTxMigration rejects multi-statement SQL in
+// -- migrate:no-transaction files because PostgreSQL wraps multi-statement
+// Simple Query strings in an implicit transaction block, breaking DDL such as
+// CREATE INDEX CONCURRENTLY (SQLSTATE 25001).
+func validateSingleStatementNoTxMigration(name, sql string) error {
+	topLevel := stripSQLNonTopLevel(sql)
+	parts := strings.Split(topLevel, ";")
+	nonEmpty := 0
+	for _, p := range parts {
+		if strings.TrimSpace(p) != "" {
+			nonEmpty++
+		}
+	}
+	if nonEmpty > 1 {
+		return fmt.Errorf("migration %s uses -- migrate:no-transaction but contains %d SQL statements; split into one statement per non-transactional migration file", name, nonEmpty)
+	}
+	return nil
+}
+
+// applyNoTransactionMigration executes an opt-in non-transactional migration
+// (e.g. CREATE INDEX CONCURRENTLY) under a session-level advisory lock.
+// Fails closed on pooled connections (PgBouncer / Neon -pooler.) where session
+// advisory locks are unsafe under transaction pooling.
+func applyNoTransactionMigration(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool.Conn, migrationLockID int64, name, body, checksum, lfChecksum string) error {
+	if pool != nil && (isPooledConnConfig(pool.Config()) || (pool.Config() != nil && pool.Config().ConnConfig != nil && pool.Config().ConnConfig.DefaultQueryExecMode == pgx.QueryExecModeSimpleProtocol)) {
+		return fmt.Errorf("migration %s uses -- migrate:no-transaction which requires a direct (unpooled) PostgreSQL connection; run with DATABASE_URL_UNPOOLED / DIRECT_URL instead of a pooled PgBouncer/Neon endpoint", name)
+	}
+	if err := validateSingleStatementNoTxMigration(name, body); err != nil {
+		return err
+	}
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrationLockID); err != nil {
+		return fmt.Errorf("acquire migration session advisory lock for %s: %w", name, err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, migrationLockID); err != nil {
+			// Discard the connection so a still-locked session is never returned to the pool.
+			_ = conn.Conn().Close(unlockCtx)
+		}
+	}()
+
+	var appliedChecksum *string
+	err := conn.QueryRow(ctx, `SELECT checksum FROM schema_migrations WHERE version=$1`, name).Scan(&appliedChecksum)
+	switch {
+	case err == nil:
+		if appliedChecksum == nil {
+			if _, err := conn.Exec(ctx, `UPDATE schema_migrations SET checksum=$2 WHERE version=$1 AND checksum IS NULL`, name, lfChecksum); err != nil {
+				return fmt.Errorf("record checksum for %s: %w", name, err)
+			}
+			return nil
+		}
+		if *appliedChecksum != checksum && *appliedChecksum != lfChecksum {
+			return fmt.Errorf("migration %s was modified after it was applied (applied checksum %s, file checksum %s): never edit an applied migration, add a new one", name, *appliedChecksum, checksum)
+		}
+		return nil
+	case errors.Is(err, pgx.ErrNoRows):
+		// Not applied yet: fall through.
+	default:
+		return err
+	}
+
+	if err := validateMigrationTransactionBoundaries(name, body); err != nil {
+		return err
+	}
+	if _, err := conn.Exec(ctx, body); err != nil {
+		return fmt.Errorf("apply %s: %w", name, err)
+	}
+	recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancelRecord()
+	if _, err := conn.Exec(recordCtx, `INSERT INTO schema_migrations(version, checksum) VALUES($1, $2)`, name, checksum); err != nil {
+		return err
+	}
+	return nil
 }

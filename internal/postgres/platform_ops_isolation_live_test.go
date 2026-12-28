@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
 
 // TestLivePostgres_PlatformOpsRoleIsolation_Gate21 verifies the Gate 2.1
@@ -164,7 +165,13 @@ func TestLivePostgres_PlatformOpsRoleIsolation_Gate21(t *testing.T) {
 	t.Run("DedicatedPlatformOpsLoginPool_PositivePathAndReset", func(t *testing.T) {
 		rawDSN := os.Getenv("TEST_DATABASE_URL")
 		if rawDSN == "" {
+			if os.Getenv("REQUIRE_DB") == "1" {
+				t.Fatal("REQUIRE_DB=1 but TEST_DATABASE_URL is not set")
+			}
 			t.Skip("TEST_DATABASE_URL not set")
+		}
+		if err := testutil.ValidateTestURL(rawDSN); err != nil {
+			t.Fatalf("TEST_DATABASE_URL rejected by live test safety guard: %v", err)
 		}
 		parsed, err := url.Parse(rawDSN)
 		if err != nil {

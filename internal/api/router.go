@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -79,6 +80,7 @@ type Deps struct {
 	WebhookAPIVersion               string
 	Pool                            *pgxpool.Pool
 	AppPool                         *pgxpool.Pool
+	DBPinger                        func(context.Context) error
 	DBCluster                       *postgres.DBCluster
 	RefundTxRunner                  RefundTxRunner
 	RefundApprovalRepo              RefundApprovalStore

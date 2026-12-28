@@ -18,6 +18,25 @@ import (
 // to prevent credentials appearing in server logs or downstream log aggregators. (ADR-2, M3)
 var redactingLogFormatter = func(p gin.LogFormatterParams) string {
 	path := redactLogPath(p.Path)
+	reqID := ""
+	if p.Request != nil {
+		reqID = RequestIDFromContext(p.Request.Context())
+	}
+	if reqID == "" && p.Keys != nil {
+		if v, ok := p.Keys[string(requestIDCtxKey)].(string); ok {
+			reqID = v
+		}
+	}
+	if reqID != "" {
+		return fmt.Sprintf("[GIN] %s | %3d | %13v | %-7s %s | req_id=%s\n",
+			p.TimeStamp.Format("2006/01/02 - 15:04:05"),
+			p.StatusCode,
+			p.Latency,
+			p.Method,
+			path,
+			reqID,
+		)
+	}
 	return fmt.Sprintf("[GIN] %s | %3d | %13v | %-7s %s\n",
 		p.TimeStamp.Format("2006/01/02 - 15:04:05"),
 		p.StatusCode,

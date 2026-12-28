@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -173,12 +174,18 @@ func TestLiveMFA_RLSElevation_And_ConcurrentReplayProtection(t *testing.T) {
 
 func openLiveMaintPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
-	explicit := os.Getenv("TEST_MAINT_DATABASE_URL")
+	explicit := strings.TrimSpace(os.Getenv("TEST_MAINT_DATABASE_URL"))
+	if explicit == "" {
+		explicit = strings.TrimSpace(os.Getenv("TEST_DATABASE_MAINT_URL"))
+	}
 	if explicit == "" {
 		if os.Getenv("REQUIRE_DB") == "1" {
-			t.Fatalf("REQUIRE_DB=1 but TEST_MAINT_DATABASE_URL is missing or empty")
+			t.Fatalf("REQUIRE_DB=1 but TEST_MAINT_DATABASE_URL / TEST_DATABASE_MAINT_URL is missing or empty")
 		}
 		t.Skip("TEST_MAINT_DATABASE_URL not set, skipping live pgapp_maint test")
+	}
+	if err := testutil.ValidateTestURL(explicit); err != nil {
+		t.Fatalf("TEST_MAINT_DATABASE_URL rejected by live test safety guard: %v", err)
 	}
 	p, err := NewPool(ctx, explicit)
 	if err != nil {

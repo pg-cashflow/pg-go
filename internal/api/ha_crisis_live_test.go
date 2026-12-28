@@ -20,6 +20,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/config"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
+	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
 
 type haElevatedUserStore struct {
@@ -33,7 +34,13 @@ func (s *haElevatedUserStore) IsFamilyMFAElevated(ctx context.Context, _ uuid.UU
 func TestHACrisis_CrossReplicaRevocationAndDBOutageFailClosed(t *testing.T) {
 	dbURL := os.Getenv("TEST_DATABASE_URL")
 	if dbURL == "" {
+		if os.Getenv("REQUIRE_DB") == "1" {
+			t.Fatal("REQUIRE_DB=1 but TEST_DATABASE_URL is not set")
+		}
 		t.Skip("TEST_DATABASE_URL not set")
+	}
+	if err := testutil.ValidateTestURL(dbURL); err != nil {
+		t.Fatalf("TEST_DATABASE_URL rejected by live test safety guard: %v", err)
 	}
 
 	// 1. Confirm startup config guard rejects multi-replica + local cache.

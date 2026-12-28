@@ -19,10 +19,10 @@ If you were dispatched as a subagent (your first message is a bounded task assig
 
 Before writing code, check which signal fired, in order (earlier wins):
 
-1. Something is broken or behaves unexpectedly → `diagnosing-bugs`
-2. Feasibility question, no build intended yet → investigate directly and report a recommendation (no roundtable, no spec)
-3. Small, well-defined request (≤3 independent tasks, ≤2 files each) → `crossroad-stack` + `test-driven-development`
-4. Large or ambiguous request → `roundtable` → `specifying-and-implementing` → `test-driven-development`
+1. Something is broken or behaves unexpectedly → `diagnosing-bugs` (with `backend-engineering-discipline/references/debugging-discipline.md` for incident-vs-bug triage & bias killers)
+2. Feasibility question, no build intended yet → investigate directly and report a recommendation (no roundtable, no spec); consult `backend-engineering-discipline/references/boring-by-default.md` when evaluating new tech
+3. Small, well-defined request (≤3 independent tasks, ≤2 files each) → `crossroad-stack` + `backend-engineering-discipline` (load relevant reference(s), e.g., `think-before-coding`, `auth-and-authorization`, `security-discipline`, `query-discipline`, `migration-safety`, `idempotency-and-side-effects`, `error-handling-as-design`) + `test-driven-development`
+4. Large or ambiguous request → `roundtable` → `specifying-and-implementing` (incorporating `backend-engineering-discipline` gates) → `test-driven-development`
 5. Work looks done, about to commit/merge → `verification-before-completion` → `requesting-code-review` (with `dylan-dog` Hunting mode)
 
 ## Project Artifacts

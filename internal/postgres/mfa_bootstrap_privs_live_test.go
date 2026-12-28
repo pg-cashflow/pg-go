@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
 
 type expectedMFAPriv struct {
@@ -43,10 +44,16 @@ func TestLiveC2DB01_MFABootstrapStateRuntimePrivileges(t *testing.T) {
 		dbURL = os.Getenv("TEST_MAINT_DATABASE_URL")
 	}
 	if dbURL == "" {
+		dbURL = os.Getenv("TEST_DATABASE_MAINT_URL")
+	}
+	if dbURL == "" {
 		if os.Getenv("REQUIRE_DB") == "1" {
-			t.Fatal("REQUIRE_DB=1 but TEST_DATABASE_URL/TEST_MAINT_DATABASE_URL is not set")
+			t.Fatal("REQUIRE_DB=1 but TEST_DATABASE_URL/TEST_MAINT_DATABASE_URL/TEST_DATABASE_MAINT_URL is not set")
 		}
 		t.Skip("TEST_DATABASE_URL not set")
+	}
+	if err := testutil.ValidateTestURL(dbURL); err != nil {
+		t.Fatalf("TEST_DATABASE_URL rejected by live test safety guard: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

@@ -201,7 +201,9 @@ func (h *Handlers) CashfreeSettlementWebhook(c *gin.Context) {
 		return
 	}
 
-	// 3. Attempt to parse verified payload for idempotency suppression
+	// 3. Attempt to parse verified payload for natural-key + atomic idempotency suppression.
+	// Check HasProcessedEvent BEFORE claimWebhookIdempotency so already-settled retries always
+	// return 200 OK even if Cashfree re-serializes JSON whitespace/key order.
 	parsed, parseErr := cashfree.ParseSettlementWebhook(raw)
 	if parseErr == nil && h.GatewayPaymentRepo != nil && strings.TrimSpace(parsed.CFSettlementID) != "" {
 		alreadyProcessed, pErr := h.GatewayPaymentRepo.HasProcessedEvent(
@@ -216,6 +218,18 @@ func (h *Handlers) CashfreeSettlementWebhook(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"status": "received"})
 			return
 		}
+	}
+	settlementClaimKey := strings.TrimSpace(c.GetHeader("x-idempotency-header"))
+	if settlementClaimKey == "" {
+		settlementClaimKey = strings.TrimSpace(c.GetHeader("x-idempotency-key"))
+	}
+	if settlementClaimKey == "" && parseErr == nil && strings.TrimSpace(parsed.CFSettlementID) != "" {
+		settlementClaimKey = "settlement:" + strings.TrimSpace(parsed.CFSettlementID) + ":" + strings.TrimSpace(parsed.Status)
+	}
+	if cleanup, handled := h.claimWebhookIdempotency(c, "cashfree_settlement", settlementClaimKey, raw); handled {
+		return
+	} else if cleanup != nil {
+		defer cleanup()
 	}
 
 	// 4. Timestamp drift / replay check

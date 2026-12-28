@@ -790,6 +790,10 @@ func (r *PayoutRepo) createBatchFromUnbatchedItemsTx(
 		}
 		items = append(items, *it)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, fmt.Errorf("iterate pending payout items: %w", err)
+	}
 	rows.Close()
 
 	if len(items) == 0 {
@@ -2210,6 +2214,10 @@ func (r *PayoutRepo) settleDepartureTx(
 		}
 		lockedDues = append(lockedDues, d)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("iterate locked dues: %w", err)
+	}
 	rows.Close()
 
 	// Step 10: Lock departure
@@ -2252,6 +2260,10 @@ func (r *PayoutRepo) settleDepartureTx(
 		if d.Status != domain.DeductionWaived {
 			totalDeductions += d.AmountPaise
 		}
+	}
+	if err := dedRows.Err(); err != nil {
+		dedRows.Close()
+		return nil, fmt.Errorf("iterate departure deductions: %w", err)
 	}
 	dedRows.Close()
 

@@ -338,11 +338,20 @@ func NewCluster(ctx context.Context, ccfg ClusterConfig) (*DBCluster, error) {
 // specified in DATABASE_REPLICA_URLS or REPLICA_DATABASE_URLS environment variables.
 // Connection pool options, timeouts, keep-alives, and PgBouncer modes are derived from environment variables.
 func NewClusterFromEnv(ctx context.Context, primaryURL string) (*DBCluster, error) {
+	ccfg, err := clusterConfigFromEnv(primaryURL)
+	if err != nil {
+		return nil, err
+	}
+
+	return NewCluster(ctx, ccfg)
+}
+
+func clusterConfigFromEnv(primaryURL string) (ClusterConfig, error) {
 	if primaryURL == "" {
 		primaryURL = os.Getenv("DATABASE_URL")
 	}
 	if primaryURL == "" {
-		return nil, fmt.Errorf("primary database url is required (DATABASE_URL unset)")
+		return ClusterConfig{}, fmt.Errorf("primary database url is required (DATABASE_URL unset)")
 	}
 
 	opt := defaultPoolOptions("pg-go-primary")
@@ -368,21 +377,22 @@ func NewClusterFromEnv(ctx context.Context, primaryURL string) (*DBCluster, erro
 		}
 	}
 
-	ccfg := ClusterConfig{
-		PrimaryURL:         primaryURL,
-		ReplicaURLs:        replicas,
-		MaxConns:           opt.MaxConns,
-		MinConns:           opt.MinConns,
-		MaxConnLifetime:    opt.MaxConnLifetime,
-		MaxConnIdleTime:    opt.MaxConnIdleTime,
-		HealthCheckPeriod:  opt.HealthCheckPeriod,
-		ConnectTimeout:     opt.ConnectTimeout,
-		TCPKeepAlive:       opt.TCPKeepAlive,
-		PgBouncer:          opt.PgBouncer,
-		SlowQueryThreshold: slowQueryThreshold,
-	}
-
-	return NewCluster(ctx, ccfg)
+	return ClusterConfig{
+		PrimaryURL:               primaryURL,
+		ReplicaURLs:              replicas,
+		MaxConns:                 opt.MaxConns,
+		MinConns:                 opt.MinConns,
+		MaxConnLifetime:          opt.MaxConnLifetime,
+		MaxConnIdleTime:          opt.MaxConnIdleTime,
+		HealthCheckPeriod:        opt.HealthCheckPeriod,
+		ConnectTimeout:           opt.ConnectTimeout,
+		TCPKeepAlive:             opt.TCPKeepAlive,
+		PgBouncer:                opt.PgBouncer,
+		StatementTimeout:         opt.StatementTimeout,
+		IdleInTransactionTimeout: opt.IdleInTransactionTimeout,
+		LockTimeout:              opt.LockTimeout,
+		SlowQueryThreshold:       slowQueryThreshold,
+	}, nil
 }
 
 // Primary returns the primary read/write connection pool.

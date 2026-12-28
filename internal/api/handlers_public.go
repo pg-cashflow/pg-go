@@ -410,7 +410,14 @@ func (h *Handlers) recordAuthAuditWithPolicy(c *gin.Context, ev postgres.AuthAud
 		ev.ClientIPFingerprint = postgres.AuthAuditFingerprint(h.AuthAuditHMAC, "client_ip", c.ClientIP())
 	}
 	if ev.RequestID == nil && c != nil {
-		if rid, err := uuid.Parse(strings.TrimSpace(c.GetHeader("X-Request-ID"))); err == nil {
+		reqIDStr := ""
+		if c.Request != nil {
+			reqIDStr = RequestIDFromContext(c.Request.Context())
+		}
+		if reqIDStr == "" {
+			reqIDStr = strings.TrimSpace(c.GetHeader("X-Request-ID"))
+		}
+		if rid, err := uuid.Parse(reqIDStr); err == nil {
 			ev.RequestID = &rid
 		}
 	}

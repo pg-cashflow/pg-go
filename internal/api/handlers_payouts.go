@@ -363,6 +363,10 @@ func (h *Handlers) OwnerDisburseDepartureCash(c *gin.Context) {
 			c.JSON(http.StatusForbidden, gin.H{"error": "forbidden"})
 			return
 		}
+		if isInternalInfraError(err) {
+			respondErr(c, err)
+			return
+		}
 		respondErr(c, clientErr(http.StatusBadRequest, err.Error()))
 		return
 	}

@@ -152,51 +152,10 @@ func (h *Handlers) CashfreeWebhook(c *gin.Context) {
 	if idempotencyHeader == "" {
 		idempotencyHeader = strings.TrimSpace(c.GetHeader("x-idempotency-key"))
 	}
-	if idempotencyHeader != "" && h.WebhookIdempotency != nil {
-		payloadHash := webhookPayloadSHA256(raw)
-		claim, err := h.WebhookIdempotency.Claim(c.Request.Context(), "cashfree", idempotencyHeader, payloadHash, webhookIdempotencyLease)
-		if err != nil {
-			slog.Error("cashfree webhook idempotency claim failed", "idempotency_key", idempotencyHeader, "err", err)
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "idempotency service unavailable"})
-			return
-		}
-		switch claim.State {
-		case postgres.WebhookClaimConflict:
-			slog.Warn("security.webhook.idempotency_payload_conflict",
-				"provider", "cashfree",
-				"idempotency_key", idempotencyHeader,
-				"stored_hash", claim.StoredHash,
-				"incoming_hash", claim.IncomingHash,
-			)
-			c.JSON(http.StatusConflict, gin.H{"error": "idempotency key payload conflict"})
-			return
-		case postgres.WebhookClaimCompleted:
-			status := claim.ResponseStatus
-			if status <= 0 {
-				status = http.StatusOK
-			}
-			slog.Info("cashfree payment webhook duplicate delivery suppressed by completed claim", "idempotency_header", idempotencyHeader, "status", status)
-			c.Status(status)
-			return
-		case postgres.WebhookClaimInFlight:
-			slog.Info("cashfree payment webhook duplicate delivery deferred (claim in flight)", "idempotency_header", idempotencyHeader)
-			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "webhook delivery in progress"})
-			return
-		case postgres.WebhookClaimAcquired:
-			fence := claim.FenceToken
-			defer func() {
-				status := c.Writer.Status()
-				if status >= 500 || status == 0 || status == http.StatusUnauthorized || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests {
-					if rErr := h.WebhookIdempotency.ReleaseFailed(c.Request.Context(), "cashfree", idempotencyHeader, fence, fmt.Sprintf("http_status_%d", status)); rErr != nil {
-						slog.Error("cashfree webhook idempotency release failed", "idempotency_key", idempotencyHeader, "fence", fence, "err", rErr)
-					}
-					return
-				}
-				if cErr := h.WebhookIdempotency.Complete(c.Request.Context(), "cashfree", idempotencyHeader, fence, status); cErr != nil {
-					slog.Error("cashfree webhook idempotency complete failed", "idempotency_key", idempotencyHeader, "fence", fence, "err", cErr)
-				}
-			}()
-		}
+	if cleanup, handled := h.claimWebhookIdempotency(c, "cashfree", idempotencyHeader, raw); handled {
+		return
+	} else if cleanup != nil {
+		defer cleanup()
 	}
 	if idempotencyHeader != "" && h.GatewayPaymentRepo != nil {
 		alreadyProcessed, err := h.GatewayPaymentRepo.HasProcessedEvent(c.Request.Context(), "cashfree", "WEBHOOK_IDEMPOTENCY", idempotencyHeader, "")
@@ -998,4 +957,67 @@ func (h *Handlers) handleDisputeWebhook(c *gin.Context, disp cashfree.DisputeWeb
 	// A dispute is a contested claim, not an authorized or confirmed refund.
 	// Never mutate the double-entry journal or reset dues to pending automatically.
 	c.Status(http.StatusOK)
+}
+
+// claimWebhookIdempotency atomically claims a webhook delivery key via
+// WebhookIdempotencyStore when configured. When handled is true, the HTTP
+// response has already been written and the caller must return immediately.
+// Otherwise, if cleanup != nil, the caller must defer cleanup().
+func (h *Handlers) claimWebhookIdempotency(c *gin.Context, provider, idempotencyKey string, raw []byte) (func(), bool) {
+	if idempotencyKey == "" || h.WebhookIdempotency == nil {
+		return nil, false
+	}
+	payloadHash := webhookPayloadSHA256(raw)
+	claim, err := h.WebhookIdempotency.Claim(c.Request.Context(), provider, idempotencyKey, payloadHash, webhookIdempotencyLease)
+	if err != nil {
+		slog.Error("webhook idempotency claim failed", "provider", provider, "idempotency_key", idempotencyKey, "err", err)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "idempotency service unavailable"})
+		return nil, true
+	}
+	switch claim.State {
+	case postgres.WebhookClaimConflict:
+		slog.Warn("security.webhook.idempotency_payload_conflict",
+			"provider", provider,
+			"idempotency_key", idempotencyKey,
+			"stored_hash", claim.StoredHash,
+			"incoming_hash", claim.IncomingHash,
+		)
+		c.JSON(http.StatusConflict, gin.H{"error": "idempotency key payload conflict"})
+		return nil, true
+	case postgres.WebhookClaimCompleted:
+		status := claim.ResponseStatus
+		if status <= 0 {
+			status = http.StatusOK
+		}
+		slog.Info("webhook duplicate delivery suppressed by completed claim", "provider", provider, "idempotency_key", idempotencyKey, "status", status)
+		c.Status(status)
+		return nil, true
+	case postgres.WebhookClaimInFlight:
+		slog.Info("webhook duplicate delivery deferred (claim in flight)", "provider", provider, "idempotency_key", idempotencyKey)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "webhook delivery in progress"})
+		return nil, true
+	case postgres.WebhookClaimAcquired:
+		fence := claim.FenceToken
+		return func() {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+			defer cancel()
+			if !c.Writer.Written() {
+				if rErr := h.WebhookIdempotency.ReleaseFailed(cleanupCtx, provider, idempotencyKey, fence, "unwritten_or_panic"); rErr != nil {
+					slog.Error("webhook idempotency release failed", "provider", provider, "idempotency_key", idempotencyKey, "fence", fence, "err", rErr)
+				}
+				return
+			}
+			status := c.Writer.Status()
+			if status >= 500 || status == 0 || status == http.StatusUnauthorized || status == http.StatusRequestTimeout || status == http.StatusTooManyRequests {
+				if rErr := h.WebhookIdempotency.ReleaseFailed(cleanupCtx, provider, idempotencyKey, fence, fmt.Sprintf("http_status_%d", status)); rErr != nil {
+					slog.Error("webhook idempotency release failed", "provider", provider, "idempotency_key", idempotencyKey, "fence", fence, "err", rErr)
+				}
+				return
+			}
+			if cErr := h.WebhookIdempotency.Complete(cleanupCtx, provider, idempotencyKey, fence, status); cErr != nil {
+				slog.Error("webhook idempotency complete failed", "provider", provider, "idempotency_key", idempotencyKey, "fence", fence, "err", cErr)
+			}
+		}, false
+	}
+	return nil, false
 }

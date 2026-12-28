@@ -177,11 +177,11 @@ func (h *Handlers) OwnerApplyUnappliedReceiptCredit(c *gin.Context) {
 	p, err := h.UnmatchedReceipts.ResolveUnmatchedReceiptAsCredit(c.Request.Context(), receiptID, uid, idempotencyKey, req.Notes)
 	if err != nil {
 		if errors.Is(err, postgres.ErrReceiptNotHeld) {
-			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			c.JSON(http.StatusConflict, gin.H{"error": "receipt is no longer held"})
 			return
 		}
 		if errors.Is(err, postgres.ErrReceiptCreditInvalid) {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid receipt credit request"})
 			return
 		}
 		slog.Error("failed to resolve unmatched receipt as credit", "receipt_id", receiptID, "err", err)

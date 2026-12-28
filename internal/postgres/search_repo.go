@@ -264,8 +264,9 @@ func (r *SearchRepo) SearchLexical(ctx context.Context, p search.Params, types [
 				continue
 			}
 			res, scanErr := eq.scan(rows)
+			rowsErr := rows.Err()
 			rows.Close()
-			if scanErr != nil {
+			if scanErr != nil || rowsErr != nil {
 				partial = true
 				continue
 			}
@@ -282,8 +283,9 @@ func (r *SearchRepo) SearchLexical(ctx context.Context, p search.Params, types [
 			continue
 		}
 		res, scanErr := eq.scan(rows)
+		rowsErr := rows.Err()
 		rows.Close()
-		if scanErr != nil {
+		if scanErr != nil || rowsErr != nil {
 			partial = true
 			continue
 		}
@@ -1312,5 +1314,12 @@ func (r *SearchRepo) searchDocumentsLexical(ctx context.Context, p search.Params
 		return nil, err
 	}
 	defer rows.Close()
-	return eq.scan(rows)
+	res, err := eq.scan(rows)
+	if err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate search documents: %w", err)
+	}
+	return res, nil
 }

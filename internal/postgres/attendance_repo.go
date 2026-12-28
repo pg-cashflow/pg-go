@@ -150,6 +150,9 @@ func (r *AttendanceRepo) ListStaffProfiles(ctx context.Context, propertyID uuid.
 		}
 		list = append(list, s)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate staff profiles: %w", err)
+	}
 
 	return list, nil
 }
@@ -351,6 +354,9 @@ func (r *AttendanceRepo) ListAttendanceForMonth(ctx context.Context, propertyID 
 		}
 		list = append(list, rec)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate attendance records: %w", err)
+	}
 
 	return list, nil
 }
@@ -395,6 +401,9 @@ func (r *AttendanceRepo) ListAttendanceForStaffMonth(ctx context.Context, proper
 			return nil, fmt.Errorf("scan staff attendance record: %w", err)
 		}
 		list = append(list, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate staff attendance records: %w", err)
 	}
 
 	return list, nil
@@ -600,6 +609,9 @@ func (r *AttendanceRepo) ListWageCalculationsForMonth(ctx context.Context, prope
 			return nil, fmt.Errorf("scan wage calculation: %w", err)
 		}
 		list = append(list, out)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate wage calculations: %w", err)
 	}
 
 	return list, nil

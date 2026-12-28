@@ -328,6 +328,9 @@ func (r *SettlementRepo) ListSettlements(ctx context.Context, propertyID *uuid.U
 		}
 		list = append(list, s)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("iterate settlement items: %w", err)
+	}
 	return list, total, nil
 }
 
