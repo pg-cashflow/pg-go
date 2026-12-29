@@ -14,14 +14,19 @@ import (
 )
 
 type PaymentIntentRepo struct {
-	db     DBTX
-	txRole string
+	db                                  DBTX
+	txRole                              string
+	afterPostSupersessionQuarantineLock func(db DBTX, lockedOrders []string) // test-only hook; nil in production
 }
 
 func NewPaymentIntentRepo(db DBTX) *PaymentIntentRepo { return &PaymentIntentRepo{db: db} }
 
 func (r *PaymentIntentRepo) WithTx(tx pgx.Tx) *PaymentIntentRepo {
-	return &PaymentIntentRepo{db: tx, txRole: r.txRole}
+	return &PaymentIntentRepo{
+		db:                                  tx,
+		txRole:                              r.txRole,
+		afterPostSupersessionQuarantineLock: r.afterPostSupersessionQuarantineLock,
+	}
 }
 
 // WithTxRole configures the explicit PostgreSQL role used for transactions opened by this repo.
@@ -521,6 +526,9 @@ func (r *PaymentIntentRepo) ClaimInitiatingIntent(
 			return nil, false, false, fmt.Errorf("iterate post-supersession quarantine: %w", rowsErr)
 		}
 		qRows2.Close()
+		if txRepo.afterPostSupersessionQuarantineLock != nil {
+			txRepo.afterPostSupersessionQuarantineLock(txRepo.db, newlyQuarantinedOrders)
+		}
 		if len(newlyQuarantinedOrders) > 0 {
 			quarantineBlockedAfterCommit = fmt.Errorf("%w: provider order %s", ErrPaymentIntentQuarantinePending, newlyQuarantinedOrders[0])
 			return nil, false, false, nil

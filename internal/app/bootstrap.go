@@ -894,9 +894,10 @@ type backgroundConfig struct {
 	cfKYCAdapter         kycsvc.CashfreeKYCClient
 	featureKYCDigiLocker bool
 	workerHealth         *workerHealthRegistry
-	authAuditOutbox      *api.AuthAuditDurableOutbox
-	authAuditRepo        *postgres.AuthAuditRepo
-	authAuditWorkerDone  chan struct{}
+	authAuditOutbox            *api.AuthAuditDurableOutbox
+	authAuditRepo              *postgres.AuthAuditRepo
+	authAuditWorkerDone        chan struct{}
+	dailyCleanupAfterLeaseHook func() // optional test-only synchronization hook after acquiring daily_cleanup lease
 }
 
 func slogDefault() *slog.Logger {
@@ -973,6 +974,87 @@ func startAuthAuditOutboxWorker(
 	}()
 }
 
+// runDailyCleanup executes one fenced daily_cleanup pass. Extracted from
+// runBackgroundWorkers so tests exercise the exact production orchestration
+// (fenced lease, cancellation guards, and maintenance cleanup order).
+func runDailyCleanup(ctx context.Context, bg backgroundConfig) bool {
+	logger := bg.logger
+	if logger == nil {
+		logger = slogDefault()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, bg.maintPool, "daily_cleanup")
+	if err != nil {
+		logger.Error("daily cleanup lock failed", "err", err)
+		return false
+	}
+	if !acquired {
+		logger.Debug("daily cleanup lock held by another instance, skipping")
+		return false
+	}
+	defer func() {
+		relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer relCancel()
+		_ = release(relCtx)
+	}()
+
+	if bg.dailyCleanupAfterLeaseHook != nil {
+		bg.dailyCleanupAfterLeaseHook()
+	}
+
+	if bg.outboxRepo != nil && jobCtx.Err() == nil {
+		n, err := bg.outboxRepo.CleanupEvents(jobCtx, 30*24*time.Hour, 90*24*time.Hour)
+		if err != nil {
+			logger.Error("outbox cleanup failed", "err", err)
+		} else {
+			logger.Info("outbox cleanup complete", "deleted", n)
+		}
+	}
+	if bg.refreshRepo != nil && jobCtx.Err() == nil {
+		if pn, err := bg.refreshRepo.PurgeExpiredTokens(jobCtx, 24*time.Hour); err != nil {
+			logger.Error("refresh token purge failed", "err", err)
+		} else if pn > 0 {
+			logger.Info("refresh token purge complete", "deleted", pn)
+		}
+	}
+	if bg.maintReportRepo != nil && jobCtx.Err() == nil {
+		if in, err := bg.maintReportRepo.PurgeExpiredImages(jobCtx, 30*24*time.Hour); err != nil {
+			logger.Error("report image purge failed", "err", err)
+		} else if in > 0 {
+			logger.Info("report image purge complete", "deleted", in)
+		}
+	}
+	if bg.maintBulkMarkPaidRepo != nil && jobCtx.Err() == nil {
+		expN, delN, err := bg.maintBulkMarkPaidRepo.ExpireAndCleanup(jobCtx)
+		if err != nil {
+			logger.Error("bulk mark-paid batch cleanup failed", "err", err)
+		} else if expN > 0 || delN > 0 {
+			logger.Info("bulk mark-paid batch cleanup complete", "expired", expN, "deleted", delN)
+		}
+	}
+	if bg.kycRepo != nil && jobCtx.Err() == nil {
+		now := time.Now().UTC()
+		if expLapsed, err := bg.kycRepo.ExpireLapsedVerifications(jobCtx, now); err != nil {
+			logger.Error("kyc lapsed verification purge failed", "err", err)
+		} else if expLapsed > 0 {
+			logger.Info("kyc lapsed verification purge complete", "expired", expLapsed)
+		}
+		if expPending, err := bg.kycRepo.ExpireStalePendingVerifications(jobCtx, now.Add(-24*time.Hour)); err != nil {
+			logger.Error("kyc stale pending verification purge failed", "err", err)
+		} else if expPending > 0 {
+			logger.Info("kyc stale pending verification purge complete", "expired", expPending)
+		}
+		if expReviews, err := bg.kycRepo.ExpireStaleManualReviews(jobCtx, now.Add(-48*time.Hour)); err != nil {
+			logger.Error("kyc stale manual review purge failed", "err", err)
+		} else if expReviews > 0 {
+			logger.Info("kyc stale manual review purge complete", "expired", expReviews)
+		}
+	}
+	return true
+}
+
 func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 	startAuthAuditOutboxWorker(ctx, bg.authAuditOutbox, bg.authAuditRepo, bg.workerHealth, bg.logger, 30*time.Second, bg.authAuditWorkerDone)
 	go bg.dispatcher.Run(ctx)
@@ -983,63 +1065,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 
 	go func() {
 		runDaily := func() {
-			jobCtx, release, acquired, err := jobs.AcquireJobLockFenced(ctx, bg.maintPool, "daily_cleanup")
-			if err != nil {
-				bg.logger.Error("daily cleanup lock failed", "err", err)
-				return
-			}
-			if !acquired {
-				bg.logger.Debug("daily cleanup lock held by another instance, skipping")
-				return
-			}
-			defer func() {
-				relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer relCancel()
-				_ = release(relCtx)
-			}()
-
-			n, err := bg.outboxRepo.CleanupEvents(jobCtx, 30*24*time.Hour, 90*24*time.Hour)
-			if err != nil {
-				bg.logger.Error("outbox cleanup failed", "err", err)
-			} else {
-				bg.logger.Info("outbox cleanup complete", "deleted", n)
-			}
-			if pn, err := bg.refreshRepo.PurgeExpiredTokens(jobCtx, 24*time.Hour); err != nil {
-				bg.logger.Error("refresh token purge failed", "err", err)
-			} else if pn > 0 {
-				bg.logger.Info("refresh token purge complete", "deleted", pn)
-			}
-			if in, err := bg.maintReportRepo.PurgeExpiredImages(jobCtx, 30*24*time.Hour); err != nil {
-				bg.logger.Error("report image purge failed", "err", err)
-			} else if in > 0 {
-				bg.logger.Info("report image purge complete", "deleted", in)
-			}
-			if bg.maintBulkMarkPaidRepo != nil && jobCtx.Err() == nil {
-				expN, delN, err := bg.maintBulkMarkPaidRepo.ExpireAndCleanup(jobCtx)
-				if err != nil {
-					bg.logger.Error("bulk mark-paid batch cleanup failed", "err", err)
-				} else if expN > 0 || delN > 0 {
-					bg.logger.Info("bulk mark-paid batch cleanup complete", "expired", expN, "deleted", delN)
-				}
-			}
-			if bg.kycRepo != nil && jobCtx.Err() == nil {
-				now := time.Now().UTC()
-				if expLapsed, err := bg.kycRepo.ExpireLapsedVerifications(jobCtx, now); err != nil {
-					bg.logger.Error("kyc lapsed verification purge failed", "err", err)
-				} else if expLapsed > 0 {
-					bg.logger.Info("kyc lapsed verification purge complete", "expired", expLapsed)
-				}
-				if expPending, err := bg.kycRepo.ExpireStalePendingVerifications(jobCtx, now.Add(-24*time.Hour)); err != nil {
-					bg.logger.Error("kyc stale pending verification purge failed", "err", err)
-				} else if expPending > 0 {
-					bg.logger.Info("kyc stale pending verification purge complete", "expired", expPending)
-				}
-				if expReviews, err := bg.kycRepo.ExpireStaleManualReviews(jobCtx, now.Add(-48*time.Hour)); err != nil {
-					bg.logger.Error("kyc stale manual review purge failed", "err", err)
-				} else if expReviews > 0 {
-					bg.logger.Info("kyc stale manual review purge complete", "expired", expReviews)
-				}
-			}
+			_ = runDailyCleanup(ctx, bg)
 		}
 
 		// Run immediately on boot to guarantee cleanup on frequently restarting hosts
