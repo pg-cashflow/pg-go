@@ -4,7 +4,7 @@
 **Phase:** Phase 4 Slice T4 Complete — Paused Awaiting Authorization for T5 (`bulk-mark-paid`)
 **Active Feature:** `bulk-mark-paid` ([spec](specs/2026-12-29-bulk-mark-paid-design.md) · [ADR-038](../docs/adr/038-bulk-mark-paid-atomic-batch.md))
 **Release status:** HOLD
-**Execution status:** Phase 4 Slices **T1** (`2395661`), **T2** (`4c7e08c`, `933db47`), **T3** (`6e25436`, `c641600`, `6e85682`, `f636b12`), and **T4** (`BulkCashService` in `internal/payment/bulk_cash.go` + unit & `-count=2` disposable PG 17.4 `REQUIRE_DB=1` tests) complete and verified (`TestBulkCashService_` `-count=2` PASS `7.321s`, `./internal/payment/...` PASS, `go build ./internal/...` PASS). **PAUSED — T5–T6 remain unauthorized pending user review of T4.**
+**Execution status:** Phase 4 Slices **T1** (`2395661`), **T2** (`4c7e08c`, `933db47`), **T3** (`6e25436`, `c641600`, `6e85682`, `f636b12`), and **T4** (`651b724`, `af91fdc` + T4 review-gap closure: Confirm `payload_hash` integrity check, cross-snapshot/owner/property OTP rejection, and real `finance.LedgerOutboxWorker` + `notification.Dispatcher` post-commit crash recovery & idempotent restart tests) complete and verified (`TestBulkCashService_` `-count=2` live PG 17.4 `REQUIRE_DB=1` PASS `6.141s`, `./internal/payment/...` PASS, `go build ./internal/...` PASS). **PAUSED — T5–T6 remain unauthorized pending user review of T4.**
 
 ## Scope completed
 

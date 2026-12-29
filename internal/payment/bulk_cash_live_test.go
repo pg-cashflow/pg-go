@@ -477,6 +477,99 @@ func TestBulkCashService_PreviewStepUpConfirmAndIdempotency_LivePG(t *testing.T)
 		}
 	})
 
+	t.Run("otp_bound_to_complete_snapshot_owner_property_batch_and_payload_hash", func(t *testing.T) {
+		propA, ownerA, ownerAPhone, _, _, d1, d2 := seedProp("otpBindA")
+		propB, _, _, _, _, _, _ := seedProp("otpBindB")
+		otherOwnerID := uuid.New()
+
+		// Preview Batch 1 (d1) and issue OTP bound to batch1.ID / payload_hash_1
+		prev1, err := svc.Preview(ctx, BulkPreviewRequest{
+			PropertyID:  propA,
+			ActorUserID: ownerA,
+			DueIDs:      []string{d1.String()},
+		})
+		if err != nil {
+			t.Fatalf("Preview batch1: %v", err)
+		}
+		if _, err := svc.StepUp(ctx, BulkStepUpRequest{
+			PropertyID:  propA,
+			ActorUserID: ownerA,
+			ActorPhone:  ownerAPhone,
+			BatchRef:    prev1.BatchRef,
+			PayloadHash: prev1.PayloadHash,
+		}); err != nil {
+			t.Fatalf("StepUp batch1: %v", err)
+		}
+		otp1 := smsSpy.latestOTP()
+
+		// Preview Batch 2 (d2, distinct snapshot & payload_hash)
+		prev2, err := svc.Preview(ctx, BulkPreviewRequest{
+			PropertyID:  propA,
+			ActorUserID: ownerA,
+			DueIDs:      []string{d2.String()},
+		})
+		if err != nil {
+			t.Fatalf("Preview batch2: %v", err)
+		}
+		if prev1.PayloadHash == prev2.PayloadHash {
+			t.Fatalf("expected distinct payload_hash for distinct snapshots")
+		}
+
+		// 1. Cross-snapshot: OTP issued for batch1 MUST NOT authorize batch2
+		if _, err := svc.Confirm(ctx, BulkConfirmRequest{
+			PropertyID:     propA,
+			ActorUserID:    ownerA,
+			ActorPhone:     ownerAPhone,
+			BatchRef:       prev2.BatchRef,
+			OTP:            otp1,
+			IdempotencyKey: "idem_xsnap_" + uuid.NewString()[:8],
+		}); !errors.Is(err, auth.ErrInvalidOTP) {
+			t.Fatalf("cross-snapshot OTP want auth.ErrInvalidOTP, got %v", err)
+		}
+
+		// 2. Cross-owner: OTP issued for ownerA MUST NOT authorize otherOwnerID
+		if _, err := svc.Confirm(ctx, BulkConfirmRequest{
+			PropertyID:     propA,
+			ActorUserID:    otherOwnerID,
+			ActorPhone:     ownerAPhone,
+			BatchRef:       prev1.BatchRef,
+			OTP:            otp1,
+			IdempotencyKey: "idem_xowner_" + uuid.NewString()[:8],
+		}); !errors.Is(err, ErrBulkBatchForbidden) {
+			t.Fatalf("cross-owner Confirm want ErrBulkBatchForbidden, got %v", err)
+		}
+
+		// 3. Cross-property: batch1 MUST NOT be confirmable under propB
+		if _, err := svc.Confirm(ctx, BulkConfirmRequest{
+			PropertyID:     propB,
+			ActorUserID:    ownerA,
+			ActorPhone:     ownerAPhone,
+			BatchRef:       prev1.BatchRef,
+			OTP:            otp1,
+			IdempotencyKey: "idem_xprop_" + uuid.NewString()[:8],
+		}); !errors.Is(err, ErrBulkBatchNotFound) {
+			t.Fatalf("cross-property Confirm want ErrBulkBatchNotFound, got %v", err)
+		}
+
+		// Confirm 0 payments written across all 3 rejected attempts
+		var payCnt int
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE property_id = $1`, propA).Scan(&payCnt); err != nil || payCnt != 0 {
+			t.Fatalf("expected 0 payments after rejected cross-snapshot/owner/property attempts, got %d (err=%v)", payCnt, err)
+		}
+
+		// 4. Legitimate Confirm for exact (propA, ownerA, batch1, otp1) succeeds
+		if _, err := svc.Confirm(ctx, BulkConfirmRequest{
+			PropertyID:     propA,
+			ActorUserID:    ownerA,
+			ActorPhone:     ownerAPhone,
+			BatchRef:       prev1.BatchRef,
+			OTP:            otp1,
+			IdempotencyKey: "idem_legit_" + uuid.NewString()[:8],
+		}); err != nil {
+			t.Fatalf("legitimate Confirm for batch1 failed: %v", err)
+		}
+	})
+
 	t.Run("partial_due_balance_drift_rejected_with_ErrBulkStalePreview", func(t *testing.T) {
 		propID, ownerID, ownerPhone, _, _, d1, d2 := seedProp("drift")
 		prev, err := svc.Preview(ctx, BulkPreviewRequest{

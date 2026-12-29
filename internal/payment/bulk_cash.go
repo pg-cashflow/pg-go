@@ -503,6 +503,15 @@ func (s *BulkCashService) Confirm(ctx context.Context, req BulkConfirmRequest) (
 		if len(snapItems) == 0 {
 			return ErrBulkStalePreview
 		}
+		// Verify immutable snapshot integrity: recomputed canonical payload_hash must match
+		// the persisted batch.PayloadHash bound to batch.ID during Preview and StepUp.
+		expectedHash, err := computeBulkPayloadHash(batch.PropertyID, batch.ActorUserID, snapItems, batch.ExpectedTotalPaise)
+		if err != nil {
+			return err
+		}
+		if expectedHash != batch.PayloadHash {
+			return ErrBulkStalePreview
+		}
 
 		snapByDue := make(map[uuid.UUID]domain.BulkMarkPaidSnapshotItem, len(snapItems))
 		dueIDs := make([]uuid.UUID, 0, len(snapItems))
