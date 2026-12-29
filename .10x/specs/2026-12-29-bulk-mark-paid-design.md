@@ -57,7 +57,7 @@ PG Cashflow currently exposes `POST /api/owner/dues/bulk-mark-paid/preview` and 
 3. **Pre-DB Validation & Canonicalization (zero DB queries, zero locks, zero OTP quota):**
    - Reject empty `due_ids` (`len == 0`) or `len > 50` with HTTP `422` (`payment.bulkInvalidDueCount`).
    - Parse every string element with `uuid.Parse`, normalize to canonical lowercase `u.String()`, and check for duplicates in a single pass.
-   - Reject any malformed UUID, exact duplicate, or case-variant duplicate (including a 50-element payload containing a duplicate or identical UUIDs) with HTTP `422` (`payment.bulkDuplicateDue`). Do **not** silently deduplicate.
+   - Reject any malformed UUID with HTTP `422` (`payment.bulkInvalidDueID`) and any exact or case-variant duplicate (including a 50-element payload containing a duplicate or identical UUIDs) with HTTP `422` (`payment.bulkDuplicateDue`). Do **not** silently deduplicate.
 4. **Authoritative Property-Membership Gate (never silently skip missing or foreign dues):**
    - Query `dues` for all canonical `due_ids` using `pgapp_app` property-scoped query (`WHERE id = ANY($1::uuid[]) AND property_id = $2`).
    - If the returned count `< len(canonicalDueIDs)` (meaning **any** submitted `due_id` is missing or belongs to another property), reject the **entire** Preview request with **HTTP `404`**:
@@ -91,7 +91,15 @@ PG Cashflow currently exposes `POST /api/owner/dues/bulk-mark-paid/preview` and 
    - `actor_user_id != claims.UserID` -> `403` `auth.forbidden`.
    - `status == 'confirmed'` -> `409` `payment.bulkBatchAlreadyConfirmed`.
    - `status != 'previewed'` or `now >= expires_at` -> `410` `payment.bulkPreviewExpired`.
-4. Issue server-pinned step-up OTP via `auth.Service.RequestStepUpOTPWithChannel(ctx, ownerPhone, "bulk_mark_paid", &batch.ID)`:
+4. **Explicit OTP Identifier Mapping (B4):** `otp_requests.batch_id` is `UUID`, whereas the API accepts textual `batch_ref` (`TEXT`). Step-Up and Confirm MUST enforce:
+   ```
+   API receives batch_ref (TEXT)
+     -> Server resolves bulk_mark_paid_batches.id (UUID PRIMARY KEY)
+     -> OTP request binds otp_requests.batch_id = batch.ID (UUID)
+     -> Verification requires the exact same batch.ID (UUID)
+   ```
+   Never attempt to store textual `batch_ref` in `otp_requests.batch_id`.
+   Issue server-pinned step-up OTP via `auth.Service.RequestStepUpOTPWithChannel(ctx, ownerPhone, "bulk_mark_paid", &batch.ID)`:
    - `internal/auth/service.go:22` retains `OTPTTL = 5 * time.Minute` unchanged for all purposes (ordinary login OTP semantics untouched).
    - Add a dedicated `"bulk_mark_paid"` SMS template branch in `internal/auth/service.go:349-354` (alongside `"payout_approval"`).
    - Confirm enforces both OTP expiry (`5m`) and batch Preview TTL (`now < batch.ExpiresAt` -> `410` `payment.bulkPreviewExpired`), so a 5-minute OTP can never execute an expired 10-minute batch.
@@ -129,8 +137,8 @@ PG Cashflow currently exposes `POST /api/owner/dues/bulk-mark-paid/preview` and 
    - **Level 2 (`dues`):** Lock all snapshot dues in `ORDER BY due_date ASC, id ASC FOR UPDATE` (`WHERE id = ANY($1::uuid[]) AND property_id = $2`). Verify every snapshot due exists, still belongs to `property_id`, is `pending`/`partial`, has unchanged `amount_paise`, and recomputed `payload_hash == batch.PayloadHash` (any drift -> rollback & `409` `payment.bulkStalePreview`).
    - **Level 2.5a (`payment_intent_quarantine`):** Lock **all** matching unresolved quarantine rows (`WHERE status <> 'resolved' AND due_ids && $1::uuid[] ORDER BY created_at ASC, id ASC FOR UPDATE`). Any hit -> rollback & `409` `payment.bulkGatewayIntentInFlight`.
    - **Level 2.5b (`payment_intents`):** Lock all blocking intents across both `payment_intents.due_id` and `payment_intent_dues.due_id` (`WHERE status IN ('initiating', 'created', 'dispatch_unknown', 'needs_review', 'paid') AND (...) ORDER BY id ASC FOR UPDATE`). Any hit -> rollback & `409` `payment.bulkGatewayIntentInFlight`.
-   - **Level 2.6 (C5 Tx-Aware OTP Verification & Consumption):**
-     - **Explicit Tx Context Propagation:** Because `postgres.WithinTx` passes `tx` to its callback without attaching `tx` to `ctx`, Confirm MUST derive `txCtx := postgres.ContextWithTx(ctx, tx)` before calling `VerifyStepUpOTPSpecific(txCtx, ownerPhone, req.OTP, "bulk_mark_paid", &batch.ID)`.
+   - **Level 2.6 (C5 Tx-Aware OTP Verification & Consumption + B4 UUID Mapping):**
+     - **Explicit Tx Context Propagation & UUID Binding:** Because `postgres.WithinTx` passes `tx` to its callback without attaching `tx` to `ctx`, Confirm MUST derive `txCtx := postgres.ContextWithTx(ctx, tx)` and pass `batch.ID` (`UUID`, resolved from `batch_ref` in Level 0b — never textual `batch_ref`) into `VerifyStepUpOTPSpecific(txCtx, ownerPhone, req.OTP, "bulk_mark_paid", &batch.ID)`.
      - Load `LatestUnusedByPurpose(txCtx, ownerPhone, "bulk_mark_paid", &batch.ID)`.
      - Verify expiry (`401` `auth.otpExpired`) and `attempts < 5` (`401` `auth.otpLocked`).
      - Call `OTPRepo.IncrementAttempts(txCtx, otpReq.ID)` on **`r.pool` (outside batch tx)** so wrong-OTP attempts persist independently of batch transaction rollback.
@@ -148,9 +156,15 @@ PG Cashflow currently exposes `POST /api/owner/dues/bulk-mark-paid/preview` and 
      5. Enqueue notification outbox event via `OutboxRepo.InsertOutboxEventTx(ctx, tx, &domain.OutboxEvent{...})` into `outbox_events` with `EventType = string(duePaidEvt)`, `PropertyID = due.PropertyID`, `TenantID = &due.TenantID`, `ActorRole = "owner"`, `DedupKey = ptr("bulk_due_paid:" + p.ID.String())`, and IDs-only JSON payload (`due_id`, `payment_id`, `batch_ref`) — matching Migration `161` `uq_outbox_events_dedup_key` and `notification.Resolver` (`internal/notification/resolver.go:46`).
      6. Update `bulk_mark_paid_batches` with `WHERE id = $1 AND status = 'previewed'` setting `status = 'confirmed'`, `idempotency_key`, `request_fingerprint`, `confirmed_at = at`, `settled_count`, `total_settled_paise`, `committed_response_json`.
    - **COMMIT:** Single atomic commit persists all 50 dues, payments, allocations, `ledger_outbox_events`, `events`, `outbox_events`, `otp_requests.used = TRUE`, and `bulk_mark_paid_batches`.
-3. **Post-Commit Dispatch & Restart Recovery (C2):**
+3. **Three-Mechanism Separation & Post-Commit Crash Recovery (C2 / C7):**
+   - Distinguish the three separate persistence/delivery mechanisms explicitly:
+     | Mechanism | Table / Writer | Responsibility & Recovery |
+     |---|---|---|
+     | **Domain Events** | `events` via `events.NewPostgresPublisher(EventRepo.WithTx(tx))` | Persisted domain audit trail inside the batch tx |
+     | **Financial Journal Mirroring** | `ledger_outbox_events` via `PaymentRepo.Create` inside the batch tx | Durable financial ledger outbox; `LedgerOutboxWorker` (`ledger_outbox_worker.go` / `ledger_worker.go`) guarantees idempotent recovery if the process crashes after `COMMIT` before `fireSettle` runs |
+     | **Application Notifications** | `outbox_events` via `OutboxRepo.InsertOutboxEventTx` inside the batch tx | Durable async notification outbox drained by `notification.Dispatcher` + `WhatsAppPoller` (`FOR UPDATE SKIP LOCKED`, idempotent dedup, restart recovery) |
    - **Never** publish external events, dispatch WhatsApp/push notifications, or execute network calls before `COMMIT`.
-   - After `COMMIT` (via `postgres.AddPostCommit`), invoke `fireSettle` per settled payment (idempotent journal unique keys) while `LedgerOutboxWorker` (`internal/finance/ledger_worker.go`) and `notification.Dispatcher` + `WhatsAppPoller` (`internal/notification/dispatcher.go`) asynchronously process `ledger_outbox_events` and `outbox_events` using `FOR UPDATE SKIP LOCKED`, idempotent `UNIQUE (source_event_id, recipient_id)` dedup, and backoff retry so undelivered events recover automatically after worker crash/restart.
+   - `fireSettle` (invoked via `postgres.AddPostCommit`) is a **fast post-commit callback**, NOT itself a durable worker. If the process crashes after PostgreSQL `COMMIT` and before `fireSettle` executes, `LedgerOutboxWorker` still recovers from `ledger_outbox_events` and posts the double-entry journal idempotently.
    - Return `200 OK` `{ "batch_ref": string, "settled_count": int, "total_settled_paise": int64, "payments": Payment[] }`.
 
 ---
@@ -190,7 +204,8 @@ Every new code below matches `internal/apierr/codes_test.go:19` (`^[a-z]+\.[a-zA
 |---|---|---|---|---|
 | `400` | `CodePaymentBulkInvalidRequest` | `payment.bulkInvalidRequest` | human-readable message | Missing/blank/overlong `Idempotency-Key`, malformed Step-Up/Confirm JSON, missing `batch_ref` or `otp` |
 | `422` | `CodePaymentBulkInvalidDueCount` | `payment.bulkInvalidDueCount` | `"due_ids must contain between 1 and 50 dues"` | Empty `due_ids` (`len == 0`) or `len > 50` (pre-DB) |
-| `422` | `CodePaymentBulkDuplicateDue` | `payment.bulkDuplicateDue` | `"due_ids contains invalid or duplicate due IDs"` | Malformed UUID element, exact duplicate, or case-variant duplicate in `due_ids` (pre-DB) |
+| `422` | `CodePaymentBulkInvalidDueID` | `payment.bulkInvalidDueID` | `"due_ids contains a malformed UUID"` | Any element in `due_ids` fails `uuid.Parse` (pre-DB; B3 dedicated 422 code) |
+| `422` | `CodePaymentBulkDuplicateDue` | `payment.bulkDuplicateDue` | `"due_ids contains duplicate due IDs"` | Exact duplicate or case-variant duplicate in `due_ids` after canonicalization (pre-DB) |
 | `404` | `CodePaymentBulkInvalidDueSelection` | `payment.bulkInvalidDueSelection` | `"invalid_due_selection"` (with `"message": "One or more selected dues are unavailable."`) | Any `due_id` in Preview is missing or belongs to another property (atomic whole-batch rejection; zero existence leak) |
 | `404` | `CodePaymentBulkBatchNotFound` | `payment.bulkBatchNotFound` | `"batch not found"` | Unknown `batch_ref` or property mismatch on Step-Up / Confirm |
 | `409` | `CodePaymentBulkStalePreview` | `payment.bulkStalePreview` | `"batch preview is stale; please re-preview"` | Any snapshot due status or `amount_paise` drifted since Preview |
@@ -210,14 +225,15 @@ Every new code below matches `internal/apierr/codes_test.go:19` (`^[a-z]+\.[a-zA
 Full DDL, constraints, grants, immutability trigger, PG18 `NULLIF` RLS policies, and online safety checks live in `.10x/decisions/dba/bulk-mark-paid.md`. Summary:
 1. **`migrations/196_bulk_mark_paid_batches.sql`** (begins with `SET LOCAL lock_timeout = '5s';` per `internal/postgres/migration_gate07_test.go:264-276`):
    - Creates `public.bulk_mark_paid_batches` with `uq_bulk_mark_paid_batches_batch_ref UNIQUE (batch_ref)`, `uq_bulk_mark_paid_batches_property_batch_ref UNIQUE (property_id, batch_ref)`, `uq_bulk_mark_paid_idempotency UNIQUE (property_id, actor_user_id, idempotency_key)`, `request_fingerprint TEXT`, `committed_response_json JSONB`, and `chk_bulk_mark_paid_confirmed_fields`.
-   - `REVOKE ALL ... FROM PUBLIC, pgapp_app, pgapp_worker, pgapp_platform_ops, pgapp_maint` followed by least-privilege `GRANT`s (`pgapp_app`: `SELECT, INSERT, UPDATE`; `pgapp_maint`: `SELECT, UPDATE, DELETE`; zero grants to `pgapp_worker` or `pgapp_platform_ops`) + `FORCE ROW LEVEL SECURITY`:
-     - `bulk_mark_paid_batches_app_update` scopes strictly by `property_id = NULLIF(current_setting('app.current_property_id', true), '')::uuid` (WITHOUT `AND status = 'previewed'` in RLS `USING`, because PostgreSQL evaluates `FOR UPDATE` policies during `SELECT ... FOR UPDATE`, which would otherwise hide `confirmed`/`expired` rows from Step 0a/0b!).
-     - Confirmed-row immutability is enforced at the database level via a `BEFORE UPDATE OR DELETE` trigger (`trg_bulk_mark_paid_batches_immutable`) rejecting mutations when `OLD.status = 'confirmed'`, paired with `WHERE status = 'previewed'` in Confirm's `UPDATE` statement.
-   - Adds nullable `payments.batch_ref TEXT` and composite `CONSTRAINT fk_payments_bulk_batch FOREIGN KEY (property_id, batch_ref) REFERENCES public.bulk_mark_paid_batches (property_id, batch_ref) ON DELETE RESTRICT NOT VALID` (without validating inside `196`!).
+   - `REVOKE ALL ... FROM PUBLIC, pgapp_app, pgapp_worker, pgapp_platform_ops, pgapp_maint` followed by least-privilege `GRANT`s (`pgapp_app`: `SELECT, INSERT, UPDATE`; `pgapp_maint`: `SELECT, UPDATE, DELETE` with `UPDATE` limited to `previewed -> expired` and `DELETE` strictly `status = 'expired'` only; zero grants to `pgapp_worker` or `pgapp_platform_ops`) + `FORCE ROW LEVEL SECURITY`:
+     - `bulk_mark_paid_batches_app_update` scopes strictly by `property_id = NULLIF(current_setting('app.current_property_id', true), '')::uuid` (WITHOUT `AND status = 'previewed'` in RLS `USING`, so `SELECT ... FOR UPDATE` still sees `confirmed`/`expired` rows for C4 Steps 0a/0b).
+     - Full state-transition & immutability enforcement (B1) lives in `BEFORE INSERT OR UPDATE OR DELETE` trigger `trg_bulk_mark_paid_batches_lifecycle`: `INSERT` must be `previewed` with NULL confirmation fields; `UPDATE` allows `previewed -> confirmed|expired|conflicted` with immutable snapshot columns and blocks all updates on terminal statuses (`confirmed`, `expired`, `conflicted`); `DELETE` allows `status = 'expired'` only (`previewed`, `confirmed`, `conflicted` protected).
+   - Adds nullable `payments.batch_ref TEXT`, unconditional `CONSTRAINT chk_payment_batch_requires_property CHECK (batch_ref IS NULL OR property_id IS NOT NULL) NOT VALID` (B2: closes NULL-property composite FK loophole), and composite `CONSTRAINT fk_payments_bulk_batch FOREIGN KEY (property_id, batch_ref) REFERENCES public.bulk_mark_paid_batches (property_id, batch_ref) ON DELETE RESTRICT NOT VALID`.
 2. **`migrations/197_payments_batch_ref_index.sql`** (`-- migrate:no-transaction`, single statement, executed over unpooled `DIRECT_URL` per `internal/postgres/db.go:467`):
    - `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_payments_property_batch_ref ON public.payments (property_id, batch_ref) WHERE batch_ref IS NOT NULL;`
-3. **`migrations/198_validate_payments_bulk_batch_fk.sql`** (separate transaction after `196` commits `ADD COLUMN` + `NOT VALID`, so `VALIDATE CONSTRAINT` acquires only `SHARE UPDATE EXCLUSIVE` instead of inheriting `196`'s `ACCESS EXCLUSIVE` lock):
-   - `SET LOCAL lock_timeout = '5s'; ALTER TABLE public.payments VALIDATE CONSTRAINT fk_payments_bulk_batch;`
+   - **C6 manual recovery required on failure:** inspect `pg_index.indisvalid`, drop invalid index via `DROP INDEX CONCURRENTLY`, retry creation over `DIRECT_URL`, verify `indisvalid = true` (see `.10x/decisions/dba/bulk-mark-paid.md`).
+3. **`migrations/198_validate_payments_bulk_batch_fk.sql`** (separate transaction after `196` commits, so both `VALIDATE CONSTRAINT` calls run under `SHARE UPDATE EXCLUSIVE` instead of inheriting `196`'s `ACCESS EXCLUSIVE` lock):
+   - `SET LOCAL lock_timeout = '5s'; ALTER TABLE public.payments VALIDATE CONSTRAINT chk_payment_batch_requires_property; ALTER TABLE public.payments VALIDATE CONSTRAINT fk_payments_bulk_batch;`
 
 ---
 
@@ -242,8 +258,16 @@ Every item below MUST pass against live PostgreSQL 17 (`REQUIRE_DB=1`) and Go un
 | **13** | **Lost response after commit -> Original result returned** | Confirm commits cleanly; caller drops response and retries with same `(property_id, actor_user_id, idempotency_key)` and same `request_fingerprint` (even after `expires_at` and with used OTP); also test mismatched payload with same key | Retry `POST /confirm` | Same fingerprint returns `200 OK` with exact `committed_response_json` pre-OTP; different fingerprint/batch returns `409` (`payment.bulkIdempotencyConflict`) |
 | **14** | **Replica B receives retry -> Same durable result** | Execute Preview on Handler Instance A, Step-Up on Instance B, Confirm on Instance A, retry Confirm on Instance B (separate Go service instances, shared PG17 primary, zero shared memory) | Cross-instance HTTP calls | Step-Up, Confirm, and Retry succeed identically across instances; zero process-local state |
 | **15** | **RLS isolation -> No cross-property access** | Owner/connection scoped to Property B queries/mutates Property A's `bulk_mark_paid_batches` & `payments` as `pgapp_app`; verify `pgapp_worker` & `pgapp_platform_ops` denied | Live PG17 `TestLiveSQL_RLSCoverage` + `TestLiveSQL_RLSDeepVerifyPG17` | Zero rows visible/mutable across properties; `pgapp_app` `DELETE` denied; `pgapp_maint` `DELETE` on `status='confirmed'` denied; `pgapp_worker` receives permission denied |
-| **16** | **Financial ledger conservation** | Settle multi-due bulk cash batch, drain `LedgerOutboxWorker` & `notification.Dispatcher` (plus simulated worker restart recovery) | `TestE2EMoneyLifecycle_DoubleEntryConservation` + `make golden` + `outbox_events` recovery test | Sum of debits == sum of credits across all `journal_entries` / `journal_lines`; `1` balanced mirror per payment; `outbox_events` dispatched once idempotently after commit & recovered on restart |
-| **17** | **Live PG17 deadlock stress matrix** | Concurrent overlapping bulk batches + `ClaimInitiatingIntent` + `SettleGatewayOrder` + `ResolveUnmatchedReceiptAsCredit`/`PaymentIntentQuarantineJob` | Multi-goroutine PG17 stress test (`REQUIRE_DB=1`) | Zero PostgreSQL `40P01` deadlock errors and zero payment ownership violations across repeated concurrent runs |
+| **16** | **Financial ledger conservation (separated)** | Settle multi-due bulk cash batch, inspect tx-time allocations & outbox, then drain `LedgerOutboxWorker` & `notification.Dispatcher` | `TestE2EMoneyLifecycle_DoubleEntryConservation` + `make golden` | Two separate assertions: (a) at tx commit: `SUM(payment_allocations.amount_paise) == SUM(payments.amount)` and every `ledger_outbox_events` payload matches its payment & allocation; (b) after durable ledger worker completion: `SUM(journal_lines.debit) == SUM(journal_lines.credit)` with zero duplicate entries |
+| **17** | **Live PG17 deadlock stress matrix** | Concurrent overlapping bulk batches + `ClaimInitiatingIntent` (with C8 fix at both `intent_repo.go:330` & `:488`) + `SettleGatewayOrder` + receipt/quarantine resolution | Multi-goroutine PG17 stress test (`REQUIRE_DB=1`) | Zero PostgreSQL `40P01` deadlock errors and zero payment ownership violations |
+| **18** | **B1: Direct INSERT with `confirmed` / non-`previewed` status** | Attempt `INSERT INTO bulk_mark_paid_batches` with `status = 'confirmed'` (or `'expired'`/`'conflicted'` or non-NULL confirmation fields) as `pgapp_app` | Live PG17 trigger test | Rejected (`check_violation`) by `trg_bulk_mark_paid_batches_lifecycle` |
+| **19** | **B1: Expired/conflicted reactivation & active/conflicted DELETE** | Attempt `UPDATE` on `confirmed`, `expired`, or `conflicted` batch back to `previewed`/`confirmed`; attempt `DELETE` on `previewed`, `confirmed`, or `conflicted` batch as `pgapp_maint` | Live PG17 trigger & RLS test | All rejected; `pgapp_maint` `DELETE` succeeds ONLY on unreferenced `status = 'expired'` rows |
+| **20** | **B2: Payment with `batch_ref` and `NULL property_id`** | Attempt `INSERT`/`UPDATE` on `payments` with `batch_ref IS NOT NULL` and `property_id IS NULL`; test `batch_ref=NULL, property_id=NULL` (allowed), both populated (allowed), and `VALIDATE CONSTRAINT` failing on invalid historical row | Live PG17 constraint test | Rejected by `chk_payment_batch_requires_property`; concurrent valid payment inserts allowed during `198` validation |
+| **21** | **B3: Malformed UUID in `due_ids`** | Submit non-UUID string in `POST /preview` `due_ids` | Handler test | HTTP `422` with registered `payment.bulkInvalidDueID` (never `400`), zero DB/OTP |
+| **22** | **B4: OTP `batch_ref` -> `batch.id` UUID mapping** | Issue Step-Up via textual `batch_ref`, inspect `otp_requests.batch_id == batch.id` (`UUID`), verify Confirm rejects OTP bound to any other `batch.id` | Live PG17 + auth service test | Only exact `batch.id` (`UUID`) passes verification; textual `batch_ref` never written to `batch_id` |
+| **23** | **C6: Failed concurrent index recovery** | Simulate invalid `idx_payments_property_batch_ref` (`indisvalid = false`), run recovery runbook (`pg_index.indisvalid` check -> `DROP INDEX CONCURRENTLY` -> recreate over `DIRECT_URL` -> verify `indisvalid = true`) | Live PG17 migration recovery test | Invalid index detected, dropped online, rebuilt cleanly, verified `indisvalid = true` |
+| **24** | **C7: Process crash after COMMIT before `fireSettle`** | Commit bulk batch with `fireSettle` disabled/aborted before execution; start `LedgerOutboxWorker` | Live PG17 crash-recovery test | Durable `ledger_outbox_events` recovered and double-entry journal posted idempotently (`SUM(debit) == SUM(credit)`) |
+| **25** | **C8: Multiple unresolved quarantine records** | Seed 2+ unresolved `payment_intent_quarantine` rows with identical `created_at` timestamps overlapping batch dues; run both `ClaimInitiatingIntent` (initial `:330` & post-supersession `:488`) and Bulk Confirm | Live PG17 concurrency test | All matching unresolved quarantine rows locked deterministically in `(created_at ASC, id ASC)` order (no `LIMIT 1`), zero deadlocks |
 
 ---
 
@@ -251,5 +275,5 @@ Every item below MUST pass against live PostgreSQL 17 (`REQUIRE_DB=1`) and Go un
 
 Documented for future `pg-react` work (not modified in `pg-go`):
 - Update bulk mark-paid flow to Preview (`due_ids: string[]`, max 50) -> Step-Up (`/step-up`) -> Confirm (`/confirm` + `Idempotency-Key` + `batch_ref` + `otp` + optional `note`).
-- Handle `422` (`payment.bulkInvalidDueCount`, `payment.bulkDuplicateDue`), `404` (`payment.bulkInvalidDueSelection`), `409` (`payment.bulkStalePreview`, `payment.bulkGatewayIntentInFlight`, `payment.bulkIdempotencyConflict`, `payment.bulkBatchAlreadyConfirmed`), and `410` (`payment.bulkPreviewExpired`) cleanly without double-submitting.
+- Handle `422` (`payment.bulkInvalidDueCount`, `payment.bulkInvalidDueID`, `payment.bulkDuplicateDue`), `404` (`payment.bulkInvalidDueSelection`), `409` (`payment.bulkStalePreview`, `payment.bulkGatewayIntentInFlight`, `payment.bulkIdempotencyConflict`, `payment.bulkBatchAlreadyConfirmed`), and `410` (`payment.bulkPreviewExpired`) cleanly without double-submitting.
 - Display server-returned `total_settled_paise` on Confirm success.
