@@ -323,20 +323,34 @@ func (r *PaymentIntentRepo) ClaimInitiatingIntent(
 
 		// A superseded Cashfree order can remain payable at the provider. Do not
 		// reuse or create a checkout while any affected due has an unresolved
-		// quarantine record. Lock the queue row after tenant and due locks.
-		var quarantinedOrderID string
-		qErr := txRepo.db.QueryRow(ctx, `
+		// quarantine record. Lock ALL matching queue rows deterministically
+		// (created_at ASC, id ASC) after tenant and due locks (ADR-038 C8).
+		qRows, qErr := txRepo.db.Query(ctx, `
 			SELECT provider_order_id
 			FROM payment_intent_quarantine
 			WHERE status <> 'resolved' AND due_ids && $1::uuid[]
-			ORDER BY created_at ASC
-			LIMIT 1 FOR UPDATE`, dueIDs,
-		).Scan(&quarantinedOrderID)
-		if qErr == nil {
-			return nil, false, false, fmt.Errorf("%w: provider order %s", ErrPaymentIntentQuarantinePending, quarantinedOrderID)
-		}
-		if !isNoRows(qErr) {
+			ORDER BY created_at ASC, id ASC
+			FOR UPDATE`, dueIDs,
+		)
+		if qErr != nil {
 			return nil, false, false, fmt.Errorf("check payment intent quarantine: %w", qErr)
+		}
+		var quarantinedOrders []string
+		for qRows.Next() {
+			var oid string
+			if scanErr := qRows.Scan(&oid); scanErr != nil {
+				qRows.Close()
+				return nil, false, false, fmt.Errorf("scan payment intent quarantine: %w", scanErr)
+			}
+			quarantinedOrders = append(quarantinedOrders, oid)
+		}
+		if rowsErr := qRows.Err(); rowsErr != nil {
+			qRows.Close()
+			return nil, false, false, fmt.Errorf("iterate payment intent quarantine: %w", rowsErr)
+		}
+		qRows.Close()
+		if len(quarantinedOrders) > 0 {
+			return nil, false, false, fmt.Errorf("%w: provider order %s", ErrPaymentIntentQuarantinePending, quarantinedOrders[0])
 		}
 
 		// 2. Check for active reusable intent (status='created' with valid session and > minRemaining)
@@ -482,20 +496,34 @@ func (r *PaymentIntentRepo) ClaimInitiatingIntent(
 		// The database trigger writes quarantine rows in this same transaction.
 		// Commit those rows, then return a pending-checkout error. Returning an
 		// error from this callback would roll back the quarantine record.
-		var newlyQuarantinedOrderID string
-		qErr = txRepo.db.QueryRow(ctx, `
+		// Lock ALL matching rows deterministically (created_at ASC, id ASC) (ADR-038 C8).
+		qRows2, qErr := txRepo.db.Query(ctx, `
 			SELECT provider_order_id
 			FROM payment_intent_quarantine
 			WHERE status <> 'resolved' AND due_ids && $1::uuid[]
-			ORDER BY created_at ASC
-			LIMIT 1 FOR UPDATE`, dueIDs,
-		).Scan(&newlyQuarantinedOrderID)
-		if qErr == nil {
-			quarantineBlockedAfterCommit = fmt.Errorf("%w: provider order %s", ErrPaymentIntentQuarantinePending, newlyQuarantinedOrderID)
-			return nil, false, false, nil
-		}
-		if !isNoRows(qErr) {
+			ORDER BY created_at ASC, id ASC
+			FOR UPDATE`, dueIDs,
+		)
+		if qErr != nil {
 			return nil, false, false, fmt.Errorf("verify payment intent quarantine: %w", qErr)
+		}
+		var newlyQuarantinedOrders []string
+		for qRows2.Next() {
+			var oid string
+			if scanErr := qRows2.Scan(&oid); scanErr != nil {
+				qRows2.Close()
+				return nil, false, false, fmt.Errorf("scan post-supersession quarantine: %w", scanErr)
+			}
+			newlyQuarantinedOrders = append(newlyQuarantinedOrders, oid)
+		}
+		if rowsErr := qRows2.Err(); rowsErr != nil {
+			qRows2.Close()
+			return nil, false, false, fmt.Errorf("iterate post-supersession quarantine: %w", rowsErr)
+		}
+		qRows2.Close()
+		if len(newlyQuarantinedOrders) > 0 {
+			quarantineBlockedAfterCommit = fmt.Errorf("%w: provider order %s", ErrPaymentIntentQuarantinePending, newlyQuarantinedOrders[0])
+			return nil, false, false, nil
 		}
 
 		// 5. Insert new intent in 'initiating' status

@@ -198,6 +198,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	maintDueRepo := postgres.NewDueRepo(maintPool)
 	maintPaymentRepo := postgres.NewPaymentRepo(maintPool).WithTxRole(postgres.DBRoleMaint)
 	maintReportRepo := postgres.NewPaymentReportRepo(maintPool)
+	maintBulkMarkPaidRepo := postgres.NewBulkMarkPaidRepo(maintPool)
 
 	if cfg.AadhaarQRPublicKeyPEM != "" {
 		if err := aadhaar.SetSecureQRPublicKeyPEM(cfg.AadhaarQRPublicKeyPEM); err != nil {
@@ -785,8 +786,9 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		logger:               logger,
 		maintPool:            maintPool,
 		outboxRepo:           outboxRepo,
-		refreshRepo:          refreshRepo,
-		maintReportRepo:      maintReportRepo,
+		refreshRepo:           refreshRepo,
+		maintReportRepo:       maintReportRepo,
+		maintBulkMarkPaidRepo: maintBulkMarkPaidRepo,
 		dispatcher:           dispatcher,
 		waPoller:             waPoller,
 		financeEnabled:       cfg.FinanceEnabled,
@@ -868,8 +870,9 @@ type backgroundConfig struct {
 	logger               *slog.Logger
 	maintPool            *pgxpool.Pool
 	outboxRepo           *postgres.OutboxRepo
-	refreshRepo          *postgres.RefreshTokenRepo
-	maintReportRepo      *postgres.PaymentReportRepo
+	refreshRepo           *postgres.RefreshTokenRepo
+	maintReportRepo       *postgres.PaymentReportRepo
+	maintBulkMarkPaidRepo *postgres.BulkMarkPaidRepo
 	dispatcher           *notificationsvc.Dispatcher
 	waPoller             *notificationsvc.WhatsAppPoller
 	financeEnabled       bool
@@ -1010,6 +1013,14 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 				bg.logger.Error("report image purge failed", "err", err)
 			} else if in > 0 {
 				bg.logger.Info("report image purge complete", "deleted", in)
+			}
+			if bg.maintBulkMarkPaidRepo != nil && jobCtx.Err() == nil {
+				expN, delN, err := bg.maintBulkMarkPaidRepo.ExpireAndCleanup(jobCtx)
+				if err != nil {
+					bg.logger.Error("bulk mark-paid batch cleanup failed", "err", err)
+				} else if expN > 0 || delN > 0 {
+					bg.logger.Info("bulk mark-paid batch cleanup complete", "expired", expN, "deleted", delN)
+				}
 			}
 			if bg.kycRepo != nil && jobCtx.Err() == nil {
 				now := time.Now().UTC()

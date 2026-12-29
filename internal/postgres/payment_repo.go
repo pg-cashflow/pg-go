@@ -39,12 +39,12 @@ func (r *PaymentRepo) WithTxRole(role string) *PaymentRepo {
 	return r
 }
 
-const paymentCols = `id, due_id, tenant_id, upi_txn_id, bank_reference, cf_payment_id, provider_payment_id, provider, amount, matched_by, recorded_by, matched_at, raw_note, is_unapplied, created_at, property_id, provider_payment_at`
+const paymentCols = `id, due_id, tenant_id, upi_txn_id, bank_reference, cf_payment_id, provider_payment_id, provider, amount, matched_by, recorded_by, matched_at, raw_note, is_unapplied, created_at, property_id, provider_payment_at, batch_ref`
 
 func scanPayment(row pgx.Row) (*domain.Payment, error) {
 	var p domain.Payment
 	var dueID *uuid.UUID
-	err := row.Scan(&p.ID, &dueID, &p.TenantID, &p.UPITxnID, &p.BankReference, &p.CFPaymentID, &p.ProviderPaymentID, &p.Provider, &p.Amount, &p.MatchedBy, &p.RecordedBy, &p.MatchedAt, &p.RawNote, &p.IsUnapplied, &p.CreatedAt, &p.PropertyID, &p.ProviderPaymentAt)
+	err := row.Scan(&p.ID, &dueID, &p.TenantID, &p.UPITxnID, &p.BankReference, &p.CFPaymentID, &p.ProviderPaymentID, &p.Provider, &p.Amount, &p.MatchedBy, &p.RecordedBy, &p.MatchedAt, &p.RawNote, &p.IsUnapplied, &p.CreatedAt, &p.PropertyID, &p.ProviderPaymentAt, &p.BatchRef)
 	if err != nil {
 		return nil, err
 	}
@@ -125,10 +125,10 @@ func (r *PaymentRepo) Create(ctx context.Context, p *domain.Payment) error {
 			return fmt.Errorf("payment %s has no due_id and is not unapplied: set SkipOutboxEnqueue and enqueue the mirror after allocating", p.ID)
 		}
 		err := repo.db.QueryRow(ctx, `
-			INSERT INTO payments (due_id, tenant_id, upi_txn_id, bank_reference, cf_payment_id, provider_payment_id, provider, amount, matched_by, recorded_by, matched_at, raw_note, is_unapplied, created_at, property_id, provider_payment_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+			INSERT INTO payments (due_id, tenant_id, upi_txn_id, bank_reference, cf_payment_id, provider_payment_id, provider, amount, matched_by, recorded_by, matched_at, raw_note, is_unapplied, created_at, property_id, provider_payment_at, batch_ref)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
 			RETURNING id`,
-			dueIDArg, p.TenantID, p.UPITxnID, p.BankReference, p.CFPaymentID, p.ProviderPaymentID, p.Provider, p.Amount, p.MatchedBy, p.RecordedBy, p.MatchedAt, p.RawNote, p.IsUnapplied, p.CreatedAt, p.PropertyID, p.ProviderPaymentAt,
+			dueIDArg, p.TenantID, p.UPITxnID, p.BankReference, p.CFPaymentID, p.ProviderPaymentID, p.Provider, p.Amount, p.MatchedBy, p.RecordedBy, p.MatchedAt, p.RawNote, p.IsUnapplied, p.CreatedAt, p.PropertyID, p.ProviderPaymentAt, p.BatchRef,
 		).Scan(&p.ID)
 		if err != nil {
 			if isUnique(err) {

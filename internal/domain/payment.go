@@ -35,9 +35,39 @@ type Payment struct {
 	MatchedAt         time.Time  `json:"matched_at"`
 	ProviderPaymentAt *time.Time `json:"provider_payment_at,omitempty"`
 	RawNote           *string    `json:"raw_note,omitempty"`
+	BatchRef          *string    `json:"batch_ref,omitempty"`
 	IsUnapplied       bool       `json:"is_unapplied"`
 	CreatedAt         time.Time  `json:"created_at"`
 	SkipOutboxEnqueue bool       `json:"-"`
+}
+
+// BulkMarkPaidSnapshotItem captures an immutable due snapshot inside bulk_mark_paid_batches.
+type BulkMarkPaidSnapshotItem struct {
+	DueID          uuid.UUID `json:"due_id"`
+	TenantID       uuid.UUID `json:"tenant_id"`
+	AmountPaise    int64     `json:"amount_paise"`
+	ExpectedStatus DueStatus `json:"expected_status"`
+}
+
+// BulkMarkPaidBatch represents a durable server-side preview/confirmed bulk cash batch (ADR-038).
+type BulkMarkPaidBatch struct {
+	ID                    uuid.UUID   `json:"id"`
+	BatchRef              string      `json:"batch_ref"`
+	PropertyID            uuid.UUID   `json:"property_id"`
+	ActorUserID           uuid.UUID   `json:"actor_user_id"`
+	Status                string      `json:"status"`
+	DueIDs                []uuid.UUID `json:"due_ids"`
+	SnapshotItems         []byte      `json:"snapshot_items"`
+	PayloadHash           string      `json:"payload_hash"`
+	ExpectedTotalPaise    int64       `json:"expected_total_paise"`
+	IdempotencyKey        *string     `json:"idempotency_key,omitempty"`
+	RequestFingerprint    *string     `json:"request_fingerprint,omitempty"`
+	SettledCount          *int        `json:"settled_count,omitempty"`
+	TotalSettledPaise     *int64      `json:"total_settled_paise,omitempty"`
+	CommittedResponseJSON []byte      `json:"committed_response_json,omitempty"`
+	ExpiresAt             time.Time   `json:"expires_at"`
+	ConfirmedAt           *time.Time  `json:"confirmed_at,omitempty"`
+	CreatedAt             time.Time   `json:"created_at"`
 }
 
 type FinancialCorrection struct {
