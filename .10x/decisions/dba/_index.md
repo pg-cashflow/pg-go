@@ -12,4 +12,4 @@ Accepted repository domain baselines: auth, finance-ledger, payments, kyc, searc
 
 ## Active feature decisions
 
-_None yet. Initial domain baselines are discovery records, not feature approvals._
+- [`bulk-mark-paid`](bulk-mark-paid.md) — Migration `196` (`bulk_mark_paid_batches` + nullable `payments.batch_ref`), RLS, lock order & rollback plan (Proposed — ADR-038).

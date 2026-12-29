@@ -12,4 +12,4 @@ No per-domain baseline created during initial discovery by design; create featur
 
 ## Active feature decisions
 
-_None yet. Initial domain baselines are discovery records, not feature approvals._
+- [`bulk-mark-paid`](bulk-mark-paid.md) — Threat model T1–T9 (owner-only, cross-property RLS, batch-bound OTP, non-rollback attempt counter, Cashfree fencing) (Proposed — ADR-038).

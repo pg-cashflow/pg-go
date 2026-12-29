@@ -1,7 +1,7 @@
 # 10x-Team Project Status — pg-go
 
 **As of:** 2026-12-29
-**Phase:** Phase 1 Complete — Strategy (`bulk-mark-paid`)
+**Phase:** Phase 2 Complete — Design & Canonical ADR-038 (`bulk-mark-paid`)
 **Active Feature:** `bulk-mark-paid` ([design spec](specs/2026-12-29-bulk-mark-paid-design.md))
 **Release status:** HOLD
 **Execution status:** Phase 0–3 design & planning authorized; Phase 4 implementation remains unauthorized until user approves the Phase 3 package.

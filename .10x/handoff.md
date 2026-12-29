@@ -2,22 +2,21 @@
 
 ## Current Handoff
 
-**From:** CTO + Product Manager (Phase 1 Strategy)
-**To:** Principal Architect + Staff Engineer + DBA + Security Engineer (Phase 2 Design)
+**From:** Principal Architect + Staff Engineer + DBA + Security Engineer (Phase 2 Design)
+**To:** Engineering Manager + Senior Engineer (Phase 3 Planning)
 **Feature:** `bulk-mark-paid`
+**Canonical ADR:** `docs/adr/038-bulk-mark-paid-atomic-batch.md` (Proposed)
 **Upstream Records:**
 - `.10x/specs/2026-12-29-bulk-mark-paid-design.md`
-- `.10x/decisions/cto/bulk-mark-paid.md`
-- `.10x/decisions/product-manager/bulk-mark-paid.md`
-**Status:** Phase 1 Strategy complete; proceeding to Phase 2 Design + Canonical ADR-038 (`docs/adr/038-bulk-mark-paid-atomic-batch.md`) + DBA migration assessment + Security threat model.
-
-### Constraints & Scope Passed to Design
-- Zero new external services; stay inside Go 1.26 modular monolith + PostgreSQL 17.
-- Owner-only (`ownerAuth`), 50-due hard cap, 10m Preview TTL, explicit `bulk_mark_paid` step-up OTP, durable `Idempotency-Key`, hard Cashfree intent + quarantine fencing.
-- Single canonical ADR in `docs/adr/038-bulk-mark-paid-atomic-batch.md` (update `docs/adr/README.md` with ADR-038 only; do NOT touch ADR-004/005).
+- `.10x/decisions/architect/bulk-mark-paid.md`
+- `.10x/decisions/staff-engineer/bulk-mark-paid.md`
+- `.10x/decisions/dba/bulk-mark-paid.md`
+- `.10x/decisions/security/bulk-mark-paid.md`
+**Status:** Phase 2 Design & ADR-038 complete; proceeding to Phase 3 Planning (ordered vertical-slice breakdown, file-level approach, test/rollback strategy, and Sixth Sense handoff), then pausing for user approval before Phase 4.
 
 ## Handoff History
 
+- 2026-12-29: Phase 2 Design complete — canonical ADR-038 (`docs/adr/038-bulk-mark-paid-atomic-batch.md`), Architect, Staff Engineer, DBA, and Security records written; handing off to Phase 3 Planning.
 - 2026-12-29: Phase 1 Strategy complete (`cto/bulk-mark-paid.md`, `product-manager/bulk-mark-paid.md`); handing off to Phase 2 Design.
 
 - 2026-12-29: Phase 0 brainstorming completed and spec written (`.10x/specs/2026-12-29-bulk-mark-paid-design.md`); handing off to Phase 1 Strategy.

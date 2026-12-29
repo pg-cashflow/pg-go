@@ -12,4 +12,4 @@ Accepted repository domain baselines: auth, finance-ledger, payments, kyc, searc
 
 ## Active feature decisions
 
-_None yet. Initial domain baselines are discovery records, not feature approvals._
+- [`bulk-mark-paid`](bulk-mark-paid.md) — Single-tx atomic batch service, universal lock order, and Cashfree fencing (Proposed — ADR-038).

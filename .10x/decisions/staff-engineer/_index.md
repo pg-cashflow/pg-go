@@ -12,4 +12,4 @@ Accepted repository domain baselines: auth, finance-ledger, payments, kyc, searc
 
 ## Active feature decisions
 
-_None yet. Initial domain baselines are discovery records, not feature approvals._
+- [`bulk-mark-paid`](bulk-mark-paid.md) — Thin handler extraction, reuse of `PaymentIntentStatus` & `OTPRepo`, error-code parity, PII-safe logging (Proposed — ADR-038).
