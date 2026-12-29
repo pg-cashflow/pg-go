@@ -167,8 +167,8 @@ type mockKYCRow struct {
 }
 
 func (m *mockKYCRow) Scan(dest ...any) error {
-	if len(dest) != 28 {
-		return fmt.Errorf("expected 28 destinations, got %d", len(dest))
+	if len(dest) != 29 {
+		return fmt.Errorf("expected 29 destinations, got %d", len(dest))
 	}
 	if ptr, ok := dest[20].(**string); ok {
 		*ptr = m.ocrData
@@ -246,8 +246,8 @@ type mockKYCFullRow struct {
 }
 
 func (m *mockKYCFullRow) Scan(dest ...any) error {
-	if len(dest) != 28 {
-		return fmt.Errorf("expected 28 destinations, got %d", len(dest))
+	if len(dest) != 29 {
+		return fmt.Errorf("expected 29 destinations, got %d", len(dest))
 	}
 	if ptr, ok := dest[27].(**string); ok {
 		*ptr = m.cfRef

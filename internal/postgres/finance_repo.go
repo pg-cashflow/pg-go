@@ -15,9 +15,10 @@ import (
 )
 
 type FinanceRepo struct {
-	pool   *pgxpool.Pool
-	db     DBTX
-	txRole string
+	pool      *pgxpool.Pool
+	maintPool *pgxpool.Pool
+	db        DBTX
+	txRole    string
 }
 
 func NewFinanceRepo(pool *pgxpool.Pool, scopedDB ...DBTX) *FinanceRepo {
@@ -33,10 +34,18 @@ func NewFinanceRepo(pool *pgxpool.Pool, scopedDB ...DBTX) *FinanceRepo {
 
 func (r *FinanceRepo) WithScopedDB(db DBTX) *FinanceRepo {
 	return &FinanceRepo{
-		pool:   r.pool,
-		db:     db,
-		txRole: r.txRole,
+		pool:      r.pool,
+		maintPool: r.maintPool,
+		db:        db,
+		txRole:    r.txRole,
 	}
+}
+
+// WithMaintPool configures the dedicated maintenance pool used exclusively for privileged
+// operations such as ReopenTieOut (Check A). Ordinary finance operations remain on appPool.
+func (r *FinanceRepo) WithMaintPool(maintPool *pgxpool.Pool) *FinanceRepo {
+	r.maintPool = maintPool
+	return r
 }
 
 // WithTxRole configures the explicit PostgreSQL role used for transactions opened by this repo.
@@ -574,10 +583,10 @@ func (r *FinanceRepo) SaveTieOut(ctx context.Context, t *domain.PeriodTieOut) er
 }
 
 func (r *FinanceRepo) ReopenTieOut(ctx context.Context, propertyID uuid.UUID, period string, actor string) error {
-	if r.pool == nil {
-		return fmt.Errorf("ReopenTieOut requires pool access, got nil pool")
+	if r.maintPool == nil {
+		return fmt.Errorf("ReopenTieOut requires maintPool access, got nil maintPool")
 	}
-	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo", func(tx pgx.Tx) error {
+	return withinConfiguredTx(ctx, r.maintPool, DBRoleMaint, "finance_repo:reopen_tieout", func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext(format('ledger-period:%s:%s', $1::text, $2::text)))`, propertyID, period); err != nil {
 			return err
 		}

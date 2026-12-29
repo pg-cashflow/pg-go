@@ -172,6 +172,7 @@ type KYCVerification struct {
 	FailureReason      *string      `json:"failure_reason,omitempty"`
 	QRStatus           *string      `json:"qr_status,omitempty"`
 	NameMismatch       bool         `json:"name_mismatch"`
+	VerifiedLegalName  *string      `json:"verified_legal_name,omitempty"`
 	AttestedPhotoBytes []byte       `json:"-"`
 	PhotoStored        bool         `json:"photo_stored"`
 	ReviewedBy         *uuid.UUID   `json:"reviewed_by,omitempty"`

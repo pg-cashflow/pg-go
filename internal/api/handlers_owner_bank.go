@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -11,8 +12,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/csv"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/finance"
 	"github.com/pg-cashflow/pg-go/internal/payment/bankimport"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
@@ -159,6 +162,11 @@ func (h *Handlers) ClassifyBankTransaction(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "bank transaction store not configured"})
 		return
 	}
+	atomicRepo, ok := h.BankTxnRepo.(BankTransactionAtomicExecutor)
+	if !ok {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "atomic bank transaction store not configured"})
+		return
+	}
 
 	txn, err := h.BankTxnRepo.GetByPropertyAndID(c.Request.Context(), pid, txnID)
 	if err != nil {
@@ -171,23 +179,38 @@ func (h *Handlers) ClassifyBankTransaction(c *gin.Context) {
 		return
 	}
 
-	var entryID *uuid.UUID
-	if h.Finance != nil && h.FinanceEnabled && txn.RowType == "credit" {
-		if err := h.Finance.MirrorUnappliedReclassification(c.Request.Context(), pid, txn.ID, targetAcct, txn.AmountPaise, txn.TxnDate); err != nil {
-			slog.Error("ClassifyBankTransaction ledger mirror reclassification failed", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to record financial reclassification"})
+	var lines []domain.JournalLine
+	if h.Finance != nil && h.FinanceEnabled && txn.RowType == "credit" && txn.AmountPaise > 0 {
+		at := txn.TxnDate
+		if at.IsZero() {
+			at = time.Now().UTC()
+		}
+		lines, err = finance.MakeLines(pid, txn.ID, "unapplied_reclassification", at, []finance.LineSpec{
+			{Account: domain.AcctUnappliedReceipts, Debit: txn.AmountPaise, LineKind: "unapplied_receipt_reclass_dr"},
+			{Account: targetAcct, Credit: txn.AmountPaise, LineKind: "reclass_target_cr"},
+		})
+		if err != nil {
+			slog.Error("ClassifyBankTransaction building journal lines failed", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to build financial reclassification"})
 			return
 		}
 	}
 
-	if err := h.BankTxnRepo.Reclassify(c.Request.Context(), nil, txn.ID, req.Classification, entryID); err != nil {
-		slog.Error("ClassifyBankTransaction reclassify failed", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update classification"})
+	updated, _, err := atomicRepo.ClassifyAtomic(c.Request.Context(), pid, txnID, req.Classification, lines)
+	if err != nil {
+		switch {
+		case errors.Is(err, postgres.ErrBankTransactionNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": "bank transaction not found"})
+		case errors.Is(err, postgres.ErrBankTransactionInvalidState), errors.Is(err, postgres.ErrBankTransactionAlreadyClassified):
+			c.JSON(http.StatusConflict, gin.H{"error": "bank transaction cannot be reclassified in its current state"})
+		default:
+			slog.Error("ClassifyBankTransaction atomic reclassify failed", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to record financial reclassification"})
+		}
 		return
 	}
 
-	txn.Classification = req.Classification
-	c.JSON(http.StatusOK, txn)
+	c.JSON(http.StatusOK, updated)
 }
 
 // ListBankTransactions handles GET /owner/statements/transactions.
@@ -341,34 +364,57 @@ func (h *Handlers) ConfirmBankTransactionMatch(c *gin.Context) {
 		return
 	}
 
-	pay, err := h.Payments.ManualMatch(c.Request.Context(), due.ID, txn.AmountPaise, txn.TxnID, uid)
-	if err != nil {
-		respondErr(c, paymentClientErr(err))
+	atomicRepo, ok := h.BankTxnRepo.(BankTransactionAtomicExecutor)
+	if !ok {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "atomic bank transaction store not configured"})
 		return
 	}
 
-	if h.Finance != nil && h.FinanceEnabled {
-		if err := h.Finance.MirrorUnappliedAllocation(c.Request.Context(), pid, txn.ID, due.Kind, txn.AmountPaise, txn.TxnDate); err != nil {
-			slog.Error("ConfirmBankTransactionMatch ledger mirror failed", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to record financial allocation"})
+	var lines []domain.JournalLine
+	if h.Finance != nil && h.FinanceEnabled && txn.AmountPaise > 0 {
+		creditAcct := domain.AcctRentRevenue
+		switch due.Kind {
+		case domain.DueKindDeposit:
+			creditAcct = domain.AcctDepositLiability
+		case domain.DueKindElectricity, domain.DueKindWater:
+			creditAcct = domain.AcctUtilityRecoveryRevenue
+		}
+		at := txn.TxnDate
+		if at.IsZero() {
+			at = time.Now().UTC()
+		}
+		lines, err = finance.MakeLines(pid, txn.ID, "unapplied_allocation", at, []finance.LineSpec{
+			{Account: domain.AcctUnappliedReceipts, Debit: txn.AmountPaise, LineKind: "unapplied_receipt_allocated_dr"},
+			{Account: creditAcct, Credit: txn.AmountPaise, LineKind: "due_earned_cr"},
+		})
+		if err != nil {
+			slog.Error("ConfirmBankTransactionMatch building journal lines failed", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to build financial allocation"})
 			return
 		}
 	}
 
-	now := time.Now()
-	if err := h.BankTxnRepo.UpdateStatus(c.Request.Context(), nil, txn.ID, domain.BankTxnMatched, &due.ID, &uid, &now, nil); err != nil {
-		slog.Error("ConfirmBankTransactionMatch updating txn status failed", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update bank transaction status"})
+	now := time.Now().UTC()
+	updatedTxn, pay, _, err := atomicRepo.ConfirmMatchAtomic(
+		c.Request.Context(), pid, txn.ID, due.ID, uid, now, lines,
+		func(txCtx context.Context, _ pgx.Tx, lockedTxn *domain.BankTransaction) (*domain.Payment, error) {
+			return h.Payments.ManualMatch(txCtx, due.ID, lockedTxn.AmountPaise, lockedTxn.TxnID, uid)
+		},
+	)
+	if err != nil {
+		switch {
+		case errors.Is(err, postgres.ErrBankTransactionNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": "bank transaction not found"})
+		case errors.Is(err, postgres.ErrBankTransactionConflict), errors.Is(err, postgres.ErrBankTransactionInvalidState):
+			c.JSON(http.StatusConflict, gin.H{"error": "bank transaction cannot be matched in its current state"})
+		default:
+			respondErr(c, paymentClientErr(err))
+		}
 		return
 	}
 
-	txn.Status = domain.BankTxnMatched
-	txn.MatchedDueID = &due.ID
-	txn.MatchedBy = &uid
-	txn.MatchedAt = &now
-
 	c.JSON(http.StatusOK, gin.H{
-		"transaction": txn,
+		"transaction": updatedTxn,
 		"payment":     pay,
 	})
 }
@@ -390,6 +436,11 @@ func (h *Handlers) RefundBankTransaction(c *gin.Context) {
 
 	if h.BankTxnRepo == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "bank transaction store not configured"})
+		return
+	}
+	atomicRepo, ok := h.BankTxnRepo.(BankTransactionAtomicExecutor)
+	if !ok {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "atomic bank transaction store not configured"})
 		return
 	}
 
@@ -417,26 +468,43 @@ func (h *Handlers) RefundBankTransaction(c *gin.Context) {
 		return
 	}
 
+	var lines []domain.JournalLine
 	if h.Finance != nil && h.FinanceEnabled {
-		if err := h.Finance.MirrorBankDepositRefund(c.Request.Context(), pid, txn.ID, txn.AmountPaise, txn.TxnDate); err != nil {
-			slog.Error("RefundBankTransaction ledger mirror failed", "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to record financial refund"})
+		at := txn.TxnDate
+		if at.IsZero() {
+			at = time.Now().UTC()
+		}
+		lines, err = finance.MakeLines(pid, txn.ID, "unapplied_deposit_refund", at, []finance.LineSpec{
+			{Account: domain.AcctUnappliedReceipts, Debit: txn.AmountPaise, LineKind: "unapplied_receipt_refund_dr"},
+			{Account: domain.AcctBank, Credit: txn.AmountPaise, LineKind: "bank_refund_cr"},
+		})
+		if err != nil {
+			slog.Error("RefundBankTransaction building journal lines failed", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to build financial refund"})
 			return
 		}
 	}
 
-	now := time.Now()
-	if err := h.BankTxnRepo.UpdateStatus(c.Request.Context(), nil, txn.ID, domain.BankTxnRefunded, nil, &uid, &now, nil); err != nil {
-		slog.Error("RefundBankTransaction updating txn status failed", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update bank transaction status"})
+	now := time.Now().UTC()
+	updatedTxn, alreadyRefunded, err := atomicRepo.RefundAtomic(c.Request.Context(), pid, txn.ID, uid, now, lines)
+	if err != nil {
+		switch {
+		case errors.Is(err, postgres.ErrBankTransactionNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": "bank transaction not found"})
+		case errors.Is(err, postgres.ErrBankTransactionInvalidState):
+			c.JSON(http.StatusConflict, gin.H{"error": "bank transaction cannot be refunded in its current state"})
+		default:
+			slog.Error("RefundBankTransaction atomic refund failed", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to record financial refund"})
+		}
+		return
+	}
+	if alreadyRefunded {
+		c.JSON(http.StatusOK, gin.H{"transaction": updatedTxn, "status": "already_refunded"})
 		return
 	}
 
-	txn.Status = domain.BankTxnRefunded
-	txn.MatchedBy = &uid
-	txn.MatchedAt = &now
-
-	c.JSON(http.StatusOK, gin.H{"transaction": txn})
+	c.JSON(http.StatusOK, gin.H{"transaction": updatedTxn})
 }
 
 // ListBankAccounts handles GET /owner/bank-accounts.

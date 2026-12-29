@@ -461,7 +461,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		maintConcreteKYCSvc.SetOnVerificationCompleted(recoverHeldHook)
 	}
 
-	financeRepo := postgres.NewFinanceRepo(appPool, scopedDB)
+	financeRepo := postgres.NewFinanceRepo(appPool, scopedDB).WithMaintPool(maintPool)
 	financeSvc := finance.NewService(financeRepo, pub)
 	roiSvc := roisvc.NewService(financeSvc)
 	intelSvc := intelligence.NewService(financeRepo)
@@ -545,7 +545,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	payoutRepo := postgres.NewPayoutRepo(appPool, scopedDB, financeSvc).WithPlatformOpsPool(platformOpsPool)
 	attendanceRepo := postgres.NewAttendanceRepo(scopedDB)
 	attendanceSvc := attendance.NewService(appPool, attendanceRepo, payoutRepo)
-	bankTxnRepo := postgres.NewBankTransactionRepo(scopedDB)
+	bankTxnRepo := postgres.NewBankTransactionRepo(scopedDB).WithPool(appPool)
 	bankAccountRepo := postgres.NewBankAccountRepo(scopedDB)
 	settlementRepo := postgres.NewSettlementRepo(maintPool)
 	maintIntentRepo := postgres.NewPaymentIntentRepo(maintPool).WithTxRole(postgres.DBRoleMaint)

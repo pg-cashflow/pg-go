@@ -29,8 +29,9 @@ func (m *mockBankVerifier) VerifyBankAccountSync(_ context.Context, _ cashfree.B
 }
 
 func verifiedTenantKYCSvc() *fakeKYCSvc {
+	name := "John Doe"
 	return &fakeKYCSvc{statusFn: func(_ context.Context, _ uuid.UUID) (*domain.KYCVerification, *domain.KYCConsent, error) {
-		return &domain.KYCVerification{Status: domain.KYCStatusVerified}, nil, nil
+		return &domain.KYCVerification{Status: domain.KYCStatusVerified, VerifiedLegalName: &name}, nil, nil
 	}}
 }
 

@@ -89,12 +89,6 @@ func (h *Handlers) TenantRegisterRefundAccount(c *gin.Context) {
 		return
 	}
 
-	tenantLegalName := strings.TrimSpace(t.Name)
-	if tenantLegalName == "" {
-		apierr.RespondClientErr(c, http.StatusForbidden, "tenant legal name not registered", apierr.CodeAuthProfileIncomplete)
-		return
-	}
-
 	// Registering a refund destination is a sensitive financial operation. KYC
 	// must be configured, verified, and readable before the bank provider is called.
 	if h.KYCSvc == nil {
@@ -113,11 +107,21 @@ func (h *Handlers) TenantRegisterRefundAccount(c *gin.Context) {
 		return
 	}
 
-	// The bank-name match below compares against the profile name, which the
-	// owner can edit after KYC. A KYC record that already flagged a profile/Aadhaar
-	// name mismatch cannot vouch for that name, so route the tenant to manual review.
+	// A KYC record that flagged a profile/document name mismatch cannot vouch for
+	// the holder name; route to owner review.
 	if ver.NameMismatch {
 		apierr.RespondClientErr(c, http.StatusForbidden, "identity name mismatch: refund account needs owner review", apierr.CodeAuthForbidden)
+		return
+	}
+
+	// F-P1-16: Always match penny-drop against the immutable KYC-attested legal name,
+	// never mutable tenants.name. Fail closed for legacy verified rows lacking verified_legal_name.
+	tenantLegalName := ""
+	if ver.VerifiedLegalName != nil {
+		tenantLegalName = strings.TrimSpace(*ver.VerifiedLegalName)
+	}
+	if tenantLegalName == "" {
+		apierr.RespondClientErr(c, http.StatusForbidden, "verified KYC legal name missing; KYC re-verification or owner review required", apierr.CodeAuthForbidden)
 		return
 	}
 

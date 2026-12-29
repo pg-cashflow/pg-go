@@ -388,6 +388,14 @@ type BankTransactionStore interface {
 	Reclassify(ctx context.Context, tx pgx.Tx, id uuid.UUID, classification string, journalEntryID *uuid.UUID) error
 }
 
+// BankTransactionAtomicExecutor performs single-transaction FOR UPDATE bank statement
+// mutations together with ledger journal writes (F-P1-18).
+type BankTransactionAtomicExecutor interface {
+	ClassifyAtomic(ctx context.Context, propertyID, txnID uuid.UUID, classification string, lines []domain.JournalLine) (*domain.BankTransaction, bool, error)
+	RefundAtomic(ctx context.Context, propertyID, txnID, actorID uuid.UUID, at time.Time, lines []domain.JournalLine) (*domain.BankTransaction, bool, error)
+	ConfirmMatchAtomic(ctx context.Context, propertyID, txnID, dueID, actorID uuid.UUID, at time.Time, lines []domain.JournalLine, settleFn func(ctx context.Context, tx pgx.Tx, txn *domain.BankTransaction) (*domain.Payment, error)) (*domain.BankTransaction, *domain.Payment, bool, error)
+}
+
 type BankAccountStore interface {
 	Create(ctx context.Context, acct *domain.BankAccount) error
 	GetByID(ctx context.Context, id uuid.UUID) (*domain.BankAccount, error)

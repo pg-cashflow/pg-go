@@ -715,7 +715,14 @@ func (s *Service) MarkCashPaid(ctx context.Context, dueID uuid.UUID, amountPaise
 		return nil
 	})
 	if err == nil {
-		s.fireSettle(ctx, out, dueID)
+		if tx, inTx := postgres.TxFromContext(ctx); inTx {
+			pCopy := out
+			postgres.AddPostCommit(ctx, tx, func() {
+				s.fireSettle(context.WithoutCancel(ctx), pCopy, dueID)
+			})
+		} else {
+			s.fireSettle(ctx, out, dueID)
+		}
 	}
 	return out, err
 }
@@ -992,7 +999,14 @@ func (s *Service) settleMatched(
 		if out == nil && txnID != nil && *txnID != "" {
 			out, _ = s.payments.GetByUPITxnID(ctx, *txnID)
 		}
-		s.fireSettle(ctx, out, dueID)
+		if tx, inTx := postgres.TxFromContext(ctx); inTx {
+			pCopy := out
+			postgres.AddPostCommit(ctx, tx, func() {
+				s.fireSettle(context.WithoutCancel(ctx), pCopy, dueID)
+			})
+		} else {
+			s.fireSettle(ctx, out, dueID)
+		}
 	}
 	return out, err
 }

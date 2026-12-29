@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -44,6 +45,26 @@ func (h *Handlers) TenantPatchMe(c *gin.Context) {
 		if name == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "name cannot be empty"})
 			return
+		}
+		if name != strings.TrimSpace(t.Name) && h.KYCSvc != nil {
+			ver, _, kycErr := h.KYCSvc.GetStatus(c.Request.Context(), t.ID)
+			if kycErr != nil {
+				c.Header("Retry-After", "3")
+				apierr.Abort(c, http.StatusServiceUnavailable, "KYC status is temporarily unavailable", apierr.Code("service.unavailable"))
+				return
+			}
+			if ver != nil && (ver.Status == domain.KYCStatusVerified ||
+				ver.Status == domain.KYCStatusPending ||
+				ver.Status == domain.KYCStatusRequestUnknown ||
+				ver.Status == domain.KYCStatusPendingManualReview) {
+				slog.Warn("rejected tenant legal name mutation while KYC active or verified",
+					"tenant_id", t.ID,
+					"property_id", t.PropertyID,
+					"kyc_status", ver.Status,
+				)
+				apierr.RespondClientErr(c, http.StatusConflict, "legal name cannot be changed while KYC verification is active or verified", apierr.CodeAuthForbidden)
+				return
+			}
 		}
 		updatedTenant.Name = name
 	}

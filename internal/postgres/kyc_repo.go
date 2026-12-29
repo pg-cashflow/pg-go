@@ -153,7 +153,7 @@ const (
 		status, failure_reason, qr_status, name_mismatch, attested_photo_bytes, photo_stored,
 		reviewed_by, reviewed_at, rejection_reason, ocr_data::text, document_url,
 		verified_at, expires_at, created_at, updated_at, COALESCE(document_type, 'aadhaar'),
-		cf_reference_id`
+		cf_reference_id, verified_legal_name`
 
 	kycConsentCols = `id, tenant_id, purpose, consent_version, consent_text,
 		consent_text_hash, consent_given_at, ip_address::text, user_agent, revoked_at`
@@ -170,7 +170,7 @@ func (r *KYCRepo) scanKYCVerification(row pgx.Row) (*domain.KYCVerification, err
 		&v.Status, &v.FailureReason, &v.QRStatus, &v.NameMismatch, &v.AttestedPhotoBytes, &v.PhotoStored,
 		&v.ReviewedBy, &v.ReviewedAt, &v.RejectionReason, &v.OCRData, &v.DocumentURL,
 		&v.VerifiedAt, &v.ExpiresAt, &v.CreatedAt, &v.UpdatedAt, &docType,
-		&v.CFReferenceID,
+		&v.CFReferenceID, &v.VerifiedLegalName,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -614,6 +614,7 @@ func (r *KYCRepo) CompleteVerificationTx(
 				hash_key_version = $6,
 				qr_status = $7,
 				name_mismatch = $8,
+				verified_legal_name = COALESCE(verified_legal_name, CASE WHEN NOT $8 THEN NULLIF(BTRIM((SELECT name FROM public.tenants WHERE id = tenant_id)), '') ELSE NULL END),
 				attested_photo_bytes = $9,
 				photo_stored = $10,
 				verified_at = $11,
@@ -2191,6 +2192,7 @@ func (r *KYCRepo) ApproveManualReviewTx(
 		updated, err = r.scanKYCVerification(tx.QueryRow(ctx, `
 			UPDATE kyc_verification
 			SET status = 'verified',
+				verified_legal_name = COALESCE(verified_legal_name, CASE WHEN NOT name_mismatch THEN NULLIF(BTRIM((SELECT name FROM public.tenants WHERE id = tenant_id)), '') ELSE NULL END),
 				duplicate_detected = $5,
 				reviewed_by = $2,
 				reviewed_at = $3,

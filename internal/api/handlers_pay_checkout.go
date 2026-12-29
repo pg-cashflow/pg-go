@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/apierr"
+	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/collector"
 	"github.com/pg-cashflow/pg-go/internal/domain"
@@ -400,12 +401,31 @@ func (h *Handlers) TenantDuePayVerify(c *gin.Context) {
 // and owner order verification. It verifies a checkout order return from Cashfree using
 // the order_id, ensuring that the order belongs to the authenticated tenant or owner property.
 func (h *Handlers) TenantOrderPayVerify(c *gin.Context) {
-	t := tenantFromContext(c)
+	var t *domain.Tenant
+	if v, ok := c.Get(auth.ContextTenantKey); ok {
+		t, _ = v.(*domain.Tenant)
+	}
 	var pid uuid.UUID
 	var isOwner bool
 	if t == nil {
+		claims, ok := auth.ClaimsFromContext(c)
+		if !ok || claims == nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		if claims.Role == domain.RoleTenant {
+			c.JSON(http.StatusForbidden, gin.H{"error": "access revoked"})
+			return
+		}
+		if claims.Role != domain.RoleOwner && claims.Role != domain.RoleManager {
+			c.JSON(http.StatusForbidden, gin.H{"error": "forbidden"})
+			return
+		}
 		pid, isOwner = propertyIDFromClaims(c)
-		if !isOwner || pid == uuid.Nil {
+		if !isOwner {
+			return // propertyIDFromClaims already wrote error response
+		}
+		if pid == uuid.Nil {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
 			return
 		}
