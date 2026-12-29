@@ -84,14 +84,18 @@ const (
 )
 
 // IsBlockingManualSettlement reports whether a payment intent in this status
-// represents an active, uncertain, or already-paid gateway lifecycle that must
-// fence manual cash settlement (ADR-038).
+// represents an active, uncertain, already-paid, or unrecognized gateway
+// lifecycle that must fence manual cash settlement (ADR-038). Unknown or empty
+// statuses fail closed (return true) so an older instance cannot bypass fencing
+// when a new provider state is introduced.
 func (s PaymentIntentStatus) IsBlockingManualSettlement() bool {
 	switch s {
 	case IntentInitiating, IntentCreated, IntentDispatchUnknown, IntentNeedsReview, IntentPaid:
 		return true
-	default:
+	case IntentExpired, IntentFailed, IntentSuperseded:
 		return false
+	default:
+		return true
 	}
 }
 

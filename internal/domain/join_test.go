@@ -15,8 +15,8 @@ func TestPaymentIntentStatus_IsBlockingManualSettlement(t *testing.T) {
 		{IntentExpired, false},
 		{IntentFailed, false},
 		{IntentSuperseded, false},
-		{PaymentIntentStatus("unknown"), false},
-		{PaymentIntentStatus(""), false},
+		{PaymentIntentStatus("unknown"), true},
+		{PaymentIntentStatus(""), true},
 	}
 
 	for _, tc := range tests {
