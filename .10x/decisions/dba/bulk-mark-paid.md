@@ -2,49 +2,301 @@
 
 **Date:** 2026-12-29
 **Feature:** `bulk-mark-paid`
-**Status:** Proposed (Phase 2 complete; awaiting Phase 3 package approval)
+**Status:** Proposed (Phase 2 amended to resolve C1–C5 and Migration 196/197 review findings; awaiting review before Phase 4 authorization)
 **Canonical ADR:** `docs/adr/038-bulk-mark-paid-atomic-batch.md`
-**Target Migration:** `migrations/196_bulk_mark_paid_batches.sql` (not yet written — Phase 4 only)
+**Canonical Spec:** `.10x/specs/2026-12-29-bulk-mark-paid-design.md`
+**Target Migrations:** `migrations/196_bulk_mark_paid_batches.sql`, `migrations/197_payments_batch_ref_index.sql`, and `migrations/198_validate_payments_bulk_batch_fk.sql` (not yet written — Phase 4 only)
 
-## Schema Design
+---
 
-### 1. New Table: `bulk_mark_paid_batches`
-- `id UUID PRIMARY KEY DEFAULT gen_random_uuid()` — also serves as `otp_requests.batch_id` FK/binding.
-- `batch_ref TEXT NOT NULL UNIQUE` — human-readable opaque server reference (`bulk_cash_<YYYYMMDDHHMMSS>_<hex>`).
-- `property_id UUID NOT NULL REFERENCES properties(id)`
-- `actor_user_id UUID NOT NULL REFERENCES users(id)`
-- `status TEXT NOT NULL CHECK (status IN ('previewed','confirmed','expired','conflicted'))`
-- `due_ids UUID[] NOT NULL`
-- `snapshot_items JSONB NOT NULL` — deterministic sorted array of `{due_id, tenant_id, amount_paise, expected_status}`.
-- `payload_hash TEXT NOT NULL` — SHA-256 hex digest of canonical snapshot.
-- `expected_total_paise BIGINT NOT NULL CHECK (expected_total_paise > 0)`
-- `idempotency_key TEXT`
-- `settled_count INT`
-- `total_settled_paise BIGINT`
-- `committed_response_json JSONB`
-- `expires_at TIMESTAMPTZ NOT NULL`
-- `confirmed_at TIMESTAMPTZ`
-- `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
+## 1. Verified `div_dev` Schema & Role Baseline
 
-### 2. Indexes & Constraints
-- `ux_bulk_mark_paid_batches_prop_idem ON bulk_mark_paid_batches (property_id, idempotency_key) WHERE idempotency_key IS NOT NULL` — enforces durable per-property idempotency uniqueness.
-- `idx_bulk_mark_paid_batches_prop_status_exp ON bulk_mark_paid_batches (property_id, status, expires_at)` — supports scoped lookup and non-destructive expiry sweeps (`WHERE status = 'previewed' AND expires_at < NOW()`; NEVER deletes `status = 'confirmed'`).
-- `payments.batch_ref TEXT REFERENCES bulk_mark_paid_batches(batch_ref)` (nullable) + partial index `idx_payments_batch_ref ON payments (batch_ref) WHERE batch_ref IS NOT NULL`.
-- **RLS:** Enable & `FORCE ROW LEVEL SECURITY` on `bulk_mark_paid_batches` with property-scoped policy matching `pgapp_app` (and appropriate grants for `pgapp_app`, `pgapp_worker`, `pgapp_maint` per ADR-018/020/030).
+Every constraint, role, and policy in this document was verified directly against `div_dev`:
+- `payments` (`migrations/001_initial.sql`, `045`, `046`, `141`, `163`, `180`): `property_id UUID NOT NULL REFERENCES properties(id)`, `uq_payments_id_property UNIQUE (id, property_id)`.
+- Runtime roles (`internal/postgres/dbtx.go:57-73`, `migrations/058, 069, 138, 188, 192, 194`): `pgapp_app`, `pgapp_maint`, `pgapp_worker`, `pgapp_platform_ops`.
+- Inherited default privileges (`migrations/057, 058, 069`): `ALTER DEFAULT PRIVILEGES` automatically grants table DML to `pgapp_app`, `pgapp_maint`, and `pgapp_worker` on newly created tables. Therefore, `196_bulk_mark_paid_batches.sql` MUST explicitly `REVOKE ALL` from `PUBLIC, pgapp_app, pgapp_worker, pgapp_platform_ops, pgapp_maint` before issuing minimal grants (pattern: `migrations/192_webhook_idempotency_claims_rls.sql`).
+- PG18 OR short-circuit trap (`migrations/183, 188, 189`): RLS expressions combining `IS NULL` and `::uuid` MUST wrap `NULLIF(current_setting('app.current_property_id', true), '')` inside the `::uuid` cast so empty-string GUC resets never raise `SQLSTATE 22P02`.
+- Migration static linter (`internal/postgres/migration_gate07_test.go:264-276`): Migrations `> 193` MUST use `SET LOCAL lock_timeout = '5s';` (never session-level `SET lock_timeout`), and `CREATE INDEX` on existing tables MUST use `CONCURRENTLY` in a separate `-- migrate:no-transaction` single-statement migration.
+- Non-transactional runner (`internal/postgres/db.go:447-505`): `-- migrate:no-transaction` files MUST contain exactly one SQL statement and MUST execute over an unpooled direct connection (`DIRECT_URL` / `DATABASE_URL_UNPOOLED`); `Migrate()` fails closed on `-pooler.` / PgBouncer endpoints.
+- Background workers (`internal/app/bootstrap.go:973-981`, `cmd/*`): `runDaily` executes on `maintPool` (`pgapp_maint`). Zero `pgapp_worker` jobs touch `bulk_mark_paid_batches`.
 
-## Query & Lock Budget Assessment
+---
 
-- **Deadlock safety:** Exact match to `internal/postgres/intent_repo.go:265-336`:
-  1. `bulk_mark_paid_batches` (`FOR UPDATE`, Level 0 — exclusive to this flow)
-  2. `tenants` (`WHERE id = ANY($1) ORDER BY id ASC FOR UPDATE`, Level 1)
-  3. `dues` (`WHERE id = ANY($1) ORDER BY due_date ASC, id ASC FOR UPDATE`, Level 2)
-  4. `payment_intent_quarantine` (`status <> 'resolved' AND due_ids && $1::uuid[]`) + `payment_intents` / `payment_intent_dues` blocking check (Level 2.5)
-  5. `otp_requests` (`UPDATE ... WHERE id=$1 AND used=FALSE`, Level 2.6)
-  6. `dues` UPDATE, `payments` INSERT, `events` INSERT, `bulk_mark_paid_batches` UPDATE (Level 3)
-- **Lock duration bound:** 50-due hard cap + `SET LOCAL lock_timeout = '5s'`. Existing indexes on `payment_intents(due_id)`, `payment_intent_dues(due_id)`, and `payment_intent_quarantine` (GIN on `due_ids` or small active set) keep Level 2.5 lookups sub-millisecond. Verify query plans with `EXPLAIN ANALYZE` in Phase 4/5 on PG17.
+## 2. Authoritative Migration `196_bulk_mark_paid_batches.sql` DDL
 
-## Migration Safety & Rollback Plan
+```sql
+-- Migration 196: Create bulk_mark_paid_batches with FORCE ROW LEVEL SECURITY,
+-- composite property-scoped idempotency/batch invariants, and payments.batch_ref linkage.
 
-- **Expand-only DDL:** Creating a new table + adding a nullable column with a partial index is backward-compatible with running code.
-- **Lock safety:** Start migration `196_bulk_mark_paid_batches.sql` with `SET lock_timeout = '5s';` so `TestGate07_LockSafetyStaticLinter` passes. On `payments`, adding a nullable column without a non-constant default is metadata-only in PG17; creating the partial index on `WHERE batch_ref IS NOT NULL` is near-instant on existing rows (0 matching rows).
-- **Rollback plan:** If Phase 4/5 rollback is ever needed before production launch, drop `idx_payments_batch_ref`, drop `payments.batch_ref`, and drop `bulk_mark_paid_batches` (safe only when 0 committed production batches exist; once production launches, forward-fix only — never drop committed financial audit rows).
+SET LOCAL lock_timeout = '5s';
+
+CREATE TABLE IF NOT EXISTS public.bulk_mark_paid_batches (
+    id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    batch_ref               TEXT NOT NULL,
+    property_id             UUID NOT NULL REFERENCES public.properties(id),
+    actor_user_id           UUID NOT NULL REFERENCES public.users(id),
+    status                  TEXT NOT NULL CHECK (status IN ('previewed', 'confirmed', 'expired', 'conflicted')),
+    due_ids                 UUID[] NOT NULL CHECK (CARDINALITY(due_ids) BETWEEN 1 AND 50),
+    snapshot_items          JSONB NOT NULL,
+    payload_hash            TEXT NOT NULL,
+    expected_total_paise    BIGINT NOT NULL CHECK (expected_total_paise > 0),
+    idempotency_key         TEXT,
+    request_fingerprint     TEXT,
+    settled_count           INT,
+    total_settled_paise     BIGINT,
+    committed_response_json JSONB,
+    expires_at              TIMESTAMPTZ NOT NULL,
+    confirmed_at            TIMESTAMPTZ,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    CONSTRAINT uq_bulk_mark_paid_batches_batch_ref
+        UNIQUE (batch_ref),
+    CONSTRAINT uq_bulk_mark_paid_batches_property_batch_ref
+        UNIQUE (property_id, batch_ref),
+    CONSTRAINT uq_bulk_mark_paid_idempotency
+        UNIQUE (property_id, actor_user_id, idempotency_key),
+    CONSTRAINT chk_bulk_mark_paid_confirmed_fields CHECK (
+        status <> 'confirmed'
+        OR (
+            idempotency_key IS NOT NULL
+            AND request_fingerprint IS NOT NULL
+            AND settled_count IS NOT NULL
+            AND total_settled_paise IS NOT NULL
+            AND committed_response_json IS NOT NULL
+            AND confirmed_at IS NOT NULL
+        )
+    )
+);
+
+-- Supporting indexes (property_id is already leading column of uq_bulk_mark_paid_batches_property_batch_ref
+-- and uq_bulk_mark_paid_idempotency; add actor_user_id FK index and expiry/status sweep index).
+CREATE INDEX IF NOT EXISTS idx_bulk_mark_paid_batches_prop_status_exp
+    ON public.bulk_mark_paid_batches (property_id, status, expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_bulk_mark_paid_batches_actor_user_id
+    ON public.bulk_mark_paid_batches (actor_user_id);
+
+-- Counter inherited ALTER DEFAULT PRIVILEGES (migrations 057/058/069) before applying least-privilege grants.
+REVOKE ALL PRIVILEGES ON TABLE public.bulk_mark_paid_batches
+    FROM PUBLIC, pgapp_app, pgapp_worker, pgapp_platform_ops, pgapp_maint;
+
+GRANT SELECT, INSERT, UPDATE ON TABLE public.bulk_mark_paid_batches TO pgapp_app;
+GRANT SELECT, UPDATE, DELETE ON TABLE public.bulk_mark_paid_batches TO pgapp_maint;
+
+-- pgapp_worker and pgapp_platform_ops intentionally receive ZERO grants and ZERO policies.
+ALTER TABLE public.bulk_mark_paid_batches ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bulk_mark_paid_batches FORCE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS bulk_mark_paid_batches_app_select ON public.bulk_mark_paid_batches;
+DROP POLICY IF EXISTS bulk_mark_paid_batches_app_insert ON public.bulk_mark_paid_batches;
+DROP POLICY IF EXISTS bulk_mark_paid_batches_app_update ON public.bulk_mark_paid_batches;
+DROP POLICY IF EXISTS bulk_mark_paid_batches_maint_select ON public.bulk_mark_paid_batches;
+DROP POLICY IF EXISTS bulk_mark_paid_batches_maint_update ON public.bulk_mark_paid_batches;
+DROP POLICY IF EXISTS bulk_mark_paid_batches_maint_delete ON public.bulk_mark_paid_batches;
+
+-- pgapp_app: strictly property-scoped. Do NOT add `AND status = 'previewed'` to the UPDATE
+-- USING clause: PostgreSQL evaluates FOR UPDATE policies during `SELECT ... FOR UPDATE`,
+-- which would hide `confirmed` and `expired` rows from C4 Steps 0a/0b (breaking `200` pre-OTP
+-- replay, `409 bulkIdempotencyConflict`, `409 bulkBatchAlreadyConfirmed`, and `410 bulkPreviewExpired`).
+-- Confirmed-row immutability is enforced instead by `trg_bulk_mark_paid_batches_immutable` below
+-- (plus `WHERE status = 'previewed'` on Confirm's UPDATE statement).
+CREATE POLICY bulk_mark_paid_batches_app_select ON public.bulk_mark_paid_batches
+    FOR SELECT
+    TO pgapp_app
+    USING (
+        property_id = NULLIF(current_setting('app.current_property_id', true), '')::uuid
+    );
+
+CREATE POLICY bulk_mark_paid_batches_app_insert ON public.bulk_mark_paid_batches
+    FOR INSERT
+    TO pgapp_app
+    WITH CHECK (
+        property_id = NULLIF(current_setting('app.current_property_id', true), '')::uuid
+    );
+
+CREATE POLICY bulk_mark_paid_batches_app_update ON public.bulk_mark_paid_batches
+    FOR UPDATE
+    TO pgapp_app
+    USING (
+        property_id = NULLIF(current_setting('app.current_property_id', true), '')::uuid
+    )
+    WITH CHECK (
+        property_id = NULLIF(current_setting('app.current_property_id', true), '')::uuid
+    );
+
+-- pgapp_maint: PG18 NULLIF guard; maintenance UPDATE/DELETE restricted strictly to ('previewed', 'expired') rows.
+-- Confirmed ('confirmed') and conflicted audit rows cannot be modified or deleted even by pgapp_maint.
+CREATE POLICY bulk_mark_paid_batches_maint_select ON public.bulk_mark_paid_batches
+    FOR SELECT
+    TO pgapp_maint
+    USING (
+        NULLIF(current_setting('app.current_property_id', true), '') IS NULL
+        OR property_id = NULLIF(current_setting('app.current_property_id', true), '')::uuid
+    );
+
+CREATE POLICY bulk_mark_paid_batches_maint_update ON public.bulk_mark_paid_batches
+    FOR UPDATE
+    TO pgapp_maint
+    USING (
+        (
+            NULLIF(current_setting('app.current_property_id', true), '') IS NULL
+            OR property_id = NULLIF(current_setting('app.current_property_id', true), '')::uuid
+        )
+        AND status IN ('previewed', 'expired')
+    )
+    WITH CHECK (
+        (
+            NULLIF(current_setting('app.current_property_id', true), '') IS NULL
+            OR property_id = NULLIF(current_setting('app.current_property_id', true), '')::uuid
+        )
+        AND status IN ('previewed', 'expired')
+    );
+
+CREATE POLICY bulk_mark_paid_batches_maint_delete ON public.bulk_mark_paid_batches
+    FOR DELETE
+    TO pgapp_maint
+    USING (
+        (
+            NULLIF(current_setting('app.current_property_id', true), '') IS NULL
+            OR property_id = NULLIF(current_setting('app.current_property_id', true), '')::uuid
+        )
+        AND status IN ('previewed', 'expired')
+    );
+
+-- Immutability guard: block UPDATE or DELETE on any confirmed batch across ALL runtime roles
+-- (including pgapp_app and pgapp_maint) while permitting SELECT ... FOR UPDATE visibility.
+CREATE OR REPLACE FUNCTION public.enforce_bulk_mark_paid_batches_immutability()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+    IF OLD.status = 'confirmed' THEN
+        RAISE EXCEPTION 'bulk_mark_paid_batches row % is confirmed and immutable', OLD.batch_ref
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_bulk_mark_paid_batches_immutable ON public.bulk_mark_paid_batches;
+CREATE TRIGGER trg_bulk_mark_paid_batches_immutable
+    BEFORE UPDATE OR DELETE ON public.bulk_mark_paid_batches
+    FOR EACH ROW
+    EXECUTE FUNCTION public.enforce_bulk_mark_paid_batches_immutability();
+
+-- Additive nullable linkage on payments + composite DB-enforced property isolation FK (NOT VALID in 196;
+-- validated separately in Migration 198 after 196 commits so VALIDATE runs under SHARE UPDATE EXCLUSIVE).
+ALTER TABLE public.payments
+    ADD COLUMN IF NOT EXISTS batch_ref TEXT;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conrelid = 'public.payments'::regclass
+          AND conname = 'fk_payments_bulk_batch'
+    ) THEN
+        ALTER TABLE public.payments
+            ADD CONSTRAINT fk_payments_bulk_batch
+            FOREIGN KEY (property_id, batch_ref)
+            REFERENCES public.bulk_mark_paid_batches (property_id, batch_ref)
+            ON DELETE RESTRICT
+            NOT VALID;
+    END IF;
+END;
+$$;
+```
+
+### Design Notes on `196` Constraints & Outbox Tables
+1. **Composite FK (`fk_payments_bulk_batch`)**: Because PostgreSQL `MATCH SIMPLE` skips composite FK checks if *any* column is `NULL` (`batch_ref IS NULL` for non-bulk payments), existing cash/UPI/Cashfree payments with `batch_ref IS NULL` pass with zero backfill, while any payment carrying a non-null `batch_ref` MUST match a `bulk_mark_paid_batches` row belonging to the exact same `property_id`. `ON DELETE RESTRICT` provides hard database-level protection against deleting any referenced batch.
+2. **Idempotency Uniqueness (`uq_bulk_mark_paid_idempotency`)**: Defined as `UNIQUE (property_id, actor_user_id, idempotency_key)` using standard SQL `NULLS DISTINCT` semantics so multiple unconfirmed `previewed` rows (`idempotency_key IS NULL`) coexist freely while any non-null `(property_id, actor_user_id, idempotency_key)` tuple is strictly unique.
+3. **Outbox Grants Verified**: `outbox_events` (`migrations/131_outbox_app_least_privilege.sql`) already grants `SELECT, INSERT` (`property_id` RLS) + `USAGE` on `outbox_events_id_seq` to `pgapp_app`, while `notification.Dispatcher` drains on `maintPool` (`pgapp_maint`). `ledger_outbox_events` is enqueued inside `PaymentRepo.Create` on `pgapp_app` and processed by `LedgerOutboxWorker`. No grant changes to outbox tables are needed.
+
+---
+
+## 3. Authoritative Migration `197_payments_batch_ref_index.sql` DDL
+
+```sql
+-- migrate:no-transaction
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_payments_property_batch_ref
+    ON public.payments (property_id, batch_ref)
+    WHERE batch_ref IS NOT NULL;
+```
+
+- **Why separate single-statement `-- migrate:no-transaction` file:**
+  1. `internal/postgres/migration_gate07_test.go:264-276` (`F-P2-03`) forbids non-concurrent `CREATE INDEX` on existing tables (`payments`) in migrations `> 193`.
+  2. `internal/postgres/db.go:447-464` enforces one SQL statement per `-- migrate:no-transaction` file so PostgreSQL does not wrap multi-statement queries in an implicit transaction (`SQLSTATE 25001`).
+  3. **Operator requirement:** `db.go:467-473` fails closed if `-- migrate:no-transaction` runs against a pooled endpoint (`-pooler.` / PgBouncer / simple protocol). `cmd/migrate`, `AUTO_MIGRATE=1`, and `REQUIRE_DB=1` test runs applying `197` MUST provide an unpooled `DIRECT_URL` / `DATABASE_URL_UNPOOLED`.
+
+---
+
+## 3A. Authoritative Migration `198_validate_payments_bulk_batch_fk.sql` DDL
+
+```sql
+SET LOCAL lock_timeout = '5s';
+
+ALTER TABLE public.payments
+    VALIDATE CONSTRAINT fk_payments_bulk_batch;
+```
+
+- **Why `VALIDATE CONSTRAINT` MUST live in `198` (not `196`):** In `196`, `ALTER TABLE public.payments ADD COLUMN IF NOT EXISTS batch_ref TEXT;` acquires `ACCESS EXCLUSIVE` on `payments` and holds that lock until `196`'s transaction commits. Placing `VALIDATE CONSTRAINT` in `196` would force the full-table scan under `196`'s already-held `ACCESS EXCLUSIVE` lock, blocking all concurrent reads and writes on `payments`. Moving `VALIDATE CONSTRAINT` into `198` after `196` (and `197`) commits ensures `VALIDATE CONSTRAINT` runs strictly under `SHARE UPDATE EXCLUSIVE`, permitting concurrent `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on `payments`.
+
+---
+
+## 4. C1 Lock Hierarchy & Cross-Path Deadlock Analysis
+
+All participating concurrent writers acquire row locks strictly in monotonic level order inside a single PostgreSQL transaction:
+
+| Lock Level | Object / Resource | Bulk Mark-Paid Confirm (`pgapp_app`) | Cashfree `ClaimInitiatingIntent` (`intent_repo.go:265-350`) | Webhook `SettleGatewayOrder` (`order_settlement.go:530-980`) | Receipt & Quarantine Resolution (`payment_repo.go:891-1120`, `handlers_owner_unapplied.go:416-580`) |
+|---|---|---|---|---|---|
+| **-1** | Transaction Advisory Lock | `pg_advisory_xact_lock(hashtextextended('bulk_mark_paid:' \|\| prop \|\| ':' \|\| actor \|\| ':' \|\| idem_key, 0))` | — | `pg_advisory_xact_lock(hashtextextended('cf_unmatched:' \|\| cf_payment_id, 0))` | — |
+| **0a** | Gateway Receipt / Webhook Dedup | — | — | `unmatched_gateway_receipts` (`ORDER BY created_at DESC, id ASC LIMIT 1 FOR UPDATE`), then drop role to `pgapp_app`, `processed_webhook_events` | `unmatched_gateway_receipts` (`WHERE id = $1 FOR UPDATE`) |
+| **0b** | Batch Row (short-circuited) | **Step 1a:** `bulk_mark_paid_batches` by `(property_id, actor_user_id, idempotency_key) FOR UPDATE`. **Stop immediately on hit.** **Step 1b (only if 1a empty):** by `(batch_ref, property_id) FOR UPDATE`. | — | — | — |
+| **1** | Tenants | `tenants` `WHERE id = ANY($1) AND property_id = $2 ORDER BY id ASC FOR UPDATE` | `tenants` `WHERE id = $1 FOR UPDATE` | `tenants` `WHERE id = $1 FOR UPDATE` | `tenants` `WHERE id = $1 FOR UPDATE` |
+| **2** | Dues | `dues` `WHERE id = ANY($1) AND property_id = $2 ORDER BY due_date ASC, id ASC FOR UPDATE` | `dues` `WHERE id = ANY($1) ORDER BY due_date ASC, id ASC FOR UPDATE` | `dues` via `GetDuesSnapshot` (`ORDER BY due_date ASC, id ASC`) | Refund path locks `dues` after `tenants`; credit path skips `dues` |
+| **2.5a** | Quarantine Queue | `payment_intent_quarantine` `WHERE status <> 'resolved' AND due_ids && $1::uuid[] ORDER BY created_at ASC, id ASC FOR UPDATE` (**no `LIMIT 1`**) | **Phase 4 fix (`intent_repo.go:330-335,488-493`):** update `ORDER BY created_at ASC LIMIT 1 FOR UPDATE` to `ORDER BY created_at ASC, id ASC FOR UPDATE` | — | — |
+| **2.5b** | Payment Intents | `payment_intents` `WHERE status IN ('initiating','created','dispatch_unknown','needs_review','paid') AND (due_id = ANY($1) OR id IN (SELECT payment_intent_id FROM payment_intent_dues WHERE due_id = ANY($1))) ORDER BY id ASC FOR UPDATE` | `payment_intents` (`FOR UPDATE`) | `payment_intents` (`FOR UPDATE`) | — |
+| **2.6** | Step-Up OTP Consumption | `txCtx := postgres.ContextWithTx(ctx, tx)` -> `VerifyStepUpOTPSpecific` -> `IncrementAttempts` (`r.pool`) -> `otp_requests` (`UPDATE ... SET used = TRUE WHERE id = $1 AND used = FALSE` via `TxFromContext(txCtx)`) | — | — | — |
+| **3** | Financial & Audit Writes | `dues` UPDATE -> `PaymentRepo.Create` (`payments` INSERT w/ `batch_ref` + `payment_allocations` upsert + `ledger_outbox_events` INSERT) -> `events` INSERT -> `outbox_events` INSERT -> `bulk_mark_paid_batches` UPDATE (`status='confirmed'`) | `payment_intents` INSERT (`initiating`) + `payment_intent_dues` INSERT | `dues` UPDATE -> `PaymentRepo.Create` -> `payment_intents` UPDATE | `payments` / `payment_allocations` / `gateway_refunds` -> `unmatched_gateway_receipts` UPDATE -> `resolveQuarantineIfReceiptsAreClosed` (`payment_intent_quarantine` UPDATE at end) |
+
+### Deadlock-Freedom Proof
+1. **No cycle between two Bulk Confirm transactions:** Level -1 serializes identical `(property_id, actor_user_id, idempotency_key)` requests before any table lock. For distinct keys, Step 1a vs Step 1b strictly locks at most **one** `bulk_mark_paid_batches` row per tx (short-circuit prevents locking row K then row B). Overlapping dues acquire `tenants` in `id ASC` order, then `dues` in `(due_date ASC, id ASC)` order, then `payment_intent_quarantine` in `(created_at ASC, id ASC)` order (`id` is `BIGSERIAL PRIMARY KEY`, breaking timestamp ties), then `payment_intents` in `id ASC` order.
+2. **No cycle with Cashfree `ClaimInitiatingIntent`:** Both paths lock `tenants (id ASC)` -> `dues (due_date ASC, id ASC)` -> `payment_intent_quarantine (created_at ASC, id ASC)` -> `payment_intents (id ASC)`. Fixing `intent_repo.go:330-335,488-493` eliminates non-deterministic `created_at` tie ordering on quarantine rows.
+3. **No cycle with Webhook Settlement (`SettleGatewayOrder`):** Webhook holds `unmatched_gateway_receipts` (Level 0a, disjoint from Bulk Confirm) before `tenants -> dues -> payment_intents` (Levels 1 -> 2 -> 2.5b), matching Bulk Confirm's downward order.
+4. **No cycle with Receipt & Quarantine Resolution:** `ResolveUnmatchedReceiptAsCredit` and `processRefundUnappliedReceipt` lock `unmatched_gateway_receipts` -> `tenants` -> (`dues` -> `payments`) -> and update `payment_intent_quarantine` *at the end* (`resolveQuarantineIfReceiptsAreClosed`), never acquiring `tenants` or `dues` while holding a `payment_intent_quarantine` lock.
+
+---
+
+## 5. Cleanup Protection & Forward Recovery Strategy
+
+1. **Automated Cleanup (`runDaily` on `pgapp_maint` in `internal/app/bootstrap.go:981`):**
+   - Step A (expire stale previews): `UPDATE public.bulk_mark_paid_batches SET status = 'expired' WHERE status = 'previewed' AND expires_at < NOW() - INTERVAL '1 hour';`
+   - Step B (purge expired unconfirmed previews): `DELETE FROM public.bulk_mark_paid_batches WHERE status IN ('previewed', 'expired') AND expires_at < NOW() - INTERVAL '30 days';`
+   - **Four-layer protection against deleting or mutating committed audit records:**
+     1. Cleanup predicate strictly filters `status IN ('previewed', 'expired')`.
+     2. `pgapp_maint` RLS `UPDATE` and `DELETE` policies enforce `status IN ('previewed', 'expired')`, and `pgapp_app` has zero `DELETE` privilege or policy.
+     3. `trg_bulk_mark_paid_batches_immutable` (`BEFORE UPDATE OR DELETE`) rejects any mutation or deletion whenever `OLD.status = 'confirmed'` across all runtime roles (`pgapp_app` and `pgapp_maint`), while `pgapp_app`'s `UPDATE` policy permits `SELECT ... FOR UPDATE` on `confirmed` rows for C4 Steps 0a/0b and Confirm's `UPDATE` also filters `WHERE status = 'previewed'`.
+     4. `fk_payments_bulk_batch` (`ON DELETE RESTRICT`) blocks deletion of any batch row referenced by `payments` at the storage-engine level.
+2. **Forward Recovery Strategy:**
+   - **Pre-production (0 confirmed production batches):** Revert code and issue a new forward migration dropping `idx_payments_property_batch_ref`, `fk_payments_bulk_batch`, `payments.batch_ref`, `trg_bulk_mark_paid_batches_immutable`, `enforce_bulk_mark_paid_batches_immutability()`, and `bulk_mark_paid_batches` (never edit applied `196`/`197`/`198` files).
+   - **Post-production launch (any confirmed batch exists):** **Forward-fix only.** Never drop `bulk_mark_paid_batches` or `payments.batch_ref`. If a schema defect or operational incident occurs, disable new confirmations via feature/route guard while preserving existing `confirmed` rows for idempotent replay, audit, and `fk_payments_bulk_batch` integrity; repair via additive forward migrations only.
+
+---
+
+## 6. Production-Scale Online Lock & Load Verification Plan
+
+`SET LOCAL lock_timeout = '5s';` alone prevents runaway DDL lock queues from hanging the app, **but is NOT proof of online safety under production load**. Phase 4/5 MUST verify online safety on PG17 across Migrations `196`–`198` as follows:
+1. **DDL Lock-Mode Verification (`196` -> `197` -> `198`):**
+   - `196` `ADD COLUMN batch_ref TEXT` (no non-constant default): metadata-only `ACCESS EXCLUSIVE` (<1 ms) in PG17.
+   - `196` `ADD CONSTRAINT fk_payments_bulk_batch ... NOT VALID`: brief metadata-only check without scanning `payments`; `196` commits immediately without running `VALIDATE CONSTRAINT`.
+   - `197` `CREATE INDEX CONCURRENTLY`: acquires `SHARE UPDATE EXCLUSIVE` only, never blocking OLTP reads/writes on `payments`.
+   - `198` `VALIDATE CONSTRAINT fk_payments_bulk_batch`: runs in its own transaction after `196` commits, acquiring only `SHARE UPDATE EXCLUSIVE` (permits concurrent `SELECT`, `INSERT`, `UPDATE`, `DELETE` on `payments` while scanning).
+2. **Concurrent Production-Scale Load Verification (`REQUIRE_DB=1` + `DIRECT_URL`):**
+   - Seed `payments` (e.g., >= 100k rows), `dues`, `tenants`, `payment_intents`, and `payment_intent_quarantine` in a test database.
+   - Run continuous concurrent writers (`PaymentRepo.Create`, `ClaimInitiatingIntent`, `BulkCashService.Confirm`) in background goroutines while applying `196` -> `197` -> `198` over `DIRECT_URL`.
+   - Assert zero blocked OLTP transactions > 50 ms, zero `deadlock_detected` (`40P01`) errors, and inspect `EXPLAIN (ANALYZE, BUFFERS)` on Level 2.5 quarantine/intent fence queries and `idx_payments_property_batch_ref` lookups to verify index-only / bitmap-index scans (`< 2 ms` per 50-due batch).
