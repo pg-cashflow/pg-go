@@ -15,3 +15,17 @@
 | 7 | Git scope | Bounded strictly to `.agents/skills/parallel-tdd/SKILL.md`, `.agents/skills/parallel-tdd/scripts/claim-lock.ps1`, `.agents/skills/parallel-tdd/scripts/preflight.ps1`, `.agents/skills/parallel-tdd/scripts/test-helpers.ps1`, and `.sixth-sense/work/skill-workflow-implementation/closeout-report.md` in the working tree (on top of the prior workflow integration commits on `div_dev`). Zero edits to Go source, SQL migrations, `CONTRACT.md`, CI workflows, `pg-go/web/`, sibling `pg-react/`, deployment config, or `.env*` files. |
 | 8 | Remaining risks | Claim locks coordinate linked worktrees sharing one local Git common directory (not separate clones or machines) and fail closed on stale/lost-token locks requiring HITL recovery. Non-loopback PostgreSQL DNS aliases are not resolved locally (use one canonical host name per endpoint). Parallel Integration workers forbid secondary `TEST_*_DATABASE_URL` overrides (use serialized integration for split maintenance/worker DB tests). Working-tree edits remain uncommitted on `div_dev` for your final inspection. |
 | 9 | Deployment | **HOLD.** No `git push`, remote PR, release-branch merge, production access, or deployment was performed or authorized. |
+
+## Follow-up docs-only integration (8-source skill audit)
+
+**State:** Uncommitted on `div_dev` for inspection; zero PowerShell scripts, Go files, SQL migrations, or product code modified.
+
+- **Source audit:** All 8 supplied documents (`Pre-PR Code Review`, `Diagnose`, `Release It!`, `Test-Driven Development` + `Refactoring` + `Legacy Code`, `Parallel TDD`, `To Issues`, `Triage`, `Stress-Tester`) were audited read-only against `.agents/skills/`. Existing `pg-go` conventions (PowerShell 5.1, local Markdown issues under `.sixth-sense/issues/`, Antigravity `invoke_subagent`, `AGENTS.md`, read-only review, and `--no-ship`) were preserved.
+- **Additions integrated (docs-only):**
+  1. `.agents/skills/parallel-tdd/SKILL.md`: added **HITL-reachability partial runs** (`runnable` vs `deferred` transitive `blocked_by` partition, local-only `--no-ship`, parent PRD stays open while slices are deferred).
+  2. `.agents/skills/parallel-tdd/SKILL.md`: added **Structured halt RCA** (common header, agent failure, unresolvable merge conflict with `same-wave overlap` vs `cross-wave drift`, zero-progress classification, coverage-round exhaustion).
+  3. `.agents/skills/parallel-tdd/SKILL.md`: added **Safe stale-worktree cleanup** (PowerShell 5.1, `_done/` issues only, clean tree only, no `--force`, no `-D`, never auto-delete `.lock.json`).
+  4. `.agents/skills/triage/SKILL.md`: added **Needs-info / blocked candidate follow-up template** (`What we've established so far` / `What we still need`) for local Markdown inbox/blocked records.
+- **Excluded upstream conflicts:** `--auto` review auto-commit/revert, `gh pr create` / auto-push, GitHub project-board sync, Bash scripts, and Claude `/zsl:*` commands.
+- **Preserved files:** All 5 files from commit `b2d7e75` remain intact (canonical `^SS-[0-9]{4}$` enforcement and all PowerShell scripts untouched).
+- **Verification:** Docs-only change; verified `git status -s`, `git diff --stat`, and absence of incompatible `gh`/Bash/`/zsl:` commands in the added sections. No commits, pushes, PRs, or deployments performed (`HOLD`).

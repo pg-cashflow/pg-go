@@ -191,6 +191,20 @@ Use append-only events such as `run_started`, `agent_dispatched`, `agent_heartbe
 
 Never merge a worker branch directly into `dev`, `main`, or another release branch.
 
+### HITL-reachability partial runs
+
+An open `HITL` issue does not need to block unrelated `AFK` slices. Before dispatching a wave, partition open issues under `.sixth-sense/issues/<feature-slug>/` using transitive `blocked_by` reachability:
+
+- **`runnable`:** `AFK`, `status: ready` issues whose transitive `blocked_by` closure contains no open `HITL` issue and no unresolved external/triage blocker.
+- **`deferred`:** every open `HITL` issue, every issue transitively blocked by one, and any candidate still in `.sixth-sense/triage/inbox/` or missing `status: ready`.
+
+Rules:
+
+- Run only `runnable` slices. When zero `runnable` slices remain and only `deferred` slices are left, stop the wave loop cleanly as **partial-complete** (not a failure).
+- Keep the parent PRD/spec open when any slice is `deferred`. Record the gating `HITL` issue IDs, deferred slice IDs, and uncovered acceptance criteria in `integration-summary.md` so a later run resumes cleanly once the gate moves to `_done/`.
+- Refuse up front only when `runnable` is empty at the start (every slice is deferred behind an open `HITL` gate or still unready).
+- Partial runs remain strictly local-only (`--no-ship`); they never authorize pushing, creating a PR, or closing the parent PRD prematurely.
+
 ## Acceptance-criteria coverage loop (maximum 3 rounds)
 
 This is not a generic “raise line coverage until green” loop. It closes missing behavioral proof for the issue's acceptance criteria.
@@ -263,6 +277,30 @@ Stop the affected wave and preserve evidence when any of these occur:
 - Resource pressure makes concurrent execution unsafe.
 
 Do not auto-delete stale locks or auto-revert another agent's uncommitted work. Use HITL recovery, record the action, and rerun the affected verification.
+
+### Structured halt RCA
+
+When a stop condition halts a wave, append a `run_stopped` event to `.tdd-progress.jsonl` and record a concise RCA in `.sixth-sense/work/<feature-slug>/integration-summary.md`:
+
+- **Common header:** halt cause, last clean `feature/<feature-slug>` commit SHA, merged issue IDs, and any in-flight worker IDs with their final state.
+- **Agent failure:** issue ID, worker branch/worktree, failure category (`escalation` / `tool_error` / `tdd_failed` / `unknown`), last commit SHA, and next inspection step.
+- **Unresolvable merge conflict:** source issue/branch vs. last merged issue, conflicted files, **conflict classification** (`same-wave overlap` — indicates mis-sliced ownership; `cross-wave drift` — downstream slice collided with an earlier wave; or `unknown`), `blocked_by` declarations of both slices, and why auto-resolution stopped. Leave the merge conflicted in the integration worktree for human inspection; do not abort it automatically.
+- **Zero progress (no runnable slices, not partial-complete):** remaining un-attempted issue IDs, each unresolved `blocked_by` reference, and classification (`cycle`, `external_open`, or `unresolvable`).
+- **Coverage-round exhaustion:** round counter (cap 3), remaining uncovered `AC-NN` IDs, last failing command/evidence path, and status `BLOCKED`.
+
+Label deterministic Git/test facts separately from any hypothesis about root cause.
+
+### Safe stale-worktree cleanup
+
+Before a new run (or during manual closeout) in PowerShell 5.1, clean up completed worker worktrees only when every safety check passes:
+
+1. Confirm the mapped issue file is archived under `.sixth-sense/issues/<feature-slug>/_done/` (never remove a worktree for an open issue).
+2. Confirm `git -C .worktrees/<feature-slug>/<agent-dir> status --porcelain` is empty (skip worktrees with uncommitted changes).
+3. Remove the worktree without `--force`: `git worktree remove ".worktrees/<feature-slug>/<agent-dir>"`.
+4. Delete the worker branch without `-D`: `git branch -d "agent/<feature-slug>/<agent-dir>"` (if Git refuses because it is unmerged, skip and report it).
+5. Never auto-delete `.sixth-sense/work/claims/*.lock.json` files during cleanup; suspected stale locks require HITL recovery.
+
+Report counts for `cleaned`, `skipped (open issue)`, `skipped (dirty tree)`, and `skipped (unmerged branch)`. Do not fail the run on skips.
 
 ## Completion checklist
 

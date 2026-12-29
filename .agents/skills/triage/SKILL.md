@@ -82,3 +82,21 @@ Do not parallelize coupled database migrations, shared schema edits, overlapping
 ## Closeout
 
 A triage decision is complete only when each candidate has a recorded disposition and rationale. Preserve rejected records. Update `updated_at` whenever a decision record changes. Keep the authoritative issue's 13-field schema unchanged.
+
+## Needs-info / blocked candidate follow-up template
+
+When a candidate in `.sixth-sense/triage/inbox/` cannot be accepted or rejected yet (missing reproduction steps, ambiguous ownership, or unresolved policy/SLA impact), keep it in `inbox/` (or mark an already-accepted issue `status: blocked`) and append this block:
+
+```markdown
+## Needs info
+
+**What we've established so far:**
+
+- <Verified fact, code/log reference, or settled constraint>
+
+**What we still need:**
+
+- <Specific, actionable question and who owns the answer>
+```
+
+Keep questions specific and actionable; avoid generic prompts such as "please provide more info." Never copy secrets, tokens, or unnecessary PII into the record.
