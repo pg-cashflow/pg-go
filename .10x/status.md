@@ -1,9 +1,10 @@
 # 10x-Team Project Status — pg-go
 
 **As of:** 2026-12-29
-**Phase:** Discovery Accepted — Ready for Phase 0 / Task Routing
+**Phase:** Phase 0 Complete — Spec Written (`bulk-mark-paid`)
+**Active Feature:** `bulk-mark-paid` ([design spec](specs/2026-12-29-bulk-mark-paid-design.md))
 **Release status:** HOLD
-**Execution status:** No application implementation authorized by this discovery acceptance. Acceptance of repository facts does not constitute architectural approval or release readiness.
+**Execution status:** Phase 0–3 design & planning authorized; Phase 4 implementation remains unauthorized until user approves the Phase 3 package.
 
 ## Scope completed
 
