@@ -1,10 +1,10 @@
 # 10x-Team Project Status — pg-go
 
 **As of:** 2026-12-29
-**Phase:** Phase 4 Slice T2 Complete — Paused Awaiting Authorization for T3 (`bulk-mark-paid`)
+**Phase:** Phase 4 Slice T3 Complete — Paused Awaiting Authorization for T4 (`bulk-mark-paid`)
 **Active Feature:** `bulk-mark-paid` ([spec](specs/2026-12-29-bulk-mark-paid-design.md) · [ADR-038](../docs/adr/038-bulk-mark-paid-atomic-batch.md))
 **Release status:** HOLD
-**Execution status:** Phase 4 Slices **T1** (`2395661`) and **T2** complete and verified (TDD RED->GREEN, `internal/domain` PASS, `internal/auth` PASS, `TestOTPRepo_TxAwareMarkUsed_LivePG` `REQUIRE_DB=1` on disposable local PG 17.4 PASS). **PAUSED — T3–T6 remain unauthorized pending user review of T2.**
+**Execution status:** Phase 4 Slices **T1** (`2395661`), **T2** (`4c7e08c`, `933db47`), and **T3** (`6e25436`, `c641600`) complete and verified (builds green; `TestBulkMarkPaid_PgErrorExpiryTranslation` 5/5 PASS; `internal/domain`, `internal/payment`, `internal/payment/bankimport`, `internal/finance` PASS; `REQUIRE_DB=1` disposable local PG 17.4 live suite 100% PASS including `TestBulkMarkPaidRepo_LifecyclePaymentBatchRefAndCleanup_LivePG`, `TestBulkMarkPaid_RLSIsolationAndRoleGuards_LivePG`, `TestBulkMarkPaid_LifecycleTriggerAndRetention_LivePG`, and `TestOTPRepo_TxAwareMarkUsed_LivePG`). **PAUSED — T4–T6 remain unauthorized pending user review of T3.**
 
 ## Scope completed
 
