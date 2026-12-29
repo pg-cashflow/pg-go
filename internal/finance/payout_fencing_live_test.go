@@ -19,6 +19,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/crypto"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
 
@@ -65,6 +66,7 @@ func TestLivePayoutFencing_And_500ItemCap(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO users (id, phone, role, property_id) VALUES ($1, $2, 'owner', $3)`, ownerID, fmtPhone(), propID); err != nil {
 		t.Fatalf("insert owner: %v", err)
 	}
+	ctx = requestscope.WithPropertyID(ctx, propID)
 
 	payoutRepo := postgres.NewPayoutRepo(pool)
 	signingKey := []byte("approval_signing_key_32_bytes_ok!")
