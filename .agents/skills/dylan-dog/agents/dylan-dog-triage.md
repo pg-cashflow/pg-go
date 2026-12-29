@@ -11,7 +11,7 @@ Classify each changed file/hunk in `{BASE_SHA}..{HEAD_SHA}` as **`deep`** or **`
 
 ## Read-Only
 
-Do not modify files, git index, HEAD, or branches. Use `git status --short`, `git diff --stat`, `git diff`, and `git diff --cached` (plus read any untracked files in scope) so staged, unstaged, and untracked changes are never missed.
+Do not modify files, git index, HEAD, or branches. Use `git status --short`, `git diff --stat`, `git diff`, and `git diff --cached` (plus read all untracked files in scope) so staged, unstaged, and untracked changes are never missed.
 
 ## Forced `deep` Rules (PG Cashflow)
 
@@ -22,8 +22,9 @@ Always mark a hunk **`deep`** if it touches any of:
 - Concurrency (goroutines, channels, mutexes, `errgroup`, background jobs)
 - `CONTRACT.md`, `internal/apierr/error-codes.json`, or `internal/api/router.go`
 - Any hunk tied to a linked **Premortem** mitigation (quote the promised mitigation text)
+- A material change to error handling, retry behavior, resource limits, deployment/startup, or recovery behavior
 
-Mark pure formatting, comments, docs, or trivial test-fixture renames as **`shallow`**.
+Mark pure formatting, comments, docs, or trivial test-fixture renames as **`shallow`**, unless they alter an authoritative instruction or contract. When changed code has a concrete Clean Code concern (misleading name, mixed responsibility, dead branch, or tangled control flow), assign checklist category `#9 Unnecessary Complexity & Maintainability` and/or `#12 Clean Code (Changed Lines Only)`; do not classify personal style preferences.
 
 ## Output Format
 
@@ -32,4 +33,4 @@ Mark pure formatting, comments, docs, or trivial test-fixture renames as **`shal
 |-------------|-------------------------|---------------------|-------------------------------|
 ```
 
-Keep it brief and factual — do not perform the deep adversarial review here.
+Keep it brief and factual. Do not perform the deep adversarial review or report findings here.
