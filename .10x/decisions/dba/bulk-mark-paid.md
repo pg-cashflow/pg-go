@@ -133,7 +133,10 @@ CREATE POLICY bulk_mark_paid_batches_app_update ON public.bulk_mark_paid_batches
         property_id = NULLIF(current_setting('app.current_property_id', true), '')::uuid
     );
 
--- pgapp_maint: PG18 NULLIF guard; maintenance UPDATE transitions stale previewed -> expired only;
+-- pgapp_maint: PG18 NULLIF guard; allowing NULLIF(current_setting('app.current_property_id', true), '') IS NULL
+-- is INTENTIONAL for global cross-property `runDaily` maintenance cleanup and is strictly restricted to the
+-- verified `pgapp_maint` role (never `pgapp_app`, where an unset GUC fails closed to NULL / 0 rows).
+-- Maintenance UPDATE transitions stale previewed -> expired only;
 -- maintenance DELETE is strictly restricted to status = 'expired' AND expires_at <= statement_timestamp() - INTERVAL '90 days'
 -- (90-day operational retention proposal; active 'previewed', premature 'expired', 'confirmed',
 -- and 'conflicted' audit rows cannot be deleted even by pgapp_maint).
@@ -239,7 +242,8 @@ BEGIN
 
     IF NEW.status = 'confirmed' AND clock_timestamp() >= OLD.expires_at THEN
         RAISE EXCEPTION 'bulk_mark_paid preview expired'
-            USING ERRCODE = 'check_violation';
+            USING ERRCODE = 'check_violation',
+                  CONSTRAINT = 'chk_bulk_mark_paid_preview_not_expired';
     END IF;
 
     IF NEW.status = 'confirmed' THEN
