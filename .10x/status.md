@@ -1,10 +1,10 @@
 # 10x-Team Project Status — pg-go
 
 **As of:** 2026-12-29
-**Phase:** Phase 4 Slice T1 Complete — Paused Awaiting Authorization for T2 (`bulk-mark-paid`)
+**Phase:** Phase 4 Slice T2 Complete — Paused Awaiting Authorization for T3 (`bulk-mark-paid`)
 **Active Feature:** `bulk-mark-paid` ([spec](specs/2026-12-29-bulk-mark-paid-design.md) · [ADR-038](../docs/adr/038-bulk-mark-paid-atomic-batch.md))
 **Release status:** HOLD
-**Execution status:** Phase 4 Slice **T1 complete** and verified against disposable local PostgreSQL 17.4 (`10/10` tests PASS, including `TestGate07_*`, `TestLiveSQL_RLSCoverage`, `TestLiveSQL_RLSDeepVerifyPG17`, fresh & existing-DB upgrade, negative invalid-data validation, `197` concurrent-index recovery, RLS/role guards, and B1/B2 trigger & constraint suite). **PAUSED — T2–T6 remain unauthorized pending user review of T1.**
+**Execution status:** Phase 4 Slices **T1** (`2395661`) and **T2** complete and verified (TDD RED->GREEN, `internal/domain` PASS, `internal/auth` PASS, `TestOTPRepo_TxAwareMarkUsed_LivePG` `REQUIRE_DB=1` on disposable local PG 17.4 PASS). **PAUSED — T3–T6 remain unauthorized pending user review of T2.**
 
 ## Scope completed
 

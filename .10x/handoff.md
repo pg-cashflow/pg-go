@@ -2,26 +2,21 @@
 
 ## Current Handoff
 
-**From:** Phase 4 Slice T1 Executor (DBA + SDE)
-**To:** User Review Gate → Phase 4 Slice T2 (Pending Explicit Authorization)
+**From:** Phase 4 Slice T2 Executor (SDE + Security)
+**To:** User Review Gate → Phase 4 Slice T3 (Pending Explicit Authorization)
 **Feature:** `bulk-mark-paid`
 **Canonical ADR:** `docs/adr/038-bulk-mark-paid-atomic-batch.md` (**Accepted**, `65a54dd`)
-**Status:** **T1 COMPLETE — PAUSED BEFORE T2.** All 6 T1 exit gates passed on disposable local PostgreSQL 17.4 (`127.0.0.1:54399`, cleaned up after run). **T2–T6 remain unauthorized** until user reviews T1. Production remains **HOLD**.
+**Status:** **T2 COMPLETE — PAUSED BEFORE T3.** All T2 exit gates passed (TDD RED->GREEN, `internal/domain` + `internal/auth` unit tests, and `REQUIRE_DB=1` live PG 17.4 tx-aware OTP tests). **T3–T6 remain unauthorized** until user reviews T2. Production remains **HOLD**.
 
-### T1 Deliverables & Evidence
-- `migrations/196_bulk_mark_paid_batches.sql`, `migrations/197_payments_batch_ref_index.sql`, `migrations/198_validate_payments_bulk_batch_fk.sql`
-- `internal/postgres/bulk_mark_paid_rls_live_test.go`
-- Live PG 17.4 (`REQUIRE_DB=1`, 10/10 PASS in `11.76s`):
-  - `TestBulkMarkPaid_RLSIsolationAndRoleGuards_LivePG` (5.08s)
-  - `TestBulkMarkPaid_LifecycleTriggerAndRetention_LivePG` (0.41s)
-  - `TestMigration197_InvalidConcurrentIndexRecovery_LivePG` (0.22s)
-  - `TestMigration196To198_ExistingUpgradeAndInvalidDataValidation_LivePG` (5.04s)
-  - `TestGate07_MigrationSequenceContinuity`, `TestGate07_LiveMigrationFreshnessAndIdempotency`, `TestGate07_SchemaTableAndIndexInvariants`, `TestGate07_LockSafetyStaticLinter`
-  - `TestLiveSQL_RLSCoverage`, `TestLiveSQL_RLSDeepVerifyPG17`
+### T2 Deliverables & Evidence
+- `internal/domain/join.go` + `internal/domain/join_test.go` (`PaymentIntentStatus.IsBlockingManualSettlement()` across all 8 statuses + unknown/empty)
+- `internal/auth/service.go` + `internal/auth/bulk_mark_paid_otp_test.go` (`PurposeBulkMarkPaid = "bulk_mark_paid"`, SMS/email copy, batch UUID binding, existing login/step-up OTP suite green)
+- `internal/postgres/otp_repo.go` + `internal/postgres/otp_repo_tx_live_test.go` (`OTPRepo.MarkUsed` tx-aware via `TxFromContext(ctx)`, `IncrementAttempts` durable on `r.pool`, concurrent `MarkUsed` race 1 win / 1 `ErrOTPAlreadyUsed`, non-tx login OTP unchanged)
 
 ## Handoff History
 
-- 2026-12-29: Phase 4 Slice T1 completed & verified on disposable local PG 17.4 (10/10 PASS); paused at T1 review gate before T2.
+- 2026-12-29: Phase 4 Slice T2 completed & verified on disposable local PG 17.4 + unit suites; paused at T2 review gate before T3.
+- 2026-12-29: Phase 4 Slice T1 completed (`2395661`, `72ea269`) and accepted by user.
 - 2026-12-29: Design baseline `d1115ef` approved; ADR-038 promoted to `Accepted` (`65a54dd`); Phase 4 Slice T1 only authorized (T2–T6 paused pending T1 exit gates).
 
 - 2026-12-29: Phase 3 Planning complete (`engineering-manager/bulk-mark-paid.md`, `senior-engineer/bulk-mark-paid.md`); paused at user approval gate prior to Sixth Sense Phase 4 execution.
