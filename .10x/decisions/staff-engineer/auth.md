@@ -10,17 +10,20 @@ Authentication and authorization are implemented across Firebase identity verifi
 
 - [DISCOVERED] The authentication package includes Firebase verification, OTP, JWT, middleware, TOTP, MFA service, and manager-MFA policy code. Source anchors: `internal/auth/firebase.go`, `internal/auth/otp.go`, `internal/auth/jwt.go`, `internal/auth/middleware.go`, `internal/auth/totp.go`, `internal/auth/mfa_service.go`, `internal/auth/manager_mfa_policy_test.go`.
 - [DISCOVERED] Configuration validation requires explicit `AUTH_API_REPLICA_COUNT` and `AUTH_CACHE_MODE` in deployed environments; local auth cache is rejected when replica count is greater than one. Source anchor: `internal/config/validate.go` and `internal/config/staging_validate_test.go`.
-- [DISCOVERED] Request property scope is part of the authorization boundary. Verify the current middleware and request-scope code before changing property identity propagation; do not treat a caller-supplied property header as trusted authority. Source anchor: `internal/requestscope/` and `internal/auth/middleware.go`.
+- [DISCOVERED] Request property scope is part of the authorization boundary. Source anchor: `internal/requestscope/` and `internal/auth/middleware.go`.
 - [DISCOVERED] The repository has explicit tests for OTP rate limiting, TOTP, MFA failure behavior, and auth-cache replica-mode constraints. Tests provide evidence of intended contracts, not proof of deployed configuration.
+
+- [DISCOVERED] The original uploaded archive omitted `.git` metadata. Later user-provided terminal output dated 2026-12-29 reports the live `div_dev` checkout at Commit 1 `f1f0071` and Commit 2 `eda45e7`, with a clean working tree immediately after Commit 2. This terminal evidence was not independently re-run inside the archive environment; recheck the actual checkout before staging Commit 3.
 
 ## Role-specific interpretation
 
-[DISCOVERED] Engineering-practice lens: identify existing package seams, test patterns, security/error-handling conventions, and the smallest safe extension point. Avoid cross-cutting refactors during a domain task.
+[ROLE GUIDANCE] Engineering-practice lens: identify existing package seams, test patterns, security/error-handling conventions, and the smallest safe extension point. Avoid cross-cutting refactors during a domain task.
+
+- [ROLE GUIDANCE] Verify the current middleware and request-scope code before changing property identity propagation; do not treat a caller-supplied property header as trusted authority.
 
 ## Unknowns and verification required
 
-- [DISCOVERED] Live staging/prod Firebase project settings, app allowlists, provider console settings, MFA enrollment state, and replica topology are not proven by this source snapshot.
-- [DISCOVERED] A ZIP archive contains no commit history or working-tree metadata; current branch and uncommitted auth changes cannot be established from it.
+- [UNKNOWN] Live staging/prod Firebase project settings, app allowlists, provider console settings, MFA enrollment state, and replica topology are not proven by this source snapshot.
 
 ## Source anchors
 

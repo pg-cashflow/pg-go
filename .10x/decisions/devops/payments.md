@@ -9,19 +9,22 @@ Payment flows span the payment domain, Cashfree adapters/webhooks/settlement/pay
 ## Observed evidence
 
 - [DISCOVERED] The `internal/payment/` package contains intent lifecycle, matching, Cashfree adapter, concurrency, and settlement tests. The `internal/cashfree/` package contains API client, webhook, settlement, refund classification/validation, payout client/transfer, and bank/KYC integration files.
-- [DISCOVERED] `cmd/cashfree-poll` is a separate missed-webhook settlement/reconciliation command; the README describes it as a fallback poller. Do not assume it is actually installed or scheduled in a live environment.
-- [DISCOVERED] Migrations 179, 180, and 192 are named for webhook idempotency claims, reconciliation exceptions, and RLS on webhook idempotency claims. Inspect constraints, grants, and policies before changing these tables.
+- [DISCOVERED] `cmd/cashfree-poll` is a separate missed-webhook settlement/reconciliation command; the README describes it as a fallback poller.
+- [DISCOVERED] Migrations 179, 180, and 192 are named for webhook idempotency claims, reconciliation exceptions, and RLS on webhook idempotency claims.
 - [DISCOVERED] Canonical ADRs 006, 008, 009, 031, 034, and 037 are relevant to Cashfree ingress, clearing reconciliation, payout approvals, webhook secret policy, payout webhook parity, and hybrid refund dispatch.
-- [DISCOVERED] Cashfree network calls and webhook processing are external trust boundaries. Preserve idempotency, signature verification, durable state transitions, and fail-closed handling when changing these paths.
 
 ## Role-specific interpretation
 
-[DISCOVERED] Operations lens: identify checked-in commands/workflows, required configuration, external service dependencies, scheduling declarations, and release/rollback artifacts. Separate intended configuration from installed/live state.
+[ROLE GUIDANCE] Operations lens: identify checked-in commands/workflows, required configuration, external service dependencies, scheduling declarations, and release/rollback artifacts. Separate intended configuration from installed/live state.
+
+- [ROLE GUIDANCE] Do not assume the poller is installed or scheduled in a live environment without host/runtime evidence.
+- [ROLE GUIDANCE] Inspect constraints, grants, and policies before changing webhook idempotency or reconciliation tables.
+- [ROLE GUIDANCE] Treat Cashfree network calls and webhook processing as external trust boundaries. Preserve idempotency, signature verification, durable state transitions, and fail-closed handling when changing these paths.
+- [ROLE GUIDANCE] Do not claim exactly-once provider behavior; verify the idempotency and reconciliation contract at each persistence boundary.
 
 ## Unknowns and verification required
 
-- [DISCOVERED] Live Cashfree account settings, webhook delivery health, provider rate limits, actual settlement lag, payout balance, and currently configured polling schedules are not confirmed by the repository archive.
-- [DISCOVERED] Do not claim exactly-once provider behavior; verify the idempotency and reconciliation contract at each persistence boundary.
+- [UNKNOWN] Live Cashfree account settings, webhook delivery health, provider rate limits, actual settlement lag, payout balance, and currently configured polling schedules are not confirmed by the repository archive.
 
 ## Source anchors
 

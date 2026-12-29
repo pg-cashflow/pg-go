@@ -11,17 +11,20 @@ Search is a local Go domain with lexical query fan-out, policy/type filtering, n
 - [DISCOVERED] The search package is decomposed into service, repository, policy, tokenizer, normalization, merge, cache, and type definitions under `internal/search/`.
 - [DISCOVERED] `internal/search/service.go` documents an 800 ms overall search budget, caps the requested global limit at 50, and returns partial results when an entity query times out.
 - [DISCOVERED] `internal/search/repository.go` and `internal/search/service.go` state that the implementation is lexical-only and that vector/hybrid search is disabled, consistent with canonical ADR-012.
-- [DISCOVERED] ADR-012 records PostgreSQL full-text/trigram search and removal of vector/RRF design; ADRs 013–014 record fan-out/merge/latency and search optimization/paging context. Read the canonical ADR bodies before changing behavior.
-- [DISCOVERED] Role-based allowed entity types and per-type caps are implemented in policy/service paths; search result visibility must remain scoped to the caller and property/tenant context.
+- [DISCOVERED] ADR-012 records PostgreSQL full-text/trigram search and removal of vector/RRF design; ADRs 013–014 record fan-out/merge/latency and search optimization/paging context.
+- [DISCOVERED] Role-based allowed entity types and per-type caps are implemented in policy/service paths.
 
 ## Role-specific interpretation
 
-[DISCOVERED] Operations lens: identify checked-in commands/workflows, required configuration, external service dependencies, scheduling declarations, and release/rollback artifacts. Separate intended configuration from installed/live state.
+[ROLE GUIDANCE] Operations lens: identify checked-in commands/workflows, required configuration, external service dependencies, scheduling declarations, and release/rollback artifacts. Separate intended configuration from installed/live state.
+
+- [ROLE GUIDANCE] Read the canonical search ADR bodies before changing search behavior.
+- [ROLE GUIDANCE] Keep search-result visibility scoped to the caller and property/tenant context.
+- [ROLE GUIDANCE] Do not re-enable vector/hybrid search or add an external search service without a new product/architecture decision and canonical ADR.
 
 ## Unknowns and verification required
 
-- [DISCOVERED] Production search QPS, cache hit rate, p95/p99 latency, table sizes, and query plans are not supplied by this archive.
-- [DISCOVERED] Do not re-enable vector/hybrid search or add an external search service without a new product/architecture decision and canonical ADR.
+- [UNKNOWN] Production search QPS, cache hit rate, p95/p99 latency, table sizes, and query plans are not supplied by this archive.
 
 ## Source anchors
 

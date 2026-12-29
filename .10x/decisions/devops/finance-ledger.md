@@ -9,18 +9,21 @@ Finance and ledger behavior is concentrated in `internal/finance/`, with explici
 ## Observed evidence
 
 - [DISCOVERED] The finance package includes journal, ledger worker, balancer, mirror, payout dispatch, reconciliation, and concurrency/invariant tests. Source anchors: `internal/finance/journal.go`, `ledger_worker.go`, `balancer.go`, `mirror.go`, `payout_dispatcher.go`, and package tests.
-- [DISCOVERED] The project documents accounting invariants and journal entry types in `docs/finance/financial-invariants.md` and `docs/finance/journal-entry-catalogue.md`; those documents are the starting point for any finance-domain change.
+- [DISCOVERED] The project documents accounting invariants and journal entry types in `docs/finance/financial-invariants.md` and `docs/finance/journal-entry-catalogue.md`.
 - [DISCOVERED] Canonical ADRs 007–009, 015–016, 020, 023–024, 037 contain relevant liability, gateway clearing, payout lifecycle, ledger integrity, accounting-period, role/pool, invariant, and refund-dispatch decisions. See `docs/adr/README.md`.
-- [DISCOVERED] The checked-in migration sequence extends through 195 in this archive. Migrations 191 and 194 have finance-related titles; treat migrations as immutable historical records and inspect their SQL before proposing follow-up changes.
+- [DISCOVERED] The checked-in migration sequence extends through 195 in this archive. Migrations 191 and 194 have finance-related titles.
 
 ## Role-specific interpretation
 
-[DISCOVERED] Operations lens: identify checked-in commands/workflows, required configuration, external service dependencies, scheduling declarations, and release/rollback artifacts. Separate intended configuration from installed/live state.
+[ROLE GUIDANCE] Operations lens: identify checked-in commands/workflows, required configuration, external service dependencies, scheduling declarations, and release/rollback artifacts. Separate intended configuration from installed/live state.
+
+- [ROLE GUIDANCE] Use `docs/finance/financial-invariants.md` and `docs/finance/journal-entry-catalogue.md` as the starting point before proposing finance-domain changes.
+- [ROLE GUIDANCE] Treat migrations as immutable historical records and inspect the exact SQL before proposing follow-up changes.
+- [ROLE GUIDANCE] A test name or documentation statement does not prove that the live production ledger is balanced; require fresh live evidence for operational claims.
 
 ## Unknowns and verification required
 
-- [DISCOVERED] Current production ledger row counts, write rates, lock contention, backup/restore point objectives, and financial reconciliation SLOs are not established by source files alone.
-- [DISCOVERED] A test name or documentation statement does not prove a current production ledger is balanced; require fresh live evidence for operational claims.
+- [UNKNOWN] Current production ledger row counts, write rates, lock contention, backup/restore point objectives, and financial reconciliation SLOs are not established by source files alone.
 
 ## Source anchors
 
