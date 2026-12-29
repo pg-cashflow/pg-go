@@ -1,0 +1,35 @@
+# Search — Cto Discovery
+
+**Evidence status:** `[DISCOVERED]` — reverse-engineered from the supplied repository snapshot; not yet user-confirmed.
+
+## Domain summary
+
+Search is a local Go domain with lexical query fan-out, policy/type filtering, normalization/tokenization, result merging, and optional cache behavior.
+
+## Observed evidence
+
+- [DISCOVERED] The search package is decomposed into service, repository, policy, tokenizer, normalization, merge, cache, and type definitions under `internal/search/`.
+- [DISCOVERED] `internal/search/service.go` documents an 800 ms overall search budget, caps the requested global limit at 50, and returns partial results when an entity query times out.
+- [DISCOVERED] `internal/search/repository.go` and `internal/search/service.go` state that the implementation is lexical-only and that vector/hybrid search is disabled, consistent with canonical ADR-012.
+- [DISCOVERED] ADR-012 records PostgreSQL full-text/trigram search and removal of vector/RRF design; ADRs 013–014 record fan-out/merge/latency and search optimization/paging context. Read the canonical ADR bodies before changing behavior.
+- [DISCOVERED] Role-based allowed entity types and per-type caps are implemented in policy/service paths; search result visibility must remain scoped to the caller and property/tenant context.
+
+## Role-specific interpretation
+
+[DISCOVERED] Portfolio lens: identify why this domain matters to the rent/property operations product, what existing investments already cover, the cost of failure, and which questions need business-owner confirmation. Do not turn observed code into a new strategy decision.
+
+## Unknowns and verification required
+
+- [DISCOVERED] Production search QPS, cache hit rate, p95/p99 latency, table sizes, and query plans are not supplied by this archive.
+- [DISCOVERED] Do not re-enable vector/hybrid search or add an external search service without a new product/architecture decision and canonical ADR.
+
+## Source anchors
+
+- `internal/search/`
+- `docs/adr/012-search-v2-postgres.md`
+- `docs/adr/013-search-fanout-merge-observability.md`
+- `docs/adr/014-search-v2-optimizations.md`
+
+## Confirmation rule
+
+The user must confirm or correct these observations before `[DISCOVERED]` is removed. Any disagreement is resolved by inspecting current source and recording the correction; do not silently overwrite the historical discovery note.
