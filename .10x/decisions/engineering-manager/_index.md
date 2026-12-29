@@ -12,4 +12,4 @@ No per-domain baseline created during initial discovery by design; create featur
 
 ## Active feature decisions
 
-_None yet. Initial domain baselines are discovery records, not feature approvals._
+- [`bulk-mark-paid`](bulk-mark-paid.md) — 6 ordered vertical TDD slices (T1–T6), serial execution handoff to Sixth Sense, 2.5–3.5d estimate (Proposed — Phase 3 complete, paused for approval).

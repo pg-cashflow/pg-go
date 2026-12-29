@@ -2,20 +2,28 @@
 
 ## Current Handoff
 
-**From:** Principal Architect + Staff Engineer + DBA + Security Engineer (Phase 2 Design)
-**To:** Engineering Manager + Senior Engineer (Phase 3 Planning)
+**From:** Engineering Manager + Senior Engineer (Phase 3 Planning)
+**To:** User (Approval Gate) → Sixth Sense Execution Engine (`test-driven-development` + `backend-engineering-discipline` + `verification-before-completion` + `requesting-code-review`)
 **Feature:** `bulk-mark-paid`
-**Canonical ADR:** `docs/adr/038-bulk-mark-paid-atomic-batch.md` (Proposed)
-**Upstream Records:**
-- `.10x/specs/2026-12-29-bulk-mark-paid-design.md`
-- `.10x/decisions/architect/bulk-mark-paid.md`
-- `.10x/decisions/staff-engineer/bulk-mark-paid.md`
-- `.10x/decisions/dba/bulk-mark-paid.md`
-- `.10x/decisions/security/bulk-mark-paid.md`
-**Status:** Phase 2 Design & ADR-038 complete; proceeding to Phase 3 Planning (ordered vertical-slice breakdown, file-level approach, test/rollback strategy, and Sixth Sense handoff), then pausing for user approval before Phase 4.
+**Status:** **PAUSED AT PHASE 3 APPROVAL GATE.** Implementation is NOT authorized until the user explicitly approves the Phase 0–3 package and accepts ADR-038.
+
+### Complete Phase 0–3 Package Ready for Review
+- **Design Spec:** `.10x/specs/2026-12-29-bulk-mark-paid-design.md`
+- **Canonical ADR (Proposed):** `docs/adr/038-bulk-mark-paid-atomic-batch.md` (indexed in `docs/adr/README.md` and `.10x/adrs/_index.md`)
+- **Strategy Decisions:** `.10x/decisions/cto/bulk-mark-paid.md`, `.10x/decisions/product-manager/bulk-mark-paid.md`
+- **Design, DBA & Security Decisions:** `.10x/decisions/architect/bulk-mark-paid.md`, `.10x/decisions/staff-engineer/bulk-mark-paid.md`, `.10x/decisions/dba/bulk-mark-paid.md`, `.10x/decisions/security/bulk-mark-paid.md`
+- **Planning & Implementation Guide:** `.10x/decisions/engineering-manager/bulk-mark-paid.md`, `.10x/decisions/senior-engineer/bulk-mark-paid.md`
+
+### Sixth Sense Phase 4–5 Execution Contract (Activates Only After User Approval)
+1. Promote `docs/adr/038-bulk-mark-paid-atomic-batch.md` (and `docs/adr/README.md`) from `Proposed` to `Accepted` upon user sign-off.
+2. Execute ordered vertical TDD slices **T1 → T6** serially via `test-driven-development` (`references/go.md`), loading `backend-engineering-discipline` references (`think-before-coding`, `auth-and-authorization`, `security-discipline`, `query-discipline`, `migration-safety`, `idempotency-and-side-effects`, `error-handling-as-design`, `testing-with-discernment`).
+3. Verify with `REQUIRE_DB=1` live PostgreSQL concurrency/RLS/atomicity tests, `TestGate07_LockSafetyStaticLinter`, `make golden` double-entry conservation, and 9-row `verification-before-completion` report.
+4. Run read-only `requesting-code-review` (Dylan Dog triage + hunter + Opus second opinion) and record Phase 4–5 `.10x/` decisions (`sde`, `dba`, `qa`, `security`) + `.10x/reviews/` reports.
+5. Keep all commits local on `div_dev`; no push, no deployment, no `pg-react` edits, production remains **HOLD**.
 
 ## Handoff History
 
+- 2026-12-29: Phase 3 Planning complete (`engineering-manager/bulk-mark-paid.md`, `senior-engineer/bulk-mark-paid.md`); paused at user approval gate prior to Sixth Sense Phase 4 execution.
 - 2026-12-29: Phase 2 Design complete — canonical ADR-038 (`docs/adr/038-bulk-mark-paid-atomic-batch.md`), Architect, Staff Engineer, DBA, and Security records written; handing off to Phase 3 Planning.
 - 2026-12-29: Phase 1 Strategy complete (`cto/bulk-mark-paid.md`, `product-manager/bulk-mark-paid.md`); handing off to Phase 2 Design.
 

@@ -12,4 +12,4 @@ No per-domain baseline created during initial discovery by design; create featur
 
 ## Active feature decisions
 
-_None yet. Initial domain baselines are discovery records, not feature approvals._
+- [`bulk-mark-paid`](bulk-mark-paid.md) — File-by-file implementation plan, lock-order & OTP gotchas, and rollback strategy for Sixth Sense Phase 4 (Proposed — Phase 3 complete, paused for approval).
