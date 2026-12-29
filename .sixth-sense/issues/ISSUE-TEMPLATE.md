@@ -23,6 +23,7 @@ updated_at: "YYYY-MM-DDTHH:MM:SSZ"
 ## Evidence
 
 <Exact file:line, test/log artifact, request/trace identifier, or reproducible observation.>
+Triage candidate: <TRIAGE-YYYYMMDD-NNN>
 
 ## Acceptance criteria
 

@@ -44,16 +44,18 @@ function Invoke-ChildScript {
     param(
         [string]$ScriptPath,
         [string[]]$ScriptArguments,
-        [int]$TimeoutMs = 15000
+        [int]$TimeoutMs = 45000
     )
 
     $process = New-ChildProcess -ScriptPath $ScriptPath -ScriptArguments $ScriptArguments
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
     if (-not $process.WaitForExit($TimeoutMs)) {
         $process.Kill()
-        throw "Child PowerShell process timed out: $ScriptPath"
+        throw "Child PowerShell process timed out after ${TimeoutMs}ms: $ScriptPath"
     }
-    $stdout = $process.StandardOutput.ReadToEnd()
-    $stderr = $process.StandardError.ReadToEnd()
+    $stdout = $stdoutTask.GetAwaiter().GetResult()
+    $stderr = $stderrTask.GetAwaiter().GetResult()
     $result = [pscustomobject]@{
         ExitCode = [int]$process.ExitCode
         StdOut = $stdout
@@ -65,7 +67,14 @@ function Invoke-ChildScript {
 
 function Invoke-Git {
     param([string]$WorkingDirectory, [string[]]$Arguments)
-    $output = & git -C $WorkingDirectory @Arguments 2>&1
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & git -C $WorkingDirectory @Arguments 2>&1
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "git $($Arguments -join ' ') failed in '$WorkingDirectory': $($output | Out-String)"
     }
@@ -89,6 +98,10 @@ $originalTestDatabaseUrl = $env:TEST_DATABASE_URL
 $originalRequireDb = $env:REQUIRE_DB
 $originalAllowRemoteTestDb = $env:ALLOW_REMOTE_TEST_DB
 $originalTestDatabaseAllowlist = $env:TEST_DATABASE_ALLOWLIST
+$originalTestDatabaseMaintUrl = $env:TEST_DATABASE_MAINT_URL
+$originalTestDatabaseWorkerUrl = $env:TEST_DATABASE_WORKER_URL
+$originalTestMaintDatabaseUrl = $env:TEST_MAINT_DATABASE_URL
+$originalTestWorkerDatabaseUrl = $env:TEST_WORKER_DATABASE_URL
 $processA = $null
 $processB = $null
 $processC = $null
@@ -108,6 +121,10 @@ try {
     $env:REQUIRE_DB = ''
     $env:ALLOW_REMOTE_TEST_DB = ''
     $env:TEST_DATABASE_ALLOWLIST = ''
+    $env:TEST_DATABASE_MAINT_URL = ''
+    $env:TEST_DATABASE_WORKER_URL = ''
+    $env:TEST_MAINT_DATABASE_URL = ''
+    $env:TEST_WORKER_DATABASE_URL = ''
 
     # Prove two independent Windows PowerShell processes contend for one CreateNew lock.
     $workerBody = @'
@@ -138,20 +155,24 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
 
     $processA = New-ChildProcess -ScriptPath $workerScript -ScriptArguments $agentAArgs
     $processB = New-ChildProcess -ScriptPath $workerScript -ScriptArguments $agentBArgs
-    $readyDeadline = [DateTime]::UtcNow.AddSeconds(10)
+    $stdoutATask = $processA.StandardOutput.ReadToEndAsync()
+    $stderrATask = $processA.StandardError.ReadToEndAsync()
+    $stdoutBTask = $processB.StandardOutput.ReadToEndAsync()
+    $stderrBTask = $processB.StandardError.ReadToEndAsync()
+    $readyDeadline = [DateTime]::UtcNow.AddSeconds(30)
     while ((-not (Test-Path -LiteralPath $readyA)) -or (-not (Test-Path -LiteralPath $readyB))) {
         if ([DateTime]::UtcNow -ge $readyDeadline) { throw 'Both contender processes did not reach the start barrier.' }
         Start-Sleep -Milliseconds 10
     }
     Set-Content -LiteralPath $gateFile -Value 'go' -Encoding ASCII
 
-    if (-not $processA.WaitForExit(15000)) { $processA.Kill(); throw 'Agent A claim process timed out.' }
-    if (-not $processB.WaitForExit(15000)) { $processB.Kill(); throw 'Agent B claim process timed out.' }
+    if (-not $processA.WaitForExit(45000)) { $processA.Kill(); throw 'Agent A claim process timed out.' }
+    if (-not $processB.WaitForExit(45000)) { $processB.Kill(); throw 'Agent B claim process timed out.' }
 
-    $stdoutA = $processA.StandardOutput.ReadToEnd()
-    $stderrA = $processA.StandardError.ReadToEnd()
-    $stdoutB = $processB.StandardOutput.ReadToEnd()
-    $stderrB = $processB.StandardError.ReadToEnd()
+    $stdoutA = $stdoutATask.GetAwaiter().GetResult()
+    $stderrA = $stderrATask.GetAwaiter().GetResult()
+    $stdoutB = $stdoutBTask.GetAwaiter().GetResult()
+    $stderrB = $stderrBTask.GetAwaiter().GetResult()
     $codes = @([int]$processA.ExitCode, [int]$processB.ExitCode)
     $codes = @($codes | Sort-Object)
     Assert-True ($codes.Count -eq 2 -and $codes[0] -eq 0 -and $codes[1] -ne 0) 'Exactly one concurrent claim must succeed; the other must fail closed.'
@@ -198,25 +219,29 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     $processA = New-ChildProcess -ScriptPath $workerScript -ScriptArguments ($capacityBaseArgs + @('-IssueId', 'SS-CAP-A', '-AgentId', 'agent-a', '-ReadyFile', $capacityReadyA))
     $processB = New-ChildProcess -ScriptPath $workerScript -ScriptArguments ($capacityBaseArgs + @('-IssueId', 'SS-CAP-B', '-AgentId', 'agent-b', '-ReadyFile', $capacityReadyB))
     $processC = New-ChildProcess -ScriptPath $workerScript -ScriptArguments ($capacityBaseArgs + @('-IssueId', 'SS-CAP-C', '-AgentId', 'agent-c', '-ReadyFile', $capacityReadyC))
-    $capacityReadyDeadline = [DateTime]::UtcNow.AddSeconds(10)
+    $capacityPipes = @(
+        [pscustomobject]@{ Process = $processA; StdOutTask = $processA.StandardOutput.ReadToEndAsync(); StdErrTask = $processA.StandardError.ReadToEndAsync() },
+        [pscustomobject]@{ Process = $processB; StdOutTask = $processB.StandardOutput.ReadToEndAsync(); StdErrTask = $processB.StandardError.ReadToEndAsync() },
+        [pscustomobject]@{ Process = $processC; StdOutTask = $processC.StandardOutput.ReadToEndAsync(); StdErrTask = $processC.StandardError.ReadToEndAsync() }
+    )
+    $capacityReadyDeadline = [DateTime]::UtcNow.AddSeconds(30)
     while ((-not (Test-Path -LiteralPath $capacityReadyA)) -or (-not (Test-Path -LiteralPath $capacityReadyB)) -or (-not (Test-Path -LiteralPath $capacityReadyC))) {
         if ([DateTime]::UtcNow -ge $capacityReadyDeadline) { throw 'All three capacity contenders did not reach the start barrier.' }
         Start-Sleep -Milliseconds 10
     }
     Set-Content -LiteralPath $capacityGateFile -Value 'go' -Encoding ASCII
 
-    foreach ($capacityProcess in @($processA, $processB, $processC)) {
-        if (-not $capacityProcess.WaitForExit(15000)) { $capacityProcess.Kill(); throw 'A capacity contender timed out.' }
+    foreach ($entry in $capacityPipes) {
+        if (-not $entry.Process.WaitForExit(45000)) { $entry.Process.Kill(); throw 'A capacity contender timed out.' }
     }
-    $capacityProcesses = @($processA, $processB, $processC)
-    $capacitySucceeded = @($capacityProcesses | Where-Object { [int]$_.ExitCode -eq 0 }).Count
-    $capacityFailed = @($capacityProcesses | Where-Object { [int]$_.ExitCode -ne 0 }).Count
+    $capacitySucceeded = @($capacityPipes | Where-Object { [int]$_.Process.ExitCode -eq 0 }).Count
+    $capacityFailed = @($capacityPipes | Where-Object { [int]$_.Process.ExitCode -ne 0 }).Count
     Assert-True ($capacitySucceeded -eq 2 -and $capacityFailed -eq 1) ("Exactly two unique issue claims must succeed under --max 2; the third must fail closed. Got succeeded=$capacitySucceeded, failed=$capacityFailed.")
 
-    foreach ($capacityProcess in $capacityProcesses) {
-        if ($capacityProcess.ExitCode -eq 0) {
-            $claimOutput = $capacityProcess.StandardOutput.ReadToEnd()
-            $null = $capacityProcess.StandardError.ReadToEnd()
+    foreach ($entry in $capacityPipes) {
+        $claimOutput = $entry.StdOutTask.GetAwaiter().GetResult()
+        $null = $entry.StdErrTask.GetAwaiter().GetResult()
+        if ($entry.Process.ExitCode -eq 0) {
             $capacityClaim = $claimOutput | ConvertFrom-Json
             $capacityRelease = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
                 '-Action', 'Release', '-IssueId', [string]$capacityClaim.issue_id,
@@ -225,10 +250,6 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
                 '-RepositoryRoot', $repoRoot
             )
             Assert-True ($capacityRelease.ExitCode -eq 0) ("Could not release capacity test claim '$($capacityClaim.issue_id)'.")
-        }
-        else {
-            $null = $capacityProcess.StandardOutput.ReadToEnd()
-            $null = $capacityProcess.StandardError.ReadToEnd()
         }
     }
     Write-Output 'PASS: three simultaneous unique issue claims cannot exceed the atomic --max 2 worker cap.'
@@ -248,6 +269,10 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     $env:REQUIRE_DB = ''
     $env:ALLOW_REMOTE_TEST_DB = ''
     $env:TEST_DATABASE_ALLOWLIST = ''
+    $env:TEST_DATABASE_MAINT_URL = ''
+    $env:TEST_DATABASE_WORKER_URL = ''
+    $env:TEST_MAINT_DATABASE_URL = ''
+    $env:TEST_WORKER_DATABASE_URL = ''
 
     $unitAcquire = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
         '-Action', 'Acquire', '-IssueId', 'SS-TEST-UNIT', '-AgentId', 'agent-a',
@@ -301,7 +326,7 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     )
     Assert-True ($dbPreflightA.ExitCode -eq 0) ("Isolated DB preflight A failed: $($dbPreflightA.StdOut) $($dbPreflightA.StdErr)")
 
-    $databaseAliasA = 'postgres://localhost:5432/pg_test?sslmode=disable'
+    $databaseAliasA = 'postgresql://localhost:5432/pg_test?sslmode=disable'
     $env:TEST_DATABASE_URL = $databaseAliasA
     $duplicateDbClaim = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
         '-Action', 'Acquire', '-IssueId', 'SS-TEST-DB-B', '-AgentId', 'agent-b',
@@ -379,6 +404,51 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     )
     Assert-True ($invalidClaimCap.ExitCode -ne 0) 'Claim acquisition must reject a concurrency cap above 3.'
     Write-Output 'PASS: both preflight and atomic acquisition reject --max values above the hard cap of 3.'
+
+    # Regression checks for query overrides, secondary DB env vars, AgentId parity, and corrupt [] lock files.
+    $env:REQUIRE_DB = '1'
+    foreach ($badUrl in @(
+        'postgres://127.0.0.1:5432/pg_test?database=pg_cashflow_test',
+        'postgres://127.0.0.1:5432/pg_test?%64bname=pg_cashflow_test'
+    )) {
+        $env:TEST_DATABASE_URL = $badUrl
+        $badQueryClaim = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
+            '-Action', 'Acquire', '-IssueId', 'SS-TEST-BAD-QUERY', '-AgentId', 'agent-a',
+            '-TestScope', 'Integration', '-RepositoryRoot', $workerAPath
+        )
+        Assert-True ($badQueryClaim.ExitCode -ne 0) ("claim-lock.ps1 must reject override URL: $badUrl")
+    }
+
+    $env:TEST_DATABASE_URL = $databaseA
+    $env:TEST_DATABASE_MAINT_URL = $databaseB
+    $secondaryEnvClaim = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
+        '-Action', 'Acquire', '-IssueId', 'SS-TEST-SEC-ENV', '-AgentId', 'agent-a',
+        '-TestScope', 'Integration', '-RepositoryRoot', $workerAPath
+    )
+    Assert-True ($secondaryEnvClaim.ExitCode -ne 0) 'Parallel Integration claim must reject secondary TEST_DATABASE_MAINT_URL overrides.'
+    $env:TEST_DATABASE_MAINT_URL = ''
+    $env:TEST_DATABASE_URL = ''
+    $env:REQUIRE_DB = ''
+
+    $badAgentClaim = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
+        '-Action', 'Acquire', '-IssueId', 'SS-TEST-AGENT-ID', '-AgentId', 'Agent_1',
+        '-RepositoryRoot', $workerAPath
+    )
+    Assert-True ($badAgentClaim.ExitCode -ne 0) 'claim-lock.ps1 must reject non-kebab-case AgentId values to match preflight.ps1.'
+
+    $corruptLockPath = Join-Path $lockRoot 'SS-CORRUPT.lock.json'
+    Set-Content -LiteralPath $corruptLockPath -Value '[]' -Encoding ASCII
+    try {
+        $corruptAcquire = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
+            '-Action', 'Acquire', '-IssueId', 'SS-TEST-AFTER-CORRUPT', '-AgentId', 'agent-a',
+            '-RepositoryRoot', $workerAPath
+        )
+        Assert-True ($corruptAcquire.ExitCode -ne 0) 'claim-lock.ps1 must fail closed when a corrupt [] lock file exists.'
+    }
+    finally {
+        Remove-Item -LiteralPath $corruptLockPath -Force -ErrorAction SilentlyContinue
+    }
+    Write-Output 'PASS: query overrides (?database=, ?%64bname=), secondary DB env vars, bad AgentId, and corrupt [] lock files all fail closed.'
 }
 finally {
     foreach ($barrier in @($gateFile, $capacityGateFile)) {
@@ -403,6 +473,10 @@ finally {
     $env:REQUIRE_DB = $originalRequireDb
     $env:ALLOW_REMOTE_TEST_DB = $originalAllowRemoteTestDb
     $env:TEST_DATABASE_ALLOWLIST = $originalTestDatabaseAllowlist
+    $env:TEST_DATABASE_MAINT_URL = $originalTestDatabaseMaintUrl
+    $env:TEST_DATABASE_WORKER_URL = $originalTestDatabaseWorkerUrl
+    $env:TEST_MAINT_DATABASE_URL = $originalTestMaintDatabaseUrl
+    $env:TEST_WORKER_DATABASE_URL = $originalTestWorkerDatabaseUrl
 
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

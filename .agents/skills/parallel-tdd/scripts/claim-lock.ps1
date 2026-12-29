@@ -8,7 +8,7 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')]
     [string]$IssueId,
 
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')]
+    [ValidatePattern('^[a-z0-9]+(?:-[a-z0-9]+)*$')]
     [string]$AgentId,
 
     [string]$OwnershipToken,
@@ -25,6 +25,22 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
+function Invoke-GitSafe {
+    param([string]$WorkingDirectory, [string[]]$Arguments)
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & git -C $WorkingDirectory @Arguments 2>$null
+        return [pscustomobject]@{
+            ExitCode = [int]$LASTEXITCODE
+            Output = @($output)
+        }
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+}
+
 function Get-SharedRepositoryRoot {
     param([string]$RequestedRoot)
 
@@ -35,18 +51,18 @@ function Get-SharedRepositoryRoot {
         $candidate = [System.IO.Path]::GetFullPath($RequestedRoot)
     }
 
-    $topOutput = & git -C $candidate rev-parse --show-toplevel 2>$null
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($topOutput | Out-String).Trim())) {
+    $topResult = Invoke-GitSafe -WorkingDirectory $candidate -Arguments @('rev-parse', '--show-toplevel')
+    if ($topResult.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace(($topResult.Output | Out-String).Trim())) {
         throw "Cannot resolve a Git worktree at '$candidate'. Run this helper inside a Git worktree."
     }
-    $worktreeRoot = [System.IO.Path]::GetFullPath([string]($topOutput | Select-Object -First 1))
+    $worktreeRoot = [System.IO.Path]::GetFullPath([string]($topResult.Output | Select-Object -First 1))
 
-    $commonOutput = & git -C $worktreeRoot rev-parse --git-common-dir 2>$null
-    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($commonOutput | Out-String).Trim())) {
+    $commonResult = Invoke-GitSafe -WorkingDirectory $worktreeRoot -Arguments @('rev-parse', '--git-common-dir')
+    if ($commonResult.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace(($commonResult.Output | Out-String).Trim())) {
         throw 'Cannot resolve the Git common directory; refusing a worktree-local claim lock.'
     }
 
-    $commonPath = [string]($commonOutput | Select-Object -First 1)
+    $commonPath = [string]($commonResult.Output | Select-Object -First 1)
     if (-not [System.IO.Path]::IsPathRooted($commonPath)) {
         $commonPath = Join-Path $worktreeRoot $commonPath
     }
@@ -65,18 +81,27 @@ function Get-DatabaseFingerprint {
     if ([string]::IsNullOrWhiteSpace($RawUrl)) {
         throw 'Integration-scoped claims require an explicit TEST_DATABASE_URL.'
     }
+    $trimmedUrl = $RawUrl.Trim()
 
     $uri = $null
-    if (-not [System.Uri]::TryCreate($RawUrl, [System.UriKind]::Absolute, [ref]$uri)) {
+    if (-not [System.Uri]::TryCreate($trimmedUrl, [System.UriKind]::Absolute, [ref]$uri)) {
         throw 'Parallel integration claims require an absolute postgres:// or postgresql:// URL. Use serialized integration for other DSN formats.'
     }
     if ($uri.Scheme -notin @('postgres', 'postgresql')) {
         throw 'Parallel integration claims require a postgres:// or postgresql:// URL.'
     }
 
+    $forbiddenQueryKeys = @('host', 'hostaddr', 'port', 'dbname', 'database', 'service', 'servicefile')
     $query = $uri.Query.TrimStart('?')
-    if ($query -match '(?i)(^|&)(host|hostaddr|port|dbname|service|servicefile)=') {
-        throw 'Parallel integration claims reject host/port/dbname/service query overrides; use a canonical single-target URL or serialized integration.'
+    if (-not [string]::IsNullOrWhiteSpace($query)) {
+        foreach ($pair in ($query -split '&')) {
+            if ([string]::IsNullOrWhiteSpace($pair)) { continue }
+            $rawKey = ($pair -split '=', 2)[0]
+            $decodedKey = [System.Uri]::UnescapeDataString($rawKey).Trim().ToLowerInvariant()
+            if ($forbiddenQueryKeys -contains $decodedKey) {
+                throw 'Parallel integration claims reject host/port/dbname/database/service query overrides; use a canonical single-target URL or serialized integration.'
+            }
+        }
     }
 
     $databaseName = [System.Uri]::UnescapeDataString($uri.AbsolutePath.Trim('/'))
@@ -98,7 +123,8 @@ function Get-DatabaseFingerprint {
         $port = 5432
     }
 
-    $identity = '{0}|{1}|{2}|{3}' -f $uri.Scheme.ToLowerInvariant(), $hostIdentity, $port, $databaseName.ToLowerInvariant()
+    # Normalize postgres:// and postgresql:// aliases to one canonical scheme token.
+    $identity = 'postgres|{0}|{1}|{2}' -f $hostIdentity, $port, $databaseName.ToLowerInvariant()
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
         $bytes = [System.Text.Encoding]::UTF8.GetBytes($identity)
@@ -129,6 +155,8 @@ try {
     if ($Action -in @('Acquire', 'Release') -and [string]::IsNullOrWhiteSpace($AgentId)) {
         throw "-AgentId is required for $Action."
     }
+    $secondaryDbVars = @('TEST_DATABASE_MAINT_URL', 'TEST_DATABASE_WORKER_URL', 'TEST_MAINT_DATABASE_URL', 'TEST_WORKER_DATABASE_URL')
+    $setSecondaryDbVars = @($secondaryDbVars | Where-Object { -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_)) })
     if ($Action -eq 'Acquire' -and $TestScope -eq 'Integration') {
         if ([string]::IsNullOrWhiteSpace($env:TEST_DATABASE_URL)) {
             throw 'Integration-scoped claims require TEST_DATABASE_URL in the process environment.'
@@ -136,9 +164,12 @@ try {
         if ($env:REQUIRE_DB -ne '1') {
             throw "Set `$env:REQUIRE_DB = '1' before acquiring an Integration-scoped claim."
         }
+        if ($setSecondaryDbVars.Count -gt 0) {
+            throw ("Parallel Integration-scoped claims forbid secondary DB override env var(s): {0}. Clear them or use serialized integration." -f ($setSecondaryDbVars -join ', '))
+        }
     }
-    if ($Action -eq 'Acquire' -and $TestScope -eq 'Unit' -and (-not [string]::IsNullOrWhiteSpace($env:TEST_DATABASE_URL) -or $env:REQUIRE_DB -eq '1')) {
-        throw 'Unit-scoped claims require TEST_DATABASE_URL empty and REQUIRE_DB unset. Use TestScope Integration for isolated DB work.'
+    if ($Action -eq 'Acquire' -and $TestScope -eq 'Unit' -and (-not [string]::IsNullOrWhiteSpace($env:TEST_DATABASE_URL) -or $env:REQUIRE_DB -eq '1' -or $setSecondaryDbVars.Count -gt 0)) {
+        throw 'Unit-scoped claims require TEST_DATABASE_URL, secondary TEST_*_DATABASE_URL overrides, and REQUIRE_DB unset. Use TestScope Integration for isolated DB work.'
     }
 
     $sharedRoot = Get-SharedRepositoryRoot -RequestedRoot $RepositoryRoot
@@ -170,14 +201,20 @@ try {
 
     if ($Action -eq 'Acquire') {
         $activeClaimFiles = @(Get-ChildItem -LiteralPath $lockDirectory -Filter '*.lock.json' -File)
-        $activeClaims = @()
+        $activeClaims = New-Object System.Collections.ArrayList
         foreach ($activeClaimFile in $activeClaimFiles) {
             try {
-                $activeClaims += (Get-Content -LiteralPath $activeClaimFile.FullName -Raw | ConvertFrom-Json)
+                $parsedClaim = Get-Content -LiteralPath $activeClaimFile.FullName -Raw | ConvertFrom-Json
             }
             catch {
                 throw "Cannot safely enforce the worker cap because claim '$($activeClaimFile.Name)' is unreadable. Fail closed; do not delete it automatically."
             }
+            if ($null -eq $parsedClaim -or -not ($parsedClaim -is [System.Management.Automation.PSCustomObject]) -or
+                -not ($parsedClaim.PSObject.Properties.Name -contains 'issue_id') -or [string]::IsNullOrWhiteSpace([string]$parsedClaim.issue_id) -or
+                -not ($parsedClaim.PSObject.Properties.Name -contains 'agent_id') -or [string]::IsNullOrWhiteSpace([string]$parsedClaim.agent_id)) {
+                throw "Cannot safely enforce the worker cap because claim '$($activeClaimFile.Name)' is malformed. Fail closed; do not delete it automatically."
+            }
+            [void]$activeClaims.Add($parsedClaim)
         }
         if ($activeClaims.Count -ge $MaxWorkers) {
             throw ("CLAIM_CAP_REACHED: {0} worker claim(s) already active; max={1}." -f $activeClaims.Count, $MaxWorkers)
@@ -282,7 +319,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($OwnershipToken)) {
         throw '-OwnershipToken is required for Release.'
     }
-    if ($existingClaim.issue_id -ne $IssueId -or $existingClaim.agent_id -ne $AgentId) {
+    if ($existingClaim.issue_id -cne $IssueId -or $existingClaim.agent_id -cne $AgentId) {
         throw 'OWNERSHIP_MISMATCH: issue or agent identity does not match the lock.'
     }
     if ((Get-TokenHash -Token $OwnershipToken) -cne [string]$existingClaim.ownership_token_sha256) {
