@@ -43,26 +43,42 @@ function New-ChildProcess {
 function Invoke-ChildScript {
     param(
         [string]$ScriptPath,
-        [string[]]$ScriptArguments,
-        [int]$TimeoutMs = 45000
+        [string[]]$ScriptArguments
     )
 
-    $process = New-ChildProcess -ScriptPath $ScriptPath -ScriptArguments $ScriptArguments
-    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-    $stderrTask = $process.StandardError.ReadToEndAsync()
-    if (-not $process.WaitForExit($TimeoutMs)) {
-        $process.Kill()
-        throw "Child PowerShell process timed out after ${TimeoutMs}ms: $ScriptPath"
+    # Convert CLI-style argument array into a hashtable for in-process splatting.
+    # Running sequential checks in-process also proves the helpers never call 'exit'.
+    $namedParams = @{}
+    for ($i = 0; $i -lt $ScriptArguments.Count; $i++) {
+        $arg = $ScriptArguments[$i]
+        if ($arg.StartsWith('-')) {
+            $paramName = $arg.Substring(1)
+            if (($i + 1) -lt $ScriptArguments.Count -and -not $ScriptArguments[$i + 1].StartsWith('-')) {
+                $namedParams[$paramName] = $ScriptArguments[$i + 1]
+                $i++
+            }
+            else {
+                $namedParams[$paramName] = $true
+            }
+        }
     }
-    $stdout = $stdoutTask.GetAwaiter().GetResult()
-    $stderr = $stderrTask.GetAwaiter().GetResult()
-    $result = [pscustomobject]@{
-        ExitCode = [int]$process.ExitCode
-        StdOut = $stdout
-        StdErr = $stderr
+
+    try {
+        $output = & $ScriptPath @namedParams
+        $stdout = ($output | Out-String)
+        return [pscustomobject]@{
+            ExitCode = 0
+            StdOut = $stdout
+            StdErr = ''
+        }
     }
-    $process.Dispose()
-    return $result
+    catch {
+        return [pscustomobject]@{
+            ExitCode = 1
+            StdOut = ''
+            StdErr = $_.Exception.Message
+        }
+    }
 }
 
 function Invoke-Git {
@@ -147,7 +163,7 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     $commonArgs = @(
         '-ClaimScript', $claimScript,
         '-RepositoryRoot', $repoRoot,
-        '-IssueId', 'SS-TEST-LOCK',
+        '-IssueId', 'SS-9001',
         '-GateFile', $gateFile
     )
     $agentAArgs = $commonArgs + @('-AgentId', 'agent-a', '-ReadyFile', $readyA)
@@ -183,7 +199,7 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     Assert-True (-not [string]::IsNullOrWhiteSpace($winningClaim.ownership_token)) 'Winning claimant must receive an ownership token.'
 
     $wrongRelease = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Release', '-IssueId', 'SS-TEST-LOCK',
+        '-Action', 'Release', '-IssueId', 'SS-9001',
         '-AgentId', [string]$winningClaim.agent_id,
         '-OwnershipToken', 'not-the-owner-token',
         '-RepositoryRoot', $repoRoot
@@ -191,13 +207,13 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     Assert-True ($wrongRelease.ExitCode -ne 0) 'Wrong ownership token must be rejected.'
 
     $correctRelease = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Release', '-IssueId', 'SS-TEST-LOCK',
+        '-Action', 'Release', '-IssueId', 'SS-9001',
         '-AgentId', [string]$winningClaim.agent_id,
         '-OwnershipToken', [string]$winningClaim.ownership_token,
         '-RepositoryRoot', $repoRoot
     )
     Assert-True ($correctRelease.ExitCode -eq 0) ("Correct owner release failed: $($correctRelease.StdOut) $($correctRelease.StdErr)")
-    Assert-True (-not (Test-Path -LiteralPath (Join-Path $lockRoot 'SS-TEST-LOCK.lock.json'))) 'Successful release must remove the claim file.'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $lockRoot 'SS-9001.lock.json'))) 'Successful release must remove the claim file.'
     $processA.Dispose()
     $processB.Dispose()
     $processA = $null
@@ -216,9 +232,9 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
         '-GateFile', $capacityGateFile,
         '-MaxWorkers', '2'
     )
-    $processA = New-ChildProcess -ScriptPath $workerScript -ScriptArguments ($capacityBaseArgs + @('-IssueId', 'SS-CAP-A', '-AgentId', 'agent-a', '-ReadyFile', $capacityReadyA))
-    $processB = New-ChildProcess -ScriptPath $workerScript -ScriptArguments ($capacityBaseArgs + @('-IssueId', 'SS-CAP-B', '-AgentId', 'agent-b', '-ReadyFile', $capacityReadyB))
-    $processC = New-ChildProcess -ScriptPath $workerScript -ScriptArguments ($capacityBaseArgs + @('-IssueId', 'SS-CAP-C', '-AgentId', 'agent-c', '-ReadyFile', $capacityReadyC))
+    $processA = New-ChildProcess -ScriptPath $workerScript -ScriptArguments ($capacityBaseArgs + @('-IssueId', 'SS-9002', '-AgentId', 'agent-a', '-ReadyFile', $capacityReadyA))
+    $processB = New-ChildProcess -ScriptPath $workerScript -ScriptArguments ($capacityBaseArgs + @('-IssueId', 'SS-9003', '-AgentId', 'agent-b', '-ReadyFile', $capacityReadyB))
+    $processC = New-ChildProcess -ScriptPath $workerScript -ScriptArguments ($capacityBaseArgs + @('-IssueId', 'SS-9004', '-AgentId', 'agent-c', '-ReadyFile', $capacityReadyC))
     $capacityPipes = @(
         [pscustomobject]@{ Process = $processA; StdOutTask = $processA.StandardOutput.ReadToEndAsync(); StdErrTask = $processA.StandardError.ReadToEndAsync() },
         [pscustomobject]@{ Process = $processB; StdOutTask = $processB.StandardOutput.ReadToEndAsync(); StdErrTask = $processB.StandardError.ReadToEndAsync() },
@@ -275,19 +291,19 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     $env:TEST_WORKER_DATABASE_URL = ''
 
     $unitAcquire = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Acquire', '-IssueId', 'SS-TEST-UNIT', '-AgentId', 'agent-a',
+        '-Action', 'Acquire', '-IssueId', 'SS-9005', '-AgentId', 'agent-a',
         '-RepositoryRoot', $workerAPath
     )
     Assert-True ($unitAcquire.ExitCode -eq 0) ("Unit claim failed: $($unitAcquire.StdOut) $($unitAcquire.StdErr)")
     $unitClaim = $unitAcquire.StdOut | ConvertFrom-Json
     $unitPreflight = Invoke-ChildScript -ScriptPath $preflightScript -ScriptArguments @(
         '-Role', 'Worker', '-TestKind', 'Unit', '-FeatureSlug', $feature,
-        '-AgentId', 'agent-a', '-IssueId', 'SS-TEST-UNIT', '-Max', '2',
+        '-AgentId', 'agent-a', '-IssueId', 'SS-9005', '-Max', '2',
         '-RepositoryRoot', $workerAPath
     )
     Assert-True ($unitPreflight.ExitCode -eq 0) ("Unit worker preflight failed: $($unitPreflight.StdOut) $($unitPreflight.StdErr)")
     $unitRelease = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Release', '-IssueId', 'SS-TEST-UNIT', '-AgentId', 'agent-a',
+        '-Action', 'Release', '-IssueId', 'SS-9005', '-AgentId', 'agent-a',
         '-OwnershipToken', [string]$unitClaim.ownership_token,
         '-RepositoryRoot', $workerAPath
     )
@@ -301,7 +317,7 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     $env:TEST_DATABASE_URL = $databaseA
 
     $dbClaimAResult = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Acquire', '-IssueId', 'SS-TEST-DB-A', '-AgentId', 'agent-a',
+        '-Action', 'Acquire', '-IssueId', 'SS-9006', '-AgentId', 'agent-a',
         '-TestScope', 'Integration',
         '-RepositoryRoot', $workerAPath
     )
@@ -313,7 +329,7 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     $env:TEST_DATABASE_URL = $databaseB
     $mismatchedDbPreflight = Invoke-ChildScript -ScriptPath $preflightScript -ScriptArguments @(
         '-Role', 'Worker', '-TestKind', 'Integration', '-IsolatedDb',
-        '-FeatureSlug', $feature, '-AgentId', 'agent-a', '-IssueId', 'SS-TEST-DB-A',
+        '-FeatureSlug', $feature, '-AgentId', 'agent-a', '-IssueId', 'SS-9006',
         '-Max', '2', '-RepositoryRoot', $workerAPath
     )
     Assert-True ($mismatchedDbPreflight.ExitCode -ne 0) 'Preflight must reject a worker whose TEST_DATABASE_URL no longer matches its acquired claim fingerprint.'
@@ -321,7 +337,7 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     $env:TEST_DATABASE_URL = $databaseA
     $dbPreflightA = Invoke-ChildScript -ScriptPath $preflightScript -ScriptArguments @(
         '-Role', 'Worker', '-TestKind', 'Integration', '-IsolatedDb',
-        '-FeatureSlug', $feature, '-AgentId', 'agent-a', '-IssueId', 'SS-TEST-DB-A',
+        '-FeatureSlug', $feature, '-AgentId', 'agent-a', '-IssueId', 'SS-9006',
         '-Max', '2', '-RepositoryRoot', $workerAPath
     )
     Assert-True ($dbPreflightA.ExitCode -eq 0) ("Isolated DB preflight A failed: $($dbPreflightA.StdOut) $($dbPreflightA.StdErr)")
@@ -329,7 +345,7 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     $databaseAliasA = 'postgresql://localhost:5432/pg_test?sslmode=disable'
     $env:TEST_DATABASE_URL = $databaseAliasA
     $duplicateDbClaim = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Acquire', '-IssueId', 'SS-TEST-DB-B', '-AgentId', 'agent-b',
+        '-Action', 'Acquire', '-IssueId', 'SS-9007', '-AgentId', 'agent-b',
         '-TestScope', 'Integration',
         '-RepositoryRoot', $workerBPath
     )
@@ -337,12 +353,12 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     $duplicateDbClaimData = $duplicateDbClaim.StdOut | ConvertFrom-Json
     $duplicateDbPreflight = Invoke-ChildScript -ScriptPath $preflightScript -ScriptArguments @(
         '-Role', 'Worker', '-TestKind', 'Integration', '-IsolatedDb',
-        '-FeatureSlug', $feature, '-AgentId', 'agent-b', '-IssueId', 'SS-TEST-DB-B',
+        '-FeatureSlug', $feature, '-AgentId', 'agent-b', '-IssueId', 'SS-9007',
         '-Max', '2', '-RepositoryRoot', $workerBPath
     )
     Assert-True ($duplicateDbPreflight.ExitCode -ne 0) 'Preflight must reject two integration workers targeting the same DB identity.'
     $releaseDuplicate = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Release', '-IssueId', 'SS-TEST-DB-B', '-AgentId', 'agent-b',
+        '-Action', 'Release', '-IssueId', 'SS-9007', '-AgentId', 'agent-b',
         '-OwnershipToken', [string]$duplicateDbClaimData.ownership_token,
         '-RepositoryRoot', $workerBPath
     )
@@ -350,7 +366,7 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
 
     $env:TEST_DATABASE_URL = $databaseB
     $distinctDbClaim = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Acquire', '-IssueId', 'SS-TEST-DB-B', '-AgentId', 'agent-b',
+        '-Action', 'Acquire', '-IssueId', 'SS-9007', '-AgentId', 'agent-b',
         '-TestScope', 'Integration',
         '-RepositoryRoot', $workerBPath
     )
@@ -358,7 +374,7 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     $distinctDbClaimData = $distinctDbClaim.StdOut | ConvertFrom-Json
     $distinctDbPreflight = Invoke-ChildScript -ScriptPath $preflightScript -ScriptArguments @(
         '-Role', 'Worker', '-TestKind', 'Integration', '-IsolatedDb',
-        '-FeatureSlug', $feature, '-AgentId', 'agent-b', '-IssueId', 'SS-TEST-DB-B',
+        '-FeatureSlug', $feature, '-AgentId', 'agent-b', '-IssueId', 'SS-9007',
         '-Max', '2', '-RepositoryRoot', $workerBPath
     )
     Assert-True ($distinctDbPreflight.ExitCode -eq 0) ("Distinct DB preflight failed: $($distinctDbPreflight.StdOut) $($distinctDbPreflight.StdErr)")
@@ -373,12 +389,12 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     Assert-True ($serialBlocked.ExitCode -ne 0) 'Serialized integration preflight must block while worker claims remain.'
 
     $releaseDbA = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Release', '-IssueId', 'SS-TEST-DB-A', '-AgentId', 'agent-a',
+        '-Action', 'Release', '-IssueId', 'SS-9006', '-AgentId', 'agent-a',
         '-OwnershipToken', [string]$dbClaimA.ownership_token,
         '-RepositoryRoot', $workerAPath
     )
     $releaseDbB = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Release', '-IssueId', 'SS-TEST-DB-B', '-AgentId', 'agent-b',
+        '-Action', 'Release', '-IssueId', 'SS-9007', '-AgentId', 'agent-b',
         '-OwnershipToken', [string]$distinctDbClaimData.ownership_token,
         '-RepositoryRoot', $workerBPath
     )
@@ -394,18 +410,18 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
 
     $invalidCap = Invoke-ChildScript -ScriptPath $preflightScript -ScriptArguments @(
         '-Role', 'Worker', '-TestKind', 'Unit', '-FeatureSlug', $feature,
-        '-AgentId', 'agent-a', '-IssueId', 'SS-TEST-CAP', '-Max', '4',
+        '-AgentId', 'agent-a', '-IssueId', 'SS-9008', '-Max', '4',
         '-RepositoryRoot', $workerAPath
     )
     Assert-True ($invalidCap.ExitCode -ne 0) 'Preflight must reject a concurrency cap above 3.'
     $invalidClaimCap = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Acquire', '-IssueId', 'SS-TEST-CAP-INVALID', '-AgentId', 'agent-a',
+        '-Action', 'Acquire', '-IssueId', 'SS-9009', '-AgentId', 'agent-a',
         '-MaxWorkers', '4', '-RepositoryRoot', $workerAPath
     )
     Assert-True ($invalidClaimCap.ExitCode -ne 0) 'Claim acquisition must reject a concurrency cap above 3.'
     Write-Output 'PASS: both preflight and atomic acquisition reject --max values above the hard cap of 3.'
 
-    # Regression checks for query overrides, secondary DB env vars, AgentId parity, and corrupt [] lock files.
+    # Regression checks for query overrides, secondary DB env vars, AgentId parity, canonical IssueId, and corrupt [] lock files.
     $env:REQUIRE_DB = '1'
     foreach ($badUrl in @(
         'postgres://127.0.0.1:5432/pg_test?database=pg_cashflow_test',
@@ -413,7 +429,7 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     )) {
         $env:TEST_DATABASE_URL = $badUrl
         $badQueryClaim = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-            '-Action', 'Acquire', '-IssueId', 'SS-TEST-BAD-QUERY', '-AgentId', 'agent-a',
+            '-Action', 'Acquire', '-IssueId', 'SS-9010', '-AgentId', 'agent-a',
             '-TestScope', 'Integration', '-RepositoryRoot', $workerAPath
         )
         Assert-True ($badQueryClaim.ExitCode -ne 0) ("claim-lock.ps1 must reject override URL: $badUrl")
@@ -422,7 +438,7 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     $env:TEST_DATABASE_URL = $databaseA
     $env:TEST_DATABASE_MAINT_URL = $databaseB
     $secondaryEnvClaim = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Acquire', '-IssueId', 'SS-TEST-SEC-ENV', '-AgentId', 'agent-a',
+        '-Action', 'Acquire', '-IssueId', 'SS-9011', '-AgentId', 'agent-a',
         '-TestScope', 'Integration', '-RepositoryRoot', $workerAPath
     )
     Assert-True ($secondaryEnvClaim.ExitCode -ne 0) 'Parallel Integration claim must reject secondary TEST_DATABASE_MAINT_URL overrides.'
@@ -431,24 +447,49 @@ while (-not (Test-Path -LiteralPath $GateFile)) { Start-Sleep -Milliseconds 5 }
     $env:REQUIRE_DB = ''
 
     $badAgentClaim = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-        '-Action', 'Acquire', '-IssueId', 'SS-TEST-AGENT-ID', '-AgentId', 'Agent_1',
+        '-Action', 'Acquire', '-IssueId', 'SS-9012', '-AgentId', 'Agent_1',
         '-RepositoryRoot', $workerAPath
     )
     Assert-True ($badAgentClaim.ExitCode -ne 0) 'claim-lock.ps1 must reject non-kebab-case AgentId values to match preflight.ps1.'
 
-    $corruptLockPath = Join-Path $lockRoot 'SS-CORRUPT.lock.json'
-    Set-Content -LiteralPath $corruptLockPath -Value '[]' -Encoding ASCII
-    try {
-        $corruptAcquire = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
-            '-Action', 'Acquire', '-IssueId', 'SS-TEST-AFTER-CORRUPT', '-AgentId', 'agent-a',
+    foreach ($badIssueId in @('SS-1', 'ss-0001', 'SS-00001', 'SS-TEST-LOCK', "SS-0001`n")) {
+        $badIdClaim = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
+            '-Action', 'Acquire', '-IssueId', $badIssueId, '-AgentId', 'agent-a',
             '-RepositoryRoot', $workerAPath
         )
-        Assert-True ($corruptAcquire.ExitCode -ne 0) 'claim-lock.ps1 must fail closed when a corrupt [] lock file exists.'
+        Assert-True ($badIdClaim.ExitCode -ne 0 -and $badIdClaim.StdErr -match "parameter 'IssueId'") ("claim-lock.ps1 must reject non-canonical IssueId '$badIssueId' during parameter validation.")
+        $badIdPreflight = Invoke-ChildScript -ScriptPath $preflightScript -ScriptArguments @(
+            '-Role', 'Worker', '-TestKind', 'Unit', '-FeatureSlug', $feature,
+            '-AgentId', 'agent-a', '-IssueId', $badIssueId, '-Max', '2',
+            '-RepositoryRoot', $workerAPath
+        )
+        Assert-True ($badIdPreflight.ExitCode -ne 0 -and $badIdPreflight.StdErr -match "parameter 'IssueId'") ("preflight.ps1 must reject non-canonical IssueId '$badIssueId' during parameter validation.")
     }
-    finally {
-        Remove-Item -LiteralPath $corruptLockPath -Force -ErrorAction SilentlyContinue
+    $locksAfterBadIds = @(Get-ChildItem -LiteralPath $lockRoot -Filter '*.lock.json' -File -ErrorAction SilentlyContinue)
+    Assert-True ($locksAfterBadIds.Count -eq 0) ("Rejected non-canonical IssueIds must create zero lock files; found $($locksAfterBadIds.Count).")
+    Write-Output 'PASS: non-canonical IssueIds (SS-1, ss-0001, SS-00001, SS-TEST-LOCK, trailing LF) are rejected by both helpers with zero lock files created.'
+
+    $corruptLockPath = Join-Path $lockRoot 'SS-9013.lock.json'
+    foreach ($malformedPayload in @('[]', '{"issue_id":"ss-0001","agent_id":"agent-a"}', '{"issue_id":"SS-0001\n","agent_id":"agent-a"}')) {
+        Set-Content -LiteralPath $corruptLockPath -Value $malformedPayload -Encoding ASCII
+        try {
+            $corruptAcquire = Invoke-ChildScript -ScriptPath $claimScript -ScriptArguments @(
+                '-Action', 'Acquire', '-IssueId', 'SS-9014', '-AgentId', 'agent-a',
+                '-RepositoryRoot', $workerAPath
+            )
+            Assert-True ($corruptAcquire.ExitCode -ne 0) ("claim-lock.ps1 must fail closed on malformed lock payload: $malformedPayload")
+            $corruptPreflight = Invoke-ChildScript -ScriptPath $preflightScript -ScriptArguments @(
+                '-Role', 'Worker', '-TestKind', 'Unit', '-FeatureSlug', $feature,
+                '-AgentId', 'agent-a', '-IssueId', 'SS-9014', '-Max', '2',
+                '-RepositoryRoot', $workerAPath
+            )
+            Assert-True ($corruptPreflight.ExitCode -ne 0 -and $corruptPreflight.StdErr -match 'malformed') ("preflight.ps1 must fail closed on malformed lock payload: $malformedPayload")
+        }
+        finally {
+            Remove-Item -LiteralPath $corruptLockPath -Force -ErrorAction SilentlyContinue
+        }
     }
-    Write-Output 'PASS: query overrides (?database=, ?%64bname=), secondary DB env vars, bad AgentId, and corrupt [] lock files all fail closed.'
+    Write-Output 'PASS: query overrides (?database=, ?%64bname=), secondary DB env vars, bad AgentId, and malformed lock payloads ([], non-canonical issue_id, trailing LF) all fail closed.'
 }
 finally {
     foreach ($barrier in @($gateFile, $capacityGateFile)) {

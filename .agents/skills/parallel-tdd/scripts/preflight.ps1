@@ -14,7 +14,7 @@ param(
     [ValidatePattern('^[a-z0-9]+(?:-[a-z0-9]+)*$')]
     [string]$AgentId,
 
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')]
+    [ValidatePattern('(?-i)\ASS-[0-9]{4}\z')]
     [string]$IssueId,
 
     [ValidateRange(1, 3)]
@@ -225,7 +225,7 @@ function Read-Claim {
         throw "Claim '$($File.FullName)' is unreadable. Fail closed; do not delete it automatically."
     }
     if ($null -eq $parsed -or -not ($parsed -is [System.Management.Automation.PSCustomObject]) -or
-        -not ($parsed.PSObject.Properties.Name -contains 'issue_id') -or [string]::IsNullOrWhiteSpace([string]$parsed.issue_id) -or
+        -not ($parsed.PSObject.Properties.Name -contains 'issue_id') -or ([string]$parsed.issue_id -cnotmatch '\ASS-[0-9]{4}\z') -or
         -not ($parsed.PSObject.Properties.Name -contains 'agent_id') -or [string]::IsNullOrWhiteSpace([string]$parsed.agent_id)) {
         throw "Claim '$($File.FullName)' is malformed. Fail closed; do not delete it automatically."
     }

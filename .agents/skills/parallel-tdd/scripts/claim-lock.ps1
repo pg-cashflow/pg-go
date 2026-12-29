@@ -5,7 +5,7 @@ param(
     [string]$Action,
 
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')]
+    [ValidatePattern('(?-i)\ASS-[0-9]{4}\z')]
     [string]$IssueId,
 
     [ValidatePattern('^[a-z0-9]+(?:-[a-z0-9]+)*$')]
@@ -210,7 +210,7 @@ try {
                 throw "Cannot safely enforce the worker cap because claim '$($activeClaimFile.Name)' is unreadable. Fail closed; do not delete it automatically."
             }
             if ($null -eq $parsedClaim -or -not ($parsedClaim -is [System.Management.Automation.PSCustomObject]) -or
-                -not ($parsedClaim.PSObject.Properties.Name -contains 'issue_id') -or [string]::IsNullOrWhiteSpace([string]$parsedClaim.issue_id) -or
+                -not ($parsedClaim.PSObject.Properties.Name -contains 'issue_id') -or ([string]$parsedClaim.issue_id -cnotmatch '\ASS-[0-9]{4}\z') -or
                 -not ($parsedClaim.PSObject.Properties.Name -contains 'agent_id') -or [string]::IsNullOrWhiteSpace([string]$parsedClaim.agent_id)) {
                 throw "Cannot safely enforce the worker cap because claim '$($activeClaimFile.Name)' is malformed. Fail closed; do not delete it automatically."
             }

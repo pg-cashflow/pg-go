@@ -95,7 +95,7 @@ Release only the claim owned by the same agent execution:
 
 Rules:
 
-- Exactly one acquire succeeds for a given issue ID.
+- Exactly one acquire succeeds for a given issue ID. Both `claim-lock.ps1` and `preflight.ps1` enforce the canonical case-sensitive `^SS-[0-9]{4}$` issue ID format before touching shared claim state, preventing non-canonical aliases (such as `SS-1` or `ss-0001`) from creating separate lock files for the same logical issue.
 - A conflicting or malformed lock fails closed. Do not auto-delete stale locks.
 - Release requires the exact ownership token and matching agent ID.
 - Lost tokens or suspected stale locks require HITL recovery: confirm the worker is stopped, preserve the old lock as evidence, and record the recovery decision before clearing it manually.
