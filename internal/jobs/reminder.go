@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"time"
 
@@ -376,8 +377,8 @@ func (j *ReminderJob) sendSMS(ctx context.Context, due domain.Due, tenant *domai
 		if j.Mailer != nil && prop != nil && prop.OwnerEmail != "" {
 			_ = j.Mailer.Send(ctx, prop.OwnerEmail,
 				"SMS delivery failed",
-				fmt.Sprintf("<p>Both SMS gateways failed for due %s (tenant %s).</p><p>%s</p><p>Error: %v</p>",
-					due.DueCode, tenant.Name, msg, err))
+				fmt.Sprintf("<p>Both SMS gateways failed for due %s (tenant %s).</p><p>%s</p><p>Error: %s</p>",
+					html.EscapeString(due.DueCode), html.EscapeString(tenant.Name), html.EscapeString(msg), html.EscapeString(err.Error())))
 		}
 		return false
 	}
@@ -395,8 +396,19 @@ func (j *ReminderJob) sendPush(ctx context.Context, due domain.Due, remType, msg
 			return false
 		}
 	}
-	payload := fmt.Appendf(nil, `{"title":"Rent reminder","body":%q,"url":%q}`, msg, payURL)
-	err := j.Push.Send(ctx, due.TenantID, payload)
+	payload, err := json.Marshal(struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+		URL   string `json:"url"`
+	}{
+		Title: "Rent reminder",
+		Body:  msg,
+		URL:   payURL,
+	})
+	if err != nil {
+		return false
+	}
+	err = j.Push.Send(ctx, due.TenantID, payload)
 	if err != nil {
 		if j.Reminders != nil {
 			_ = j.Reminders.DeleteLog(ctx, due.ID, remType, "push")

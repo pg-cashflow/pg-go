@@ -245,7 +245,46 @@ func TestGate07_LockSafetyStaticLinter(t *testing.T) {
 				t.Errorf("migration %s introduces CREATE/DROP POLICY without SET lock_timeout", e.Name())
 			}
 		}
+
+		// F-P2-02 & F-P2-03: For any new migration (> 193):
+		// 1. Reject session-level `SET lock_timeout` (must use `SET LOCAL lock_timeout` so it never leaks onto pooled connections).
+		// 2. Reject bare `CREATE [UNIQUE] INDEX` without `CONCURRENTLY` (unless inside a non-concurrent table-creation migration).
+		if len(e.Name()) >= 3 && e.Name()[:3] > "193" {
+			strippedSQL := stripSQLComments(content)
+			if sessionLockTimeoutRegex.MatchString(strippedSQL) {
+				t.Errorf("migration %s uses session-level SET lock_timeout instead of SET LOCAL lock_timeout (F-P2-02)", e.Name())
+			}
+			if hasNonConcurrentCreateIndex(strippedSQL) && !strings.Contains(strings.ToUpper(strippedSQL), "CREATE TABLE") {
+				t.Errorf("migration %s uses CREATE INDEX without CONCURRENTLY on an existing table (F-P2-03)", e.Name())
+			}
+		}
 	}
+}
+
+var (
+	sessionLockTimeoutRegex = regexp.MustCompile(`(?i)\bSET\s+(?:SESSION\s+)?lock_timeout\b`)
+	createIndexLineRegex    = regexp.MustCompile(`(?i)\bCREATE\s+(?:UNIQUE\s+)?INDEX\b[^\n;]*`)
+)
+
+func hasNonConcurrentCreateIndex(sql string) bool {
+	for _, m := range createIndexLineRegex.FindAllString(sql, -1) {
+		if !strings.Contains(strings.ToUpper(m), "CONCURRENTLY") {
+			return true
+		}
+	}
+	return false
+}
+
+func stripSQLComments(sql string) string {
+	lines := strings.Split(sql, "\n")
+	out := make([]string, 0, len(lines))
+	for _, l := range lines {
+		if idx := strings.Index(l, "--"); idx >= 0 {
+			l = l[:idx]
+		}
+		out = append(out, l)
+	}
+	return strings.Join(out, "\n")
 }
 
 // TestBatch3_C601_NoNestedTransactionCommands ensures no migration (other than grandfathered 143)

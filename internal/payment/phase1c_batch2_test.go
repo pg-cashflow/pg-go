@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
 
 type allocAwareMemPaymentRepo struct {
@@ -255,7 +256,7 @@ func TestPhase1C_F_P1_13_SettleDepositAtomicAndReconciliationSourceOfTruth(t *te
 	svc.now = func() time.Time { return now }
 	svc.SetDepositSettler(settler)
 
-	if err := svc.SettleDeposit(ctx, tid, 75_000, "move-out"); err != nil {
+	if err := svc.SettleDeposit(requestscope.WithPropertyID(ctx, pid), tid, 75_000, "move-out"); err != nil {
 		t.Fatalf("SettleDeposit: %v", err)
 	}
 	if settler.calls != 1 {

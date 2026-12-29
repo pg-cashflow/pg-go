@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"strings"
 	"time"
@@ -88,12 +89,12 @@ func (n *EmailDeadLetterNotifier) NotifyDeadLetter(ctx context.Context, evt *dom
 			"<p><b>Urgent Action Required:</b> Inspect the <code>ledger_outbox_events</code> table and manually reconcile the departure settlement journal entry to ensure double-entry ledger balance.</p>",
 		evt.MaxAttempts,
 		evt.ID,
-		evt.EventType,
+		html.EscapeString(evt.EventType),
 		evt.PropertyID,
 		evt.SourceID,
-		evt.IdempotencyKey,
+		html.EscapeString(evt.IdempotencyKey),
 		evt.CreatedAt.Format(time.RFC3339),
-		failureErr,
+		html.EscapeString(failureErr),
 	)
 	if err := n.mailer.Send(ctx, n.adminEmail, subject, body); err != nil {
 		dispatchErrs = append(dispatchErrs, fmt.Errorf("email send: %w", err))
@@ -147,12 +148,12 @@ func (n *EmailDeadLetterNotifier) NotifyPaymentCommandDeadLetter(ctx context.Con
 			"<p><b>Urgent Action Required:</b> Inspect the <code>payment_commands</code> table and investigate gateway connectivity or command payload.</p>",
 		cmd.MaxAttempts,
 		cmd.ID,
-		cmd.CommandType,
+		html.EscapeString(cmd.CommandType),
 		cmd.PropertyID,
 		cmd.SourceID,
-		cmd.IdempotencyKey,
+		html.EscapeString(cmd.IdempotencyKey),
 		cmd.CreatedAt.Format(time.RFC3339),
-		failureErr,
+		html.EscapeString(failureErr),
 	)
 	var dispatchErrs []error
 	if err := n.mailer.Send(ctx, n.adminEmail, subject, body); err != nil {
@@ -199,7 +200,7 @@ func (n *EmailDeadLetterNotifier) NotifyPayoutProtectAlert(ctx context.Context, 
 		itemID,
 		propertyID,
 		float64(amountPaise)/100.0,
-		cfTransferID,
+		html.EscapeString(cfTransferID),
 	)
 	var dispatchErrs []error
 	if err := n.mailer.Send(ctx, n.adminEmail, subject, body); err != nil {
@@ -244,11 +245,11 @@ func (n *EmailDeadLetterNotifier) NotifyRefundStuck(ctx context.Context, refundI
 			"</table>"+
 			"<br/>"+
 			"<p><b>Action Required:</b> Inspect the Cashfree Merchant Dashboard and reconcile the refund state in <code>gateway_refunds</code>.</p>",
-		refundID,
-		orderID,
+		html.EscapeString(refundID),
+		html.EscapeString(orderID),
 		float64(amountPaise)/100.0,
 		age.Round(time.Second).String(),
-		reason,
+		html.EscapeString(reason),
 	)
 	var dispatchErrs []error
 	if err := n.mailer.Send(ctx, n.adminEmail, subject, body); err != nil {

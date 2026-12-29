@@ -434,7 +434,33 @@ func (h *Handlers) PostBudget(c *gin.Context) {
 }
 
 func (h *Handlers) PatchBudget(c *gin.Context) {
-	h.PostBudget(c)
+	if !h.financeReady(c) {
+		return
+	}
+	pid, ok := propertyIDFromClaims(c)
+	if !ok {
+		return
+	}
+	bid, ok := ParseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	var b domain.Budget
+	if err := c.ShouldBindJSON(&b); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json"})
+		return
+	}
+	if b.ID != uuid.Nil && b.ID != bid {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "budget id mismatch"})
+		return
+	}
+	b.ID = bid
+	b.PropertyID = pid
+	if err := h.Finance.SaveBudget(c.Request.Context(), &b); err != nil {
+		respondErr(c, financeClientErr(err))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"budget": b})
 }
 
 func (h *Handlers) GetFinanceSettings(c *gin.Context) {
@@ -526,7 +552,16 @@ func (h *Handlers) DecideFinanceApproval(c *gin.Context) {
 	if !ok {
 		return
 	}
-	approve := c.Param("action") == "approve"
+	var approve bool
+	switch c.Param("action") {
+	case "approve":
+		approve = true
+	case "reject":
+		approve = false
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid action: must be approve or reject"})
+		return
+	}
 	var body struct {
 		Note string `json:"note"`
 	}
@@ -1009,6 +1044,13 @@ func (h *Handlers) RecommendationAction(c *gin.Context) {
 	if !ok {
 		return
 	}
+	action := c.Param("action")
+	switch action {
+	case "accept", "reject", "complete":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid action: must be accept, reject, or complete"})
+		return
+	}
 	rec, err := h.Finance.Store.GetRecommendation(c.Request.Context(), id)
 	if err != nil {
 		respondErr(c, financeClientErr(err))
@@ -1019,7 +1061,7 @@ func (h *Handlers) RecommendationAction(c *gin.Context) {
 		return
 	}
 	now := time.Now().UTC()
-	switch c.Param("action") {
+	switch action {
 	case "accept":
 		rec.Status = "accepted"
 		rec.AcceptedAt = &now

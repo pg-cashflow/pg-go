@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/events"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
 
 type lockOrderDueRepo struct {
@@ -123,7 +124,7 @@ func TestLockOrder_TenantBeforeDue_PreventsABBA(t *testing.T) {
 
 	t.Run("MarkCashPaid", func(t *testing.T) {
 		svc, calls, _ := newSvc(domain.DueStatusPending)
-		if _, err := svc.MarkCashPaid(context.Background(), dueID, 500000, uuid.New(), "cash"); err != nil {
+		if _, err := svc.MarkCashPaid(requestscope.WithPropertyID(context.Background(), propID), dueID, 500000, uuid.New(), "cash"); err != nil {
 			t.Fatalf("MarkCashPaid: %v", err)
 		}
 		if len(*calls) < 2 || (*calls)[0] != "tenant.GetByIDForUpdate" || (*calls)[1] != "due.GetByIDForUpdate" {
@@ -133,7 +134,7 @@ func TestLockOrder_TenantBeforeDue_PreventsABBA(t *testing.T) {
 
 	t.Run("ManualMatch", func(t *testing.T) {
 		svc, calls, _ := newSvc(domain.DueStatusPending)
-		if _, err := svc.ManualMatch(context.Background(), dueID, 600000, "UTR1234567890", uuid.New()); err != nil {
+		if _, err := svc.ManualMatch(requestscope.WithPropertyID(context.Background(), propID), dueID, 600000, "UTR1234567890", uuid.New()); err != nil {
 			t.Fatalf("ManualMatch: %v", err)
 		}
 		if len(*calls) < 3 || (*calls)[0] != "tenant.GetByIDForUpdate" || (*calls)[1] != "due.GetByIDForUpdate" || (*calls)[2] != "tenant.AddCredit" {

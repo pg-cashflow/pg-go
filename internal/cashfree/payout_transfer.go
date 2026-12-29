@@ -99,19 +99,33 @@ type BatchTransferStatusResponse struct {
 	Transfers         []TransferStatusItem `json:"transfers"`
 }
 
+func sanitizeProviderErrorCode(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
+			b.WriteRune(r)
+			if b.Len() >= 64 {
+				break
+			}
+		}
+	}
+	return b.String()
+}
+
 func parseProviderErrorCode(body []byte) string {
 	var s struct {
 		Code    string `json:"code"`
 		Subcode string `json:"subcode"`
 	}
 	_ = json.Unmarshal(body, &s)
-	if s.Code != "" {
-		return strings.TrimSpace(s.Code)
+	if c := sanitizeProviderErrorCode(s.Code); c != "" {
+		return c
 	}
-	if s.Subcode != "" {
-		return strings.TrimSpace(s.Subcode)
-	}
-	return ""
+	return sanitizeProviderErrorCode(s.Subcode)
 }
 
 // RequestBatchTransfer dispatches a batch of payouts via POST /payout/transfers/batch.

@@ -184,12 +184,17 @@ func (h *Handlers) MarkCashPaid(c *gin.Context) {
 	c.JSON(http.StatusOK, p)
 }
 
-// DueQR handles GET /owner/dues/:id/qr.
+// DueQR handles GET /owner/dues/:id/qr (strictly read-only; never creates external Cashfree orders).
 func (h *Handlers) DueQR(c *gin.Context) {
-	h.serveDueQR(c, true)
+	h.serveDueQR(c, true, false)
 }
 
-func (h *Handlers) serveDueQR(c *gin.Context, ownerScoped bool) {
+// CreateDueQR handles POST /owner/dues/:id/qr (on-demand Cashfree order creation).
+func (h *Handlers) CreateDueQR(c *gin.Context) {
+	h.serveDueQR(c, true, true)
+}
+
+func (h *Handlers) serveDueQR(c *gin.Context, ownerScoped bool, allowCreateOrder bool) {
 	id, ok := ParseUUIDParam(c, "id")
 	if !ok {
 		return
@@ -228,7 +233,16 @@ func (h *Handlers) serveDueQR(c *gin.Context, ownerScoped bool) {
 		role = "owner"
 	}
 	if h.Collector != nil {
-		intent, png, err := h.Collector.PayIntent(c.Request.Context(), due, prop, room, collector.PNGURL(role, due.ID), phone)
+		var (
+			intent *domain.PayIntent
+			png    []byte
+			err    error
+		)
+		if allowCreateOrder {
+			intent, png, err = h.Collector.PayIntent(c.Request.Context(), due, prop, room, collector.PNGURL(role, due.ID), phone)
+		} else {
+			intent, png, err = h.Collector.ReadOnlyPayIntent(c.Request.Context(), due, prop, room, collector.PNGURL(role, due.ID), phone)
+		}
 		if err != nil {
 			respondErr(c, checkoutClientErr(err))
 			return

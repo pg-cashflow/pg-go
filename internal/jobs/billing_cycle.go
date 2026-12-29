@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"log/slog"
 	"time"
 
@@ -241,7 +242,8 @@ func (j *BillingCycle) processNotifications(ctx context.Context, t domain.Tenant
 			if j.Mailer != nil && j.Properties != nil {
 				if prop, perr := j.Properties.GetByID(ctx, t.PropertyID); perr == nil && prop.OwnerEmail != "" {
 					_ = j.Mailer.Send(ctx, prop.OwnerEmail, "SMS delivery failed",
-						fmt.Sprintf("<p>Both SMS gateways failed for tenant %s (due %s).</p><p>%v</p>", t.Name, due.DueCode, err))
+						fmt.Sprintf("<p>Both SMS gateways failed for tenant %s (due %s).</p><p>%s</p>",
+							html.EscapeString(t.Name), html.EscapeString(due.DueCode), html.EscapeString(err.Error())))
 				}
 			}
 		}

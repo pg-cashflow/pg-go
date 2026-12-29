@@ -126,7 +126,10 @@ func (c *Client) GetOrderSettlements(ctx context.Context, orderID string) ([]Ord
 		return nil, fmt.Errorf("%w: order %s", ErrSettlementNotFound, orderID)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: status %d body %s", ErrSettlementFailed, resp.StatusCode, string(bodyBytes))
+		if code := parseProviderErrorCode(bodyBytes); code != "" {
+			return nil, fmt.Errorf("%w: status %d (code: %s)", ErrSettlementFailed, resp.StatusCode, code)
+		}
+		return nil, fmt.Errorf("%w: status %d", ErrSettlementFailed, resp.StatusCode)
 	}
 
 	return ParseOrderSettlementsJSON(bodyBytes, trimmed)

@@ -48,6 +48,7 @@ func registerTenantRoutes(tenant, tenantAuth *gin.RouterGroup, h *Handlers) {
 	// Payment routes enforce mandatory platform-wide KYC verification + authoritative auth
 	payGated := tenantAuth.Group("", h.RequireKYCIfPolicyEnforced())
 	payGated.GET("/dues/:id/qr", h.TenantDueQR)
+	payGated.POST("/dues/:id/qr", h.TenantCreateDueQR)
 	payGated.POST("/dues/pay-batch", h.TenantDuePayBatch)
 	payGated.GET("/dues/:id/pay", h.TenantDuePay)
 	payGated.POST("/dues/:id/pay", h.TenantDuePay)

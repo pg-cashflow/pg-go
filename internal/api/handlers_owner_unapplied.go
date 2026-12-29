@@ -599,7 +599,7 @@ func (h *Handlers) processRefundUnappliedReceipt(c *gin.Context, pid, uid uuid.U
 		}
 
 		// 6. Execute refund preparation (locks tenant, dues, payment, allocations, gateway_refunds)
-		if err := prepareRefundTx(ctx, tx, pid, p, refundReq, rfRow); err != nil {
+		if err := prepareRefundTx(ctx, tx, pid, p, refundReq, rfRow, h.RefundWindowDays); err != nil {
 			return fmt.Errorf("prepare refund: %w", err)
 		}
 		if err := guardReceiptRefundReuseStatus(rfRow.Status); err != nil {

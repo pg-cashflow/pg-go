@@ -320,9 +320,15 @@ func (c *Client) FetchOrderPayments(ctx context.Context, orderID string) ([]Paym
 		return nil, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if readErr != nil {
+		return nil, fmt.Errorf("cashfree fetch read response: %w", readErr)
+	}
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("cashfree fetch: %s %s", resp.Status, string(b))
+		if code := parseProviderErrorCode(b); code != "" {
+			return nil, fmt.Errorf("cashfree fetch: %s (code: %s)", resp.Status, code)
+		}
+		return nil, fmt.Errorf("cashfree fetch: %s", resp.Status)
 	}
 	var out fetchPaymentsResp
 	if err := json.Unmarshal(b, &out); err != nil {

@@ -31,6 +31,7 @@ func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 		"POST /api/owner/dues/:id/match":                true,
 		"POST /api/owner/dues/:id/mark-cash-paid":       true,
 		"GET /api/owner/dues/:id/qr":                    true,
+		"POST /api/owner/dues/:id/qr":                   true,
 		"GET /api/owner/dues/:id/pay":                   true,
 		"POST /api/owner/dues/:id/pay":                  true,
 		"POST /api/owner/finance/expenses/:id/void":     true,
@@ -43,6 +44,7 @@ func TestIDORRouteInventory_NoUnclassifiedParameterizedRoutes(t *testing.T) {
 		// Tenant (7 seeded)
 		"GET /api/tenant/payments/:id/receipt":              true,
 		"GET /api/tenant/dues/:id/qr":                       true,
+		"POST /api/tenant/dues/:id/qr":                      true,
 		"GET /api/tenant/dues/:id/pay":                      true,
 		"POST /api/tenant/dues/:id/pay":                     true,
 		"POST /api/tenant/dues/:id/pay/verify":              true,

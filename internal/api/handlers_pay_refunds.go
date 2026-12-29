@@ -100,7 +100,8 @@ type RefundTxRunner interface {
 }
 
 type postgresRefundTxRunner struct {
-	pool *pgxpool.Pool
+	pool             *pgxpool.Pool
+	refundWindowDays int
 }
 
 func (r *postgresRefundTxRunner) ReconcileRefundTransition(ctx context.Context, ref *domain.GatewayRefund, newStatus string) error {
@@ -116,7 +117,7 @@ func (r *postgresRefundTxRunner) PrepareRefund(ctx context.Context, pid uuid.UUI
 		return nil, errors.New("database pool unavailable")
 	}
 	err := postgres.WithinTx(ctx, r.pool, func(tx pgx.Tx) error {
-		return prepareRefundTx(ctx, tx, pid, p, req, rfRow)
+		return prepareRefundTx(ctx, tx, pid, p, req, rfRow, r.refundWindowDays)
 	})
 	if err != nil {
 		return nil, err
@@ -124,7 +125,7 @@ func (r *postgresRefundTxRunner) PrepareRefund(ctx context.Context, pid uuid.UUI
 	return nil, nil
 }
 
-func prepareRefundTx(ctx context.Context, tx pgx.Tx, pid uuid.UUID, p *domain.Payment, req OwnerRefundRequest, rfRow *domain.GatewayRefund) error {
+func prepareRefundTx(ctx context.Context, tx pgx.Tx, pid uuid.UUID, p *domain.Payment, req OwnerRefundRequest, rfRow *domain.GatewayRefund, refundWindowDays ...int) error {
 	var allocationsToCreate []refundAllocItem
 	txPayRepo := postgres.NewPaymentRepo(tx)
 
@@ -277,7 +278,11 @@ func prepareRefundTx(ctx context.Context, tx pgx.Tx, pid uuid.UUID, p *domain.Pa
 
 	// Transactional Eligibility Guard: runs after idempotency replay so existing
 	// replays still succeed, and before any refund/command rows are inserted.
-	if elig := EvalGatewayRefundEligibility(time.Now().UTC(), providerPaymentAt, 120); !elig.Eligible {
+	windowDays := 120
+	if len(refundWindowDays) > 0 && refundWindowDays[0] > 0 {
+		windowDays = refundWindowDays[0]
+	}
+	if elig := EvalGatewayRefundEligibility(time.Now().UTC(), providerPaymentAt, windowDays); !elig.Eligible {
 		return &refundValidationErr{msg: elig.Reason, status: http.StatusBadRequest}
 	}
 
@@ -606,10 +611,10 @@ func (h *Handlers) getRefundTxRunner() RefundTxRunner {
 		return h.RefundTxRunner
 	}
 	if h.AppPool != nil {
-		return &postgresRefundTxRunner{pool: h.AppPool}
+		return &postgresRefundTxRunner{pool: h.AppPool, refundWindowDays: h.RefundWindowDays}
 	}
 	if h.Pool != nil {
-		return &postgresRefundTxRunner{pool: h.Pool}
+		return &postgresRefundTxRunner{pool: h.Pool, refundWindowDays: h.RefundWindowDays}
 	}
 	return nil
 }

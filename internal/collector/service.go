@@ -58,6 +58,50 @@ func (s *Service) HasCashfree() bool {
 	return s != nil && s.cashfree != nil
 }
 
+// ReadOnlyPayIntent returns an existing active Cashfree session (if one is already persisted)
+// or falls back to a static UPI QR without ever creating, refreshing, or mutating any external
+// Cashfree order (F-P2-34). Safe for HTTP GET handlers.
+func (s *Service) ReadOnlyPayIntent(ctx context.Context, due *domain.Due, prop *domain.Property, room, pngURL, customerPhone string) (*domain.PayIntent, []byte, error) {
+	note := domain.UPINote(due.DueCode)
+	payable := due.Status == domain.DueStatusPending || due.Status == domain.DueStatusPartial
+	out := &domain.PayIntent{
+		Mode:        domain.PaymentModeManual,
+		Note:        note,
+		DueCode:     due.DueCode,
+		AmountPaise: due.Amount,
+		QRPNGURL:    pngURL,
+		Payable:     payable,
+	}
+	if !payable {
+		return out, nil, nil
+	}
+
+	if prop.PaymentMode == domain.PaymentModeCashfree && s.intents != nil {
+		if existing, err := s.intents.LatestOpenForDue(ctx, due.ID); err == nil && existing != nil &&
+			existing.Status == domain.IntentCreated &&
+			existing.PaymentSessionID != nil &&
+			strings.TrimSpace(*existing.PaymentSessionID) != "" &&
+			existing.AmountPaise == due.Amount &&
+			(existing.ExpiresAt == nil || existing.ExpiresAt.After(time.Now().UTC())) {
+			out.Mode = domain.PaymentModeCashfree
+			out.PaymentSessionID = strings.TrimSpace(*existing.PaymentSessionID)
+			out.VPA = ""
+			out.UPILink = ""
+			out.QRPNGURL = ""
+			return out, nil, nil
+		}
+	}
+
+	link := qr.GenerateUPILink(prop.UPIVPA, prop.OwnerName, int64(due.Amount), due.DueCode, room)
+	png, err := qr.GenerateQR(link)
+	if err != nil {
+		return nil, nil, err
+	}
+	out.VPA = prop.UPIVPA
+	out.UPILink = link
+	return out, png, nil
+}
+
 func (s *Service) PayIntent(ctx context.Context, due *domain.Due, prop *domain.Property, room, pngURL, customerPhone string) (*domain.PayIntent, []byte, error) {
 	note := domain.UPINote(due.DueCode)
 	payable := due.Status == domain.DueStatusPending || due.Status == domain.DueStatusPartial

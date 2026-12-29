@@ -257,7 +257,7 @@ func TestMatchPayment_HeuristicDoesNotAutoSettle(t *testing.T) {
 
 	// Case 1: Heuristic bank row (amount matches, but NO due code in narration)
 	// MUST NOT auto-settle the due! Must return ErrRequiresConfirmation.
-	p, err := svc.MatchPayment(ctx, propID, "TXN_HEURISTIC_01", 1000000, now, "UPI/9876543210/Transfer")
+	p, err := svc.MatchPayment(ctx, propID, "TXNHEURISTIC01", 1000000, now, "UPI/9876543210/Transfer")
 	if !errors.Is(err, ErrRequiresConfirmation) {
 		t.Fatalf("expected ErrRequiresConfirmation for heuristic match, got: %v (payment=%v)", err, p)
 	}
@@ -272,7 +272,7 @@ func TestMatchPayment_HeuristicDoesNotAutoSettle(t *testing.T) {
 
 	// Case 2: Deterministic bank row (explicit DueCode PG-CODE01 in narration)
 	// MUST safely auto-settle the exact due.
-	pDet, err := svc.MatchPayment(ctx, propID, "TXN_DETERMINISTIC_01", 1000000, now, "UPI/9876543210/Rent PG-CODE01")
+	pDet, err := svc.MatchPayment(ctx, propID, "TXNDETERMINISTIC01", 1000000, now, "UPI/9876543210/Rent PG-CODE01")
 	if err != nil {
 		t.Fatalf("expected deterministic due code match to succeed, got: %v", err)
 	}

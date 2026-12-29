@@ -465,7 +465,8 @@ func (h *Handlers) OwnerRejectRefundRequest(c *gin.Context) {
 
 	updatedReq, err := h.RefundApprovalRepo.RejectRequestAtomic(ctx, requestID, uid, body.Reason)
 	if err != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": fmt.Sprintf("cannot reject refund request: %v", err)})
+		slog.Warn("reject refund approval request failed", "request_id", requestID, "err", err)
+		c.JSON(http.StatusConflict, gin.H{"error": "cannot reject refund request"})
 		return
 	}
 
@@ -686,7 +687,7 @@ func (h *Handlers) dispatchApprovedRefundTx(ctx context.Context, tx pgx.Tx, pid,
 		Reason:      r.Reason,
 	}
 
-	err = prepareRefundTx(ctx, tx, pid, p, ownerReq, rfRow)
+	err = prepareRefundTx(ctx, tx, pid, p, ownerReq, rfRow, h.RefundWindowDays)
 	if err != nil {
 		return fmt.Errorf("prepare and allocate approved refund: %w", err)
 	}

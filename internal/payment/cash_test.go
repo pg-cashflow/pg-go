@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/events"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
 
 type stubPayments struct {
@@ -141,7 +142,7 @@ func TestMarkCashPaidExactOK(t *testing.T) {
 	svc := NewService(dues, pays, tenants, nil, pub)
 	recorder := uuid.New()
 
-	p, err := svc.MarkCashPaid(context.Background(), dueID, 15000, recorder, "gate")
+	p, err := svc.MarkCashPaid(requestscope.WithPropertyID(context.Background(), propID), dueID, 15000, recorder, "gate")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +179,7 @@ func TestMarkCashPaidUnderpayRejected(t *testing.T) {
 	}
 	dues := &stubDues{byID: map[uuid.UUID]*domain.Due{dueID: due}}
 	svc := NewService(dues, &stubPayments{}, &stubTenants{byID: map[uuid.UUID]*domain.Tenant{}}, nil, &recordingPublisher{})
-	_, err := svc.MarkCashPaid(context.Background(), dueID, 14999, uuid.New(), "")
+	_, err := svc.MarkCashPaid(requestscope.WithPropertyID(context.Background(), due.PropertyID), dueID, 14999, uuid.New(), "")
 	if !errors.Is(err, ErrCashPartialNotAllowed) {
 		t.Fatalf("want ErrCashPartialNotAllowed, got %v", err)
 	}
@@ -197,7 +198,7 @@ func TestMarkCashPaidOverpayRejected(t *testing.T) {
 	}
 	dues := &stubDues{byID: map[uuid.UUID]*domain.Due{dueID: due}}
 	svc := NewService(dues, &stubPayments{}, &stubTenants{byID: map[uuid.UUID]*domain.Tenant{}}, nil, &recordingPublisher{})
-	_, err := svc.MarkCashPaid(context.Background(), dueID, 1001, uuid.New(), "")
+	_, err := svc.MarkCashPaid(requestscope.WithPropertyID(context.Background(), due.PropertyID), dueID, 1001, uuid.New(), "")
 	if !errors.Is(err, ErrCashPartialNotAllowed) {
 		t.Fatalf("want ErrCashPartialNotAllowed, got %v", err)
 	}
@@ -233,7 +234,7 @@ func TestDualPayPartialThenCashCloses(t *testing.T) {
 		t.Fatalf("after partial: status=%s amount=%d", mid.Status, mid.Amount)
 	}
 
-	p2, err := svc.MarkCashPaid(context.Background(), dueID, 6000, uuid.New(), "gate close")
+	p2, err := svc.MarkCashPaid(requestscope.WithPropertyID(context.Background(), propID), dueID, 6000, uuid.New(), "gate close")
 	if err != nil {
 		t.Fatal(err)
 	}

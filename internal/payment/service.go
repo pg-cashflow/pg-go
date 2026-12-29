@@ -17,6 +17,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/events"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
 
 var (
@@ -121,10 +122,19 @@ func (s *Service) fireSettle(ctx context.Context, p *domain.Payment, dueID uuid.
 // Invariant: ONLY deterministic matches (DueCode) are auto-settled. Heuristic matches (AmountDateWindow)
 // return ErrRequiresConfirmation to prevent silent cross-attribution between identical due amounts.
 func (s *Service) MatchPayment(ctx context.Context, propertyID uuid.UUID, txnID string, amountPaise int64, txnDate time.Time, note string) (*domain.Payment, error) {
+	if propertyID == uuid.Nil {
+		return nil, ErrPropertyMismatch
+	}
+	if amountPaise <= 0 {
+		return nil, ErrInvalidAmount
+	}
+	ctx = requestscope.WithPropertyID(ctx, propertyID)
 	if txnID != "" {
-		if norm, nErr := domain.NormalizeUTR(txnID); nErr == nil {
-			txnID = norm
+		norm, nErr := domain.NormalizeUTR(txnID)
+		if nErr != nil {
+			return nil, fmt.Errorf("invalid txn_id: %w", nErr)
 		}
+		txnID = norm
 		if existing, err := s.payments.GetByUPITxnID(ctx, txnID); err == nil && existing != nil {
 			return nil, ErrDuplicateTxn
 		} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -136,6 +146,9 @@ func (s *Service) MatchPayment(ctx context.Context, propertyID uuid.UUID, txnID 
 	if err != nil {
 		_ = s.publishMatchFailed(ctx, propertyID, txnID, amountPaise, note, err)
 		return nil, err
+	}
+	if res.Due == nil || res.Due.PropertyID != propertyID {
+		return nil, ErrPropertyMismatch
 	}
 
 	if !res.IsDeterministic {
@@ -161,6 +174,10 @@ func (s *Service) SuggestMatch(ctx context.Context, propertyID uuid.UUID, amount
 
 // ManualMatch records an owner-confirmed match with UTR normalization and idempotent replay.
 func (s *Service) ManualMatch(ctx context.Context, dueID uuid.UUID, amountPaise int64, txnID string, recordedBy uuid.UUID) (*domain.Payment, error) {
+	propID, ok := requestscope.PropertyIDFromContext(ctx)
+	if !ok || propID == uuid.Nil {
+		return nil, ErrPropertyMismatch
+	}
 	if amountPaise <= 0 {
 		return nil, ErrInvalidAmount
 	}
@@ -168,10 +185,15 @@ func (s *Service) ManualMatch(ctx context.Context, dueID uuid.UUID, amountPaise 
 	if err != nil {
 		return nil, err
 	}
+	if due.PropertyID != propID {
+		return nil, ErrPropertyMismatch
+	}
 	if txnID != "" {
-		if norm, nErr := domain.NormalizeUTR(txnID); nErr == nil {
-			txnID = norm
+		norm, nErr := domain.NormalizeUTR(txnID)
+		if nErr != nil {
+			return nil, fmt.Errorf("invalid txn_id: %w", nErr)
 		}
+		txnID = norm
 		if existing, err := s.payments.GetByUPITxnID(ctx, txnID); err == nil && existing != nil {
 			if existing.DueID == dueID && existing.Amount == amountPaise {
 				return existing, nil
@@ -654,6 +676,9 @@ func (s *Service) CorrectPayment(ctx context.Context, in CorrectPaymentInput) (*
 // dedupKey/cf_payment_id and bankRef is stored in BankReference (never UPITxnID).
 // Legacy callers without dedupKey retain UPITxnID-based idempotency.
 func (s *Service) GatewaySettle(ctx context.Context, dueID uuid.UUID, amountPaise int64, txnID string, dedupKey ...string) (*domain.Payment, error) {
+	if amountPaise <= 0 {
+		return nil, ErrInvalidAmount
+	}
 	var dedup string
 	if len(dedupKey) > 0 {
 		dedup = dedupKey[0]
@@ -674,6 +699,13 @@ func (s *Service) GatewaySettle(ctx context.Context, dueID uuid.UUID, amountPais
 // MarkCashPaid records a full cash settlement of the remaining due amount.
 // D2 LOCKED: amount MUST equal due.Amount (current remaining). No cash partials.
 func (s *Service) MarkCashPaid(ctx context.Context, dueID uuid.UUID, amountPaise int64, recordedBy uuid.UUID, note string) (*domain.Payment, error) {
+	propID, ok := requestscope.PropertyIDFromContext(ctx)
+	if !ok || propID == uuid.Nil {
+		return nil, ErrPropertyMismatch
+	}
+	if amountPaise <= 0 {
+		return nil, ErrInvalidAmount
+	}
 	var notePtr *string
 	if note != "" {
 		notePtr = &note
@@ -684,6 +716,12 @@ func (s *Service) MarkCashPaid(ctx context.Context, dueID uuid.UUID, amountPaise
 		due, err := lockTenantThenDue(ctx, dues, tenants, dueID)
 		if err != nil {
 			return err
+		}
+		if ctxPropID, ok := requestscope.PropertyIDFromContext(ctx); ok && ctxPropID != uuid.Nil && due.PropertyID != ctxPropID {
+			return ErrPropertyMismatch
+		}
+		if due.PropertyID != propID {
+			return ErrPropertyMismatch
 		}
 		if due.Status != domain.DueStatusPending && due.Status != domain.DueStatusPartial {
 			return ErrDueNotOpen
@@ -758,13 +796,23 @@ func (s *Service) MarkCashPaid(ctx context.Context, dueID uuid.UUID, amountPaise
 
 // SettleDeposit records a deposit refund decision (owner moves money manually).
 func (s *Service) SettleDeposit(ctx context.Context, tenantID uuid.UUID, refundedPaise int64, reason string) error {
+	propID, ok := requestscope.PropertyIDFromContext(ctx)
+	if !ok || propID == uuid.Nil {
+		return ErrPropertyMismatch
+	}
 	tenant, err := s.tenants.GetByID(ctx, tenantID)
 	if err != nil {
 		return err
 	}
+	if tenant.PropertyID != propID {
+		return ErrPropertyMismatch
+	}
 	deposit, err := s.findDepositDue(ctx, tenantID)
 	if err != nil {
 		return err
+	}
+	if deposit.PropertyID != propID {
+		return ErrPropertyMismatch
 	}
 	if refundedPaise < 0 || refundedPaise > int64(deposit.OriginalAmount) {
 		return fmt.Errorf("%w: requested %d > deposit %d", postgres.ErrInvalidRefundAmount, refundedPaise, deposit.OriginalAmount)
@@ -882,6 +930,9 @@ func (s *Service) settleMatched(
 		due, err := lockTenantThenDue(ctx, dues, tenants, dueID)
 		if err != nil {
 			return err
+		}
+		if ctxPropID, ok := requestscope.PropertyIDFromContext(ctx); ok && ctxPropID != uuid.Nil && due.PropertyID != ctxPropID {
+			return ErrPropertyMismatch
 		}
 		if due.Status != domain.DueStatusPending && due.Status != domain.DueStatusPartial {
 			// If money was captured by Cashfree gateway on an already closed due (race loser vs cash/UTR confirmation),

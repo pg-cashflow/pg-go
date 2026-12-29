@@ -195,7 +195,25 @@ func (h *Handlers) TenantDueQR(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 		return
 	}
-	h.serveDueQR(c, false)
+	h.serveDueQR(c, false, false)
+}
+
+// TenantCreateDueQR handles POST /tenant/dues/:id/qr (on-demand Cashfree order creation).
+func (h *Handlers) TenantCreateDueQR(c *gin.Context) {
+	t := tenantFromContext(c)
+	if t == nil {
+		return
+	}
+	id, ok := ParseUUIDParam(c, "id")
+	if !ok {
+		return
+	}
+	due, err := h.DueStore.GetByID(c.Request.Context(), id)
+	if err != nil || due.TenantID != t.ID || due.PropertyID != t.PropertyID {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not found"})
+		return
+	}
+	h.serveDueQR(c, false, true)
 }
 
 type paymentReceiptSummary struct {

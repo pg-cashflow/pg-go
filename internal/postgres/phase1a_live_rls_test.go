@@ -238,7 +238,11 @@ func TestPhase1A_Migrations191And192_LivePG17(t *testing.T) {
 		defer func() { _ = tx.Rollback(ctx) }()
 
 		// Seed isolated property, closed tie-out, and balanced journal pair inside rolled-back tx.
-		if _, err := tx.Exec(ctx, `INSERT INTO properties (id, name) VALUES ($1, 'Phase1A Live Test PG')`, propID); err != nil {
+		inviteCode := fmt.Sprintf("P1A%s", propID.String()[:7])
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO properties (id, name, address, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+			VALUES ($1, 'Phase1A Live Test PG', '123 Ledger St', '+919999900191', 'phase1a@upi', 'Phase1A Owner', 'phase1a@test.com', $2)
+		`, propID, inviteCode); err != nil {
 			t.Fatalf("seed property: %v", err)
 		}
 		srcID := uuid.New()
