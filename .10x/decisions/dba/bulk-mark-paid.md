@@ -13,12 +13,12 @@
 
 Every constraint, role, and policy in this document was verified directly against `div_dev`:
 - `payments` (`migrations/001_initial.sql`, `045`, `046`, `141`, `163`, `180`): `045` adds `payments.property_id`, and `046_remediate_p0_invariants.sql:124-125` sets `property_id SET NOT NULL` **conditionally** (`IF NOT EXISTS (SELECT 1 FROM payments WHERE property_id IS NULL)`). Because migrations alone do not unconditionally prove `NOT NULL` in every live catalog, Migration `196` unconditionally adds `chk_payment_batch_requires_property CHECK (batch_ref IS NULL OR property_id IS NOT NULL) NOT VALID`, validated in Migration `198`, closing the PostgreSQL `MATCH SIMPLE` NULL-property composite FK loophole (`uq_payments_id_property UNIQUE (id, property_id)` also exists from `180`).
-- Runtime roles (`internal/postgres/dbtx.go:57-73`, `migrations/058, 069, 138, 188, 192, 194`): `pgapp_app`, `pgapp_maint`, `pgapp_worker`, `pgapp_platform_ops`.
+- Runtime roles (`internal/postgres/dbtx.go:57-73, 394-404`, `migrations/058, 069, 138, 144, 185, 188, 192, 194`): `pgapp_app`, `pgapp_maint`, `pgapp_worker`, `pgapp_platform_ops`. `migrations/144_role_inheritance_and_audit_access_fix.sql` enforces `WITH INHERIT FALSE, SET TRUE` on `pgapp_app` membership for `pgapp_maint` and `pgapp_worker` so `pgapp_maint` does not passively inherit `pgapp_app` privileges.
 - Inherited default privileges (`migrations/057, 058, 069`): `ALTER DEFAULT PRIVILEGES` automatically grants table DML to `pgapp_app`, `pgapp_maint`, and `pgapp_worker` on newly created tables. Therefore, `196_bulk_mark_paid_batches.sql` MUST explicitly `REVOKE ALL` from `PUBLIC, pgapp_app, pgapp_worker, pgapp_platform_ops, pgapp_maint` before issuing minimal grants (pattern: `migrations/192_webhook_idempotency_claims_rls.sql`).
 - PG18 OR short-circuit trap (`migrations/183, 188, 189`): RLS expressions combining `IS NULL` and `::uuid` MUST wrap `NULLIF(current_setting('app.current_property_id', true), '')` inside the `::uuid` cast so empty-string GUC resets never raise `SQLSTATE 22P02`.
 - Migration static linter (`internal/postgres/migration_gate07_test.go:264-276`): Migrations `> 193` MUST use `SET LOCAL lock_timeout = '5s';` (never session-level `SET lock_timeout`), and `CREATE INDEX` on existing tables MUST use `CONCURRENTLY` in a separate `-- migrate:no-transaction` single-statement migration.
 - Non-transactional runner (`internal/postgres/db.go:447-505`): `-- migrate:no-transaction` files MUST contain exactly one SQL statement and MUST execute over an unpooled direct connection (`DIRECT_URL` / `DATABASE_URL_UNPOOLED`); `Migrate()` fails closed on `-pooler.` / PgBouncer endpoints.
-- Background workers (`internal/app/bootstrap.go:973-981`, `cmd/*`): `runDaily` executes on `maintPool` (`pgapp_maint`). Zero `pgapp_worker` jobs touch `bulk_mark_paid_batches`.
+- Background workers (`internal/app/bootstrap.go:982-1032`, `cmd/*`): `runDaily` acquires distributed lease `jobs.AcquireJobLockFenced(ctx, bg.maintPool, "daily_cleanup")` (`bootstrap.go:983`) on `maintPool` (`pgapp_maint`), and `BulkMarkPaidRepo.ExpireAndCleanup` MUST execute inside `postgres.WithinMaintTx` (`dbtx.go:394-404`, `WithinMaintTx` at `398`, `SET LOCAL ROLE pgapp_maint` + `SELECT current_user = 'pgapp_maint'`). Zero `pgapp_worker` jobs touch `bulk_mark_paid_batches`.
 
 ---
 
@@ -56,14 +56,23 @@ CREATE TABLE IF NOT EXISTS public.bulk_mark_paid_batches (
     CONSTRAINT uq_bulk_mark_paid_idempotency
         UNIQUE (property_id, actor_user_id, idempotency_key),
     CONSTRAINT chk_bulk_mark_paid_confirmed_fields CHECK (
-        status <> 'confirmed'
-        OR (
-            idempotency_key IS NOT NULL
+        (
+            status = 'confirmed'
+            AND idempotency_key IS NOT NULL
             AND request_fingerprint IS NOT NULL
             AND settled_count IS NOT NULL
             AND total_settled_paise IS NOT NULL
             AND committed_response_json IS NOT NULL
             AND confirmed_at IS NOT NULL
+        )
+        OR (
+            status IN ('previewed', 'expired', 'conflicted')
+            AND idempotency_key IS NULL
+            AND request_fingerprint IS NULL
+            AND settled_count IS NULL
+            AND total_settled_paise IS NULL
+            AND committed_response_json IS NULL
+            AND confirmed_at IS NULL
         )
     )
 );
@@ -125,7 +134,8 @@ CREATE POLICY bulk_mark_paid_batches_app_update ON public.bulk_mark_paid_batches
     );
 
 -- pgapp_maint: PG18 NULLIF guard; maintenance UPDATE transitions stale previewed -> expired only;
--- maintenance DELETE is strictly restricted to status = 'expired' (active 'previewed', 'confirmed',
+-- maintenance DELETE is strictly restricted to status = 'expired' AND expires_at <= statement_timestamp() - INTERVAL '90 days'
+-- (90-day operational retention proposal; active 'previewed', premature 'expired', 'confirmed',
 -- and 'conflicted' audit rows cannot be deleted even by pgapp_maint).
 CREATE POLICY bulk_mark_paid_batches_maint_select ON public.bulk_mark_paid_batches
     FOR SELECT
@@ -162,11 +172,14 @@ CREATE POLICY bulk_mark_paid_batches_maint_delete ON public.bulk_mark_paid_batch
             OR property_id = NULLIF(current_setting('app.current_property_id', true), '')::uuid
         )
         AND status = 'expired'
+        AND expires_at <= statement_timestamp() - INTERVAL '90 days'
     );
 
--- B1 State-Transition & Immutability Guard: enforces valid lifecycle transitions across ALL roles
+-- B1 State-Transition, Expiry & Immutability Guard: enforces valid lifecycle transitions across ALL roles
 -- (INSERT previewed-only with NULL confirmation fields; UPDATE previewed -> confirmed|expired|conflicted
--- with immutable snapshot columns; DELETE expired-only; confirmed and conflicted are immutable and permanent).
+-- with immutable snapshot columns, clock_timestamp() >= OLD.expires_at barrier raising 'bulk_mark_paid preview expired',
+-- and state-specific confirmation-field NULL/NOT-NULL consistency; DELETE expired >= 90 days post-expires_at only;
+-- confirmed and conflicted are immutable and retained indefinitely).
 CREATE OR REPLACE FUNCTION public.enforce_bulk_mark_paid_batches_lifecycle()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -191,8 +204,9 @@ BEGIN
     END IF;
 
     IF TG_OP = 'DELETE' THEN
-        IF OLD.status <> 'expired' THEN
-            RAISE EXCEPTION 'bulk_mark_paid_batches row % in status % cannot be deleted (expired-only cleanup)', OLD.batch_ref, OLD.status
+        IF OLD.status <> 'expired'
+            OR OLD.expires_at > statement_timestamp() - INTERVAL '90 days' THEN
+            RAISE EXCEPTION 'bulk_mark_paid_batches row % in status % (expires_at %) cannot be deleted before 90-day expired retention window', OLD.batch_ref, OLD.status, OLD.expires_at
                 USING ERRCODE = 'check_violation';
         END IF;
         RETURN OLD;
@@ -221,6 +235,34 @@ BEGIN
         OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
         RAISE EXCEPTION 'bulk_mark_paid_batches snapshot columns are immutable on UPDATE for %', OLD.batch_ref
             USING ERRCODE = 'check_violation';
+    END IF;
+
+    IF NEW.status = 'confirmed' AND clock_timestamp() >= OLD.expires_at THEN
+        RAISE EXCEPTION 'bulk_mark_paid preview expired'
+            USING ERRCODE = 'check_violation';
+    END IF;
+
+    IF NEW.status = 'confirmed' THEN
+        IF NEW.idempotency_key IS NULL
+            OR NEW.request_fingerprint IS NULL
+            OR NEW.settled_count IS NULL
+            OR NEW.total_settled_paise IS NULL
+            OR NEW.committed_response_json IS NULL
+            OR NEW.confirmed_at IS NULL THEN
+            RAISE EXCEPTION 'bulk_mark_paid_batches confirmed transition requires all confirmation fields for %', OLD.batch_ref
+                USING ERRCODE = 'check_violation';
+        END IF;
+    ELSE
+        -- NEW.status IN ('expired', 'conflicted')
+        IF NEW.idempotency_key IS NOT NULL
+            OR NEW.request_fingerprint IS NOT NULL
+            OR NEW.settled_count IS NOT NULL
+            OR NEW.total_settled_paise IS NOT NULL
+            OR NEW.committed_response_json IS NOT NULL
+            OR NEW.confirmed_at IS NOT NULL THEN
+            RAISE EXCEPTION 'bulk_mark_paid_batches status % requires NULL confirmation fields for %', NEW.status, OLD.batch_ref
+                USING ERRCODE = 'check_violation';
+        END IF;
     END IF;
 
     RETURN NEW;
@@ -348,14 +390,39 @@ All participating concurrent writers acquire row locks strictly in monotonic lev
 
 ## 5. Cleanup Protection & Forward Recovery Strategy
 
-1. **Automated Cleanup (`runDaily` on `pgapp_maint` in `internal/app/bootstrap.go:981`):**
-   - Step A (expire stale previews): `UPDATE public.bulk_mark_paid_batches SET status = 'expired' WHERE status = 'previewed' AND expires_at < NOW() - INTERVAL '1 hour';`
-   - Step B (purge expired unconfirmed previews ONLY): `DELETE FROM public.bulk_mark_paid_batches WHERE status = 'expired' AND expires_at < NOW() - INTERVAL '30 days';`
-   - **Four-layer protection against deleting or mutating active, confirmed, or conflicted audit records:**
-     1. Cleanup `DELETE` strictly filters `status = 'expired'` (never deletes active `previewed`, `confirmed`, or `conflicted` rows).
-     2. `pgapp_maint` RLS `UPDATE` enforces `status = 'previewed'` -> `status = 'expired'` only; `pgapp_maint` RLS `DELETE` enforces `status = 'expired'` only; `pgapp_app` has zero `DELETE` privilege or policy.
-     3. `trg_bulk_mark_paid_batches_lifecycle` (`BEFORE INSERT OR UPDATE OR DELETE`) blocks direct non-`previewed` INSERT, blocks any UPDATE on terminal statuses (`confirmed`, `expired`, `conflicted`) or snapshot-column mutation, and blocks `DELETE` unless `OLD.status = 'expired'` across all runtime roles (`pgapp_app` and `pgapp_maint`), while `pgapp_app`'s `UPDATE` policy permits `SELECT ... FOR UPDATE` on `confirmed`/`expired` rows for C4 Steps 0a/0b.
+1. **Automated Cleanup (`runDaily` via `postgres.WithinMaintTx` as `pgapp_maint` in `internal/app/bootstrap.go:982-1032`, `AcquireJobLockFenced` at `983`):**
+   - **Operational Retention Proposal Notice:** The **90-day** post-expiry window below (`expires_at <= statement_timestamp() - INTERVAL '90 days'`) is an **operational retention proposal**—it is **not** a verified legal or statutory financial-record retention requirement; **any applicable longer legal, regulatory, tax, or contractual retention requirement takes precedence** and must override automated purge before production rollout.
+   - **State & Reference Retention Rules:**
+     - `previewed`: **Never deleted** (transitions to `expired` via Step A once `expires_at < statement_timestamp() - INTERVAL '1 hour'`, then waits 90 days past `expires_at`).
+     - `expired`: Eligible for deletion **only** when `expires_at <= statement_timestamp() - INTERVAL '90 days'` and unreferenced by `payments`.
+     - `conflicted`: **Retained indefinitely** (never deleted; immutable terminal audit record).
+     - `confirmed`: **Retained indefinitely** (never deleted; immutable financial/idempotency audit record).
+     - Any batch referenced by a payment: **Never deleted** (`fk_payments_bulk_batch ... ON DELETE RESTRICT`).
+   - **Authoritative Cleanup SQL (inside `postgres.WithinMaintTx(jobCtx, bg.maintPool, "bulk_mark_paid_cleanup", ...)`):**
+     - Step A (expire stale unconfirmed previews — never delete `previewed`):
+       ```sql
+       UPDATE public.bulk_mark_paid_batches
+       SET status = 'expired'
+       WHERE status = 'previewed'
+         AND expires_at < statement_timestamp() - INTERVAL '1 hour';
+       ```
+     - Step B (purge expired unconfirmed previews past the 90-day operational retention proposal):
+       ```sql
+       DELETE FROM public.bulk_mark_paid_batches
+       WHERE status = 'expired'
+         AND expires_at <= statement_timestamp() - INTERVAL '90 days';
+       ```
+   - **Four-layer protection against deleting or mutating active, confirmed, conflicted, or premature expired audit records:**
+     1. Cleanup `DELETE` strictly filters `status = 'expired' AND expires_at <= statement_timestamp() - INTERVAL '90 days'` (never deletes active `previewed`, premature `expired`, `confirmed`, or `conflicted` rows).
+     2. `pgapp_maint` RLS `UPDATE` enforces `status = 'previewed'` -> `status = 'expired'` only; `pgapp_maint` RLS `DELETE` (`bulk_mark_paid_batches_maint_delete`) enforces `status = 'expired' AND expires_at <= statement_timestamp() - INTERVAL '90 days'` only; `pgapp_app` has zero `DELETE` privilege or policy.
+     3. `trg_bulk_mark_paid_batches_lifecycle` (`BEFORE INSERT OR UPDATE OR DELETE`) blocks direct non-`previewed` `INSERT`, blocks any `UPDATE` on terminal statuses (`confirmed`, `expired`, `conflicted`) or snapshot-column mutation, enforces `clock_timestamp() >= OLD.expires_at` expiry barrier on `previewed -> confirmed` (`'bulk_mark_paid preview expired'`, `ERRCODE = 'check_violation'` while application Confirm retains HTTP `410` `payment.bulkPreviewExpired`), enforces all 6 confirmation fields `NOT NULL` for `confirmed` and `NULL` for `previewed`/`expired`/`conflicted` (mirroring `chk_bulk_mark_paid_confirmed_fields`), and independently rejects `DELETE` whenever `OLD.status <> 'expired' OR OLD.expires_at > statement_timestamp() - INTERVAL '90 days'` across all roles (even if RLS is bypassed).
      4. `fk_payments_bulk_batch` (`ON DELETE RESTRICT`) + `chk_payment_batch_requires_property` enforce storage-engine referential integrity and property isolation on every referenced batch.
+   - **Effective DELETE RLS Composition & `runDaily` Role Privilege Verification (Mandatory):**
+     Because PostgreSQL `PERMISSIVE` policies combine with `OR` across all policies matching `DELETE` or `ALL` for the executing role, `PUBLIC`, and any inherited role (`pg_has_role('pgapp_maint', r, 'MEMBER')`), Phase 4/5 MUST verify against live PG17:
+     - Query `pg_policies` + `pg_roles` + `pg_auth_members` on `public.bulk_mark_paid_batches` to enumerate all `DELETE`/`ALL` policies applicable to `pgapp_maint`, `PUBLIC`, or any inherited role (including `pgapp_app`, where Migration `144` enforced `WITH INHERIT FALSE, SET TRUE`), asserting `bulk_mark_paid_batches_maint_delete` is the **sole** applicable `DELETE`/`ALL` policy (zero `PUBLIC`, inherited-role, or `USING (true)` bypass policies).
+     - Assert `relrowsecurity = true` and `relforcerowsecurity = true` (`FORCE ROW LEVEL SECURITY`) on `public.bulk_mark_paid_batches`.
+     - Verify `runDaily` executes via `maintPool` + `postgres.WithinMaintTx` as `pgapp_maint` (`rolsuper = false`, `rolbypassrls = false`, `tableowner <> 'pgapp_maint'`, matching `internal/postgres/guard.go:124-141`).
+     - Record live PG17 execution proof under `SET LOCAL ROLE pgapp_maint` demonstrating `DELETE` deletes only `status = 'expired' AND expires_at <= statement_timestamp() - INTERVAL '90 days'` and rejects premature `expired`, `previewed`, `conflicted`, and `confirmed` rows.
 2. **Forward Recovery Strategy:**
    - **Pre-production (0 confirmed production batches):** Revert code and issue a new forward migration dropping `idx_payments_property_batch_ref`, `fk_payments_bulk_batch`, `chk_payment_batch_requires_property`, `payments.batch_ref`, `trg_bulk_mark_paid_batches_lifecycle`, `enforce_bulk_mark_paid_batches_lifecycle()`, and `bulk_mark_paid_batches` (never edit applied `196`/`197`/`198` files).
    - **Post-production launch (any confirmed batch exists):** **Forward-fix only.** Never drop `bulk_mark_paid_batches` or `payments.batch_ref`. If a schema defect or operational incident occurs, disable new confirmations via feature/route guard while preserving existing `confirmed` rows for idempotent replay, audit, and `fk_payments_bulk_batch` integrity; repair via additive forward migrations only.
@@ -374,3 +441,6 @@ All participating concurrent writers acquire row locks strictly in monotonic lev
    - Seed `payments` (e.g., >= 100k rows), `dues`, `tenants`, `payment_intents`, and `payment_intent_quarantine` in a test database.
    - Run continuous concurrent writers (`PaymentRepo.Create`, `ClaimInitiatingIntent`, `BulkCashService.Confirm`) in background goroutines while applying `196` -> `197` -> `198` over `DIRECT_URL`.
    - Assert zero blocked OLTP transactions > 50 ms, zero `deadlock_detected` (`40P01`) errors, and inspect `EXPLAIN (ANALYZE, BUFFERS)` on Level 2.5 quarantine/intent fence queries and `idx_payments_property_batch_ref` lookups to verify index-only / bitmap-index scans (`< 2 ms` per 50-due batch).
+3. **Migration Validation (Invalid Existing Data Cannot Silently Pass):**
+   - **Pre-existing invalid `payments` rows (`Migration 198`):** Seed invalid `payments` rows (`batch_ref IS NOT NULL AND property_id IS NULL`, and orphan `(property_id, batch_ref)`) before applying `198_validate_payments_bulk_batch_fk.sql`; assert `VALIDATE CONSTRAINT chk_payment_batch_requires_property` fails with `check_violation` (`23514`) and `VALIDATE CONSTRAINT fk_payments_bulk_batch` fails with `foreign_key_violation` (`23503`) rather than silently passing.
+   - **Pre-existing invalid `bulk_mark_paid_batches` rows (`chk_bulk_mark_paid_confirmed_fields`):** Because `196` uses `CREATE TABLE IF NOT EXISTS`, Phase 4/5 live PG17 validation MUST prove in an isolated test schema/copy that pre-existing inconsistent rows (`confirmed` with NULL confirmation field; `previewed`/`expired`/`conflicted` with non-NULL confirmation field) fail `ALTER TABLE ... ADD CONSTRAINT chk_bulk_mark_paid_confirmed_fields ... NOT VALID` + `ALTER TABLE ... VALIDATE CONSTRAINT chk_bulk_mark_paid_confirmed_fields` with `SQLSTATE 23514`, and verify fresh `196` execution yields `pg_constraint.convalidated = true` on `chk_bulk_mark_paid_confirmed_fields`.
