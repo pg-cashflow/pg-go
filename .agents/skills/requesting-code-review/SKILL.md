@@ -9,7 +9,7 @@ description: Read-only pre-PR review using Dylan Dog's two-pass triage and hunte
 
 **This skill is strictly read-only.** Review discovers, verifies, and reports issues. It never edits files, stages changes, commits, reverts, or runs an autonomous remediation loop. A confidence score is not permission to change code.
 
-Wait for explicit user approval before any remediation. After approval (or when resolving findings inside an already-approved `specifying-and-implementing` Heavy Workflow per-task loop), perform changes as a separate implementation step under the normal Sixth Sense TDD and commit gates — never inside the review pass itself.
+Wait for explicit user approval before any remediation unless the finding is already inside a narrowly defined, pre-approved AFK issue scope. Even then, remediation must run as a separate TDD task after this review has ended; it never runs inside the review pass. Findings with confidence at least 80 may be handed to `parallel-tdd` as candidates only when scope, acceptance criteria, and test environment are already authorized. Otherwise stop for HITL approval. Confidence is evidence, not authorization.
 
 ## When Mandatory
 
@@ -40,7 +40,7 @@ git rev-parse --is-inside-work-tree
   ```
 - **Staged, unstaged, or untracked changes:** include `git diff --cached`, `git diff`, and every untracked file (or run Snapshot / working-tree mode against the full changed-file list). Never skip uncommitted work.
 - If no git repo exists, use **Snapshot mode** over the exact created/modified file list and state that triage and history checks were unavailable.
-- Read root `CLAUDE.md` and any `CLAUDE.md` in modified directories when present. Also follow `AGENTS.md` and the applicable skill/contract rules. Do not invent project conventions when no rule exists.
+- Read root `AGENTS.md` and any applicable project-local skill/contract rules. `AGENTS.md` is the project instruction authority; do not assume `CLAUDE.md` or Claude-specific command files exist. Do not invent project conventions when no rule exists.
 
 ### 2. Read project evidence
 
@@ -69,7 +69,7 @@ The primary review must apply the Clean Code lens in `dylan-dog/checklist.md` to
 Before presenting a finding:
 
 - **Verify branch ownership:** use `git blame` on the relevant changed lines and inspect focused `git log` history when needed. Do not report a pre-existing defect as introduced by this diff. If history is unavailable (snapshot/archive), state that limitation and do not claim the finding is newly introduced without other evidence.
-- **Verify project conventions:** search existing code and applicable `CLAUDE.md` / `AGENTS.md` before suggesting a style or structural change.
+- **Verify project conventions:** search existing code, `AGENTS.md`, and applicable project-local skills before suggesting a style or structural change.
 - **Trust enforcement layers:** do not add defensive checks for states already made impossible by a DB constraint, type system, or boundary-validation layer.
 - **Do not flag:** issues CI deterministically catches (formatting, import order, type/lint/build failures, or failing tests); pedantic preferences not codified in project rules; intentional behavior changes as bugs; generic quality wishes; or issues already silenced by an explicit escape hatch unless the changed code invalidates that decision.
 - **Behavior/test parity:** when changed logic changes observable behavior and the diff adds no test for that behavior, identify the missing behavior test. Do not demand tests for pure documentation or comment edits.
@@ -93,7 +93,7 @@ Keep the default pipeline lean: Dylan Dog triage → hunter → Opus. Add the si
 
 When activated, dispatch all six read-only lenses concurrently using `invoke_subagent` in one dispatch batch, respecting `using-sixth-sense/SKILL.md`'s Subagent-Stop Guard (never spawn nested subagents) and `.sixth-sense/model-preferences.md` tiering (`flash_lite` / `flash` for shallow or lookup lenses, `inherit` for deeper reasoning; never `pro`, which is reserved for the Opus second opinion). Give every lens the same exact diff/file scope, its single assigned job, the relevant project instructions, and the read-only constraint:
 
-1. **Instruction compliance:** `AGENTS.md`, `CONTRACT.md`, `.ux-profile.md`, applicable project skills, and root/modified-directory `CLAUDE.md` when present.
+1. **Instruction compliance:** `AGENTS.md`, `CONTRACT.md`, `.ux-profile.md`, and applicable project-local skills.
 2. **Shallow bug scan:** diff only; obvious bugs in changed code, no nitpicks.
 3. **Git history:** `git blame` / focused `git log`; identify behavior or rationale the diff may break.
 4. **Prior PR feedback:** use `gh pr list --search` to locate prior PRs relevant to the feature or issue, then inspect matching file history and review comments with `gh` only when this is a GitHub repo and the CLI/auth are available. Otherwise mark unavailable; do not fabricate results.
@@ -121,7 +121,7 @@ Present only findings with confidence ≥60. Each issue includes:
 
 Keep **Spec Conformance** and **Scope** as separate report sections. State skipped/unavailable checks plainly. End with a review verdict: `Ready to merge`, `With fixes`, or `Not ready`.
 
-Do not fix findings during this skill. Ask which findings the user approves for a separate implementation task. Never infer approval from severity, confidence, or a passing test suite.
+Do not fix findings during this skill. For findings outside an explicitly pre-approved AFK issue scope, ask which findings the user approves for a separate implementation task. For findings already within an approved AFK scope, hand them off only after this read-only review has ended and only as a separate bounded TDD task. Never infer approval from severity, confidence, or a passing test suite.
 
 ## Learnings Ledger
 

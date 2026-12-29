@@ -86,3 +86,16 @@ Attribute the conclusions once as **the Stress-Tester’s read**. Do not repeat 
 ## pg-go / PostgreSQL Considerations
 
 For backend plans, include the real limiting resources when evidence supports them: aggregate `pgxpool` connections across replicas, PostgreSQL lock/transaction duration, worker concurrency, provider quotas, retry amplification, queue age, memory growth, and timeouts. Distinguish process-local limits from shared database guarantees. Do not assume staging or production topology, pool sizes, replica counts, or provider quotas that were not supplied.
+
+
+## Bounded Agent and Database Execution
+
+When a stress plan is executed through `.agents/skills/parallel-tdd/`, enforce the orchestration bounds as part of the test site and stop authority:
+
+- Default to two active workers; three is the hard maximum. Lower concurrency when CPU, memory, file handles, or PostgreSQL connection pressure makes the run unstable. Do not infer safe capacity from agent count alone.
+- Limit acceptance-criteria coverage remediation to three rounds. A remaining gap is `BLOCKED`, not a pass.
+- Worker worktrees may run unit and targeted tests concurrently only when `TEST_DATABASE_URL` is empty and `REQUIRE_DB` is not `1`. Live database tests either run serially on the integration worktree after every worker claim is released, or use a distinct verified host/port/database identity per concurrent writer. Shared test databases are prohibited.
+- Use the existing `internal/testutil` protections: explicit `TEST_DATABASE_URL`, PostgreSQL 17+, disposable allowlisted database, loopback by default, and explicit `ALLOW_REMOTE_TEST_DB=1` only for an approved disposable remote target. Never substitute `DATABASE_URL`.
+- Store run summaries and test evidence under `.sixth-sense/work/<feature-slug>/`. Append progress events to `.tdd-progress.jsonl`; never store credentials, tokens, or raw customer/payment data. Do not poll the progress log.
+- The stop authority is the orchestrator for worker coordination and the user for HITL/production authorization. On claim collision, database identity collision, resource exhaustion, missing evidence, or a failed gate, stop the affected wave and preserve the evidence. Do not auto-delete locks or auto-revert another agent's work.
+- Parallel runs default to `--no-ship`: local worker commits and local `--no-ff` merges into `feature/<feature-slug>` are permitted, but pushing, remote PR creation, merging to a release branch, and deployment are out of scope. Production remains `HOLD`.

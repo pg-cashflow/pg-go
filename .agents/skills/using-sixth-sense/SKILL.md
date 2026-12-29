@@ -13,7 +13,7 @@ If you were dispatched as a subagent (your first message is a bounded task assig
 
 - Skip this bootstrap entirely.
 - Execute the assigned task directly.
-- Do **not** spawn nested subagents or re-dispatch `dispatching-parallel-agents` unless explicitly instructed.
+- Do **not** spawn nested subagents or invoke nested `invoke_subagent` calls unless explicitly instructed.
 
 ## Signal Routing Table
 
@@ -23,7 +23,8 @@ Before writing code, check which signal fired, in order (earlier wins):
 2. **Feasibility question, no build intended yet** → investigate directly and report a recommendation (no roundtable, no spec); consult `backend-engineering-discipline/references/boring-by-default.md` when evaluating new tech, `performance-and-scaling.md` for capacity claims, and `stress-testing.md` for a plan with meaningful load, money, automation, user, or account risk.
 3. **Small, well-defined request** (≤3 independent tasks, ≤2 files each) → `crossroad-stack` + `backend-engineering-discipline` (load relevant references only: e.g. `think-before-coding`, `auth-and-authorization`, `security-discipline`, `query-discipline`, `migration-safety`, `idempotency-and-side-effects`, `error-handling-as-design`, `production-resilience`, `refactoring-and-legacy`) + `test-driven-development`.
 4. **Large or ambiguous request** → `roundtable` → `specifying-and-implementing` (incorporating relevant `backend-engineering-discipline` gates) → `test-driven-development`. Use `stress-testing.md` for materially risky plans and `dylan-dog` Premortem before implementation.
-5. **Work looks done, about to commit/merge** → `verification-before-completion` → `requesting-code-review` (Dylan Dog Hunting: triage → hunter, with the configured read-only Opus second opinion). The default review is lean; the optional six-lens scan is only for substantial or high-risk diffs. Review never auto-applies fixes; obtain explicit approval and handle remediation as a separate task.
+5. **Several independent, accepted slices** → `triage` → `parallel-tdd` only when acceptance criteria, dependencies, file ownership, and test isolation are explicit. Otherwise execute serially. `to-issues` records verified follow-up work; it does not authorize implementation.
+6. **Work looks done, about to commit/merge** → `verification-before-completion` → `requesting-code-review` (Dylan Dog Hunting: triage → hunter, with the configured read-only Opus second opinion). The default review is lean; the optional six-lens scan is only for substantial or high-risk diffs. Review never auto-applies fixes; handle any approved remediation as a separate TDD step.
 
 ## Project Artifacts
 
@@ -34,6 +35,10 @@ All persistent workflow state lives under `.sixth-sense/` at the repo root:
 - `.sixth-sense/spec.md` — active specification being implemented
 - `.sixth-sense/progress.md` — Heavy Workflow completion ledger
 - `.sixth-sense/learnings.jsonl` — append-only log of non-obvious pitfalls
+- `.sixth-sense/issues/<feature-slug>/` — accepted issue files and feature PRDs, using the 13-field issue schema in `to-issues`
+- `.sixth-sense/triage/{inbox,accepted,out-of-scope}/` — candidate intake and durable triage decisions
+- `.sixth-sense/work/<feature-slug>/` — local integration summaries, nine-row closeout evidence, and append-only `.tdd-progress.jsonl` milestone events
+- `.sixth-sense/work/claims/` — ephemeral cross-worktree claim locks; never treat YAML `claimed_by` as a lock
 
 ## Skill Loading and Project Boundaries
 
@@ -42,7 +47,10 @@ All persistent workflow state lives under `.sixth-sense/` at the repo root:
 - `requesting-code-review` is read-only. Dylan Dog's two-pass review and the configured Opus second opinion remain the default; optional six-lens work supplements them only for large/high-risk diffs.
 - `diagnosing-bugs` requires a deterministic feedback loop, 3–5 ranked falsifiable hypotheses where evidence supports them, and the existing three-strike escalation rule.
 - `test-driven-development` uses one behavioral test and one minimal implementation per vertical slice; do not batch all tests before all implementation.
-- This repository does not define the zsl-superpowers issue-tracker, Parallel TDD worktree orchestration, To Issues, or Triage setup. Do not assume those commands, labels, project-board fields, or worktree contracts exist here. Use only the installed project-local skills and platform-supported tools.
+- `to-issues`, `triage`, and `parallel-tdd` are now defined project-local skills. Their local Markdown, 13-field YAML, worktree, claim-lock, database-isolation, and local-only shipping contracts are authoritative only within the constraints set by `AGENTS.md` and the mandatory Sixth Sense gates. No GitHub issue tracker or `/zsl:*` command is assumed.
+- Antigravity workers are dispatched through `invoke_subagent` with a supported `Model` from `.sixth-sense/model-preferences.md`. Workers do not spawn nested agents. If invocation is unavailable, execute serially; do not pretend parallel work occurred.
+- Use Windows PowerShell 5.1 for agent helper scripts. Bash/WSL snippets are not an execution contract for this repository.
+- `parallel-tdd` defaults to two active workers (hard cap three), permits only three AC-coverage rounds, and defaults to `--no-ship`. Worker database tests are unit/targeted only unless each integration writer has a distinct verified test database identity; otherwise run `REQUIRE_DB=1` integration tests serially on the integration worktree after all worker claims are released.
 - `pg-go/web/` is not the sibling `pg-react/` application. Do not apply React/TypeScript/Vite assumptions to the embedded shell.
 
 When routing is genuinely ambiguous between two skills, state briefly which signal drove your choice and which skill you passed over.

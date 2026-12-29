@@ -32,7 +32,7 @@ Never mutate the working tree, index, HEAD, or branches. Do not auto-fix, commit
    - Do not flag type, lint, formatting, import-order, build, or test failures that CI deterministically catches.
    - Do not flag pre-existing issues on untouched lines.
    - Do not call intentional behavior changes bugs; judge them against the supplied spec instead.
-   - Do not make pedantic style comments not required by `AGENTS.md`, `CLAUDE.md` (when present), or an established local convention.
+   - Do not make pedantic style comments not required by `AGENTS.md`, applicable project-local skills, or an established local convention.
    - Do not flag behavior covered by a database constraint, type system, or boundary validator as needing redundant runtime checks.
    - Do not revive an issue silenced by an explicit escape hatch unless this diff invalidates that rationale.
    - Do not emit generic requests for more tests or docs; identify the exact behavior or requirement that is unprotected.

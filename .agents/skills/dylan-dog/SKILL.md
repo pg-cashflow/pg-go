@@ -47,7 +47,7 @@ The hunter applies the Clean Code lens only to changed code and only where the d
 
 - Check the active spec, `CONTRACT.md`, `.sixth-sense/CONTEXT.md`, and relevant learnings when supplied.
 - For a candidate on changed lines, inspect `git blame` and focused history when available. Do not attribute pre-existing defects to this change.
-- Verify conventions in `AGENTS.md`, `CLAUDE.md` (when present), and nearby code before recommending structural changes.
+- Verify conventions in `AGENTS.md`, applicable project-local skills, and nearby code before recommending structural changes.
 - Trust database constraints, types, and boundary validation; do not add defensive code for impossible states.
 - Do not flag CI-detectable failures, pedantic preferences, intentional behavior changes as bugs, escape-hatch-silenced issues, or generic quality wishes.
 - Always call out modified dotenv/environment files. Never print secret values; distinguish example templates from secret-bearing files.

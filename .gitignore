@@ -56,3 +56,9 @@ coverage.out
 gitleaks-report.json
 govulncheck-report.json
 
+
+# Sixth Sense / Parallel TDD transient local state
+.worktrees/
+.scratch/
+.sixth-sense/work/claims/*.lock.json
+.sixth-sense/work/claims/.capacity.gate

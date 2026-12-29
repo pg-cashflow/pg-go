@@ -141,3 +141,10 @@ Use the narrowest command matching the failure. Do not silently allow a required
 ## Learnings Ledger
 
 When Phase 3 or the fix uncovers a non-obvious, reusable pitfall (e.g., PG17 trigger behavior, Gin middleware ordering, Cashfree webhook idempotency), append an entry per `references/learnings-ledger.md` with `"discovered_by": "diagnosing-bugs"` only when the task authorizes the ledger update. Otherwise report the proposed entry without editing the ledger.
+
+
+## Local Issue-Capture Hook
+
+When diagnosis reveals a verified follow-up that is outside the approved fix, depends on a separate owner, or cannot be safely completed in the current incident, capture it through `.agents/skills/to-issues/SKILL.md`. Place an untriaged candidate in `.sixth-sense/triage/inbox/`; do not mark it accepted or assign a wave. Include the reproducible trigger, `file:line` or test/log evidence, user/data/SLA impact, uncertainty, and the exact diagnostic work still needed.
+
+Do not create an issue for every discarded hypothesis or temporary probe. Do not turn an unverified hypothesis into a confirmed bug. Do not widen the current fix to consume an adjacent issue. Issue capture does not authorize code changes, external actions, commits, pushes, or deployment.

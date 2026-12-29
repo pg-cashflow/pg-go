@@ -82,3 +82,14 @@ For detailed behavior-preserving transformations and poorly tested legacy code, 
 ## Verification
 
 Run the stack's fast targeted test after each GREEN/refactor step. Run broader tests, `-race`, database integration, `go vet`, coverage, and `verification-before-completion` according to the changed risk surface. Never declare done from a test that did not execute the behavior under test.
+
+
+## Acceptance-Criteria Coverage and Parallel-Run Hooks
+
+For work tracked by `.sixth-sense/issues/`, maintain an explicit AC-to-test map. Each criterion (`AC-01`, `AC-02`, ...) must identify a behavioral test, the exact command that executes it, the resulting evidence, and pass/gap status. A line-coverage percentage does not prove acceptance-criteria coverage. Use `scripts/check-coverage.go` for the repository's package regression floors and `scripts/audit_skips.go` against verbose test output; these checks supplement, not replace, the AC map.
+
+When invoked by `parallel-tdd`, accept the orchestration workflow's `--no-ship` flag. This is a workflow flag, not a Go test or Git option. It permits worker-local commits and local wave merges into `feature/<feature-slug>`, but prohibits `git push`, remote PR creation, release-branch merge, deployment, and lifting production `HOLD`. `--no-ship` is the default for Parallel TDD.
+
+Append milestone events to `.sixth-sense/work/<feature-slug>/.tdd-progress.jsonl`: RED observed, GREEN observed, refactor complete, coverage round, agent complete, blocked, or stopped. Keep the file append-only, use UTC timestamps, and omit secrets, tokens, URLs, and PII. Emit events at meaningful transitions; do not poll the log or add a timer-based heartbeat loop. Agent completion/notification is the synchronization signal.
+
+Parallel coverage closure is bounded to three rounds. After round three, any acceptance criterion without an executed behavioral test or required evidence remains `BLOCKED`; never waive it or report success. PostgreSQL tests follow the `parallel-tdd` isolation contract: serialized after merge or an explicitly isolated `TEST_DATABASE_URL` per concurrent writer. Never share a test database between parallel writers.
