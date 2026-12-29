@@ -1,51 +1,57 @@
 # 10x-Team Project Status — pg-go
 
 **As of:** 2026-12-29
-**Phase:** Discovery Complete — Awaiting User Confirmation
+**Phase:** Discovery Accepted — Ready for Phase 0 / Task Routing
 **Release status:** HOLD
-**Execution status:** No application implementation authorized by this discovery.
+**Execution status:** No application implementation authorized by this discovery acceptance. Acceptance of repository facts does not constitute architectural approval or release readiness.
 
 ## Scope completed
 
 - 10x-Team umbrella skill and twelve on-demand role references are integrated under `.agents/skills/10x-team/`.
 - Sixth Sense routing is integrated in `AGENTS.md` and `.agents/skills/using-sixth-sense/SKILL.md`; Sixth Sense remains the TDD, implementation, review, and verification engine.
 - All twelve role decision folders have `_index.md` files.
-- Six discovery domains (`auth`, `finance-ledger`, `payments`, `kyc`, `search`, `infra`) have baselines in the six discovery roles (`cto`, `architect`, `staff-engineer`, `dba`, `devops`, `sde`).
+- Six discovery domains (`auth`, `finance-ledger`, `payments`, `kyc`, `search`, `infra`) have source-verified, user-accepted repository baselines across the six discovery roles (`cto`, `architect`, `staff-engineer`, `dba`, `devops`, `sde`).
 - `.10x/adrs/_index.md` points to `docs/adr/` as the sole canonical ADR repository.
-- C1–C5 evidence corrections are recorded in this reconciliation change set. They do not promote the baseline to accepted decisions.
+- C1–C5 evidence corrections were committed in Commit 3 (`07cd5d6`), and all 36 domain baselines were source-verified and accepted in Commit 4.
 
 ## Evidence label contract
 
-- `[DISCOVERED]` means an observation is grounded in repository content or explicitly identified user-provided terminal evidence.
+- Plain observed statements under `## Observed evidence` (and accepted KYC ADR history) represent source-verified, user-accepted repository facts as of `div_dev` Commit 3 (`07cd5d6`). Acceptance records what the repository contains; it does not approve historical architecture or release readiness.
+- `[DISCOVERED]` is reserved for future reverse-engineered observations that have not yet been user-confirmed.
 - `[ROLE GUIDANCE]` means role-specific recommendations, constraints, or review lenses. It is not a claim about repository state.
 - `[UNKNOWN]` means repository evidence does not establish the fact; runtime, provider, account, host, or operator evidence is still required.
 
-## Repository observations
+## Repository observations (accepted)
 
-- `go.mod` declares Go `1.26.12`; `.github/workflows/ci.yml` configures `actions/setup-go` from `go-version-file: go.mod`. This is the module/CI version input, not proof of the installed local Go binary.
+- `go.mod` declares Go `1.26.12`; `.github/workflows/ci.yml` configures `actions/setup-go` from `go-version-file: go.mod`. On the local developer workstation, `go version` verifies `go version go1.26.12 windows/amd64` (environment scope: local Windows developer host only; exact CI runner and production build host binaries remain `[UNKNOWN]`).
 - The module declares Gin `1.12.0` and pgx/v5 `5.10.0`; PostgreSQL/Neon is the configured persistence platform described by repository documentation.
 - The repository describes `pg-go` as a Go modular service with a separate `pg-react` Phase 2 repository.
 - The canonical ADR directory contains 37 numbered ADR bodies, `001` through `037`.
 - The migration directory contains 196 SQL files with numeric prefixes through `195`. Prefix `170` is duplicated for two historical files and is explicitly allowlisted by `internal/postgres/migration_gate07_test.go`.
 - CI configures a PostgreSQL 17 pgvector service and runs migration/test/security workflows. CI configuration does not prove production availability or topology.
-- Deployment documentation describes systemd services/timers and retains a conditional GitHub Actions cron path until systemd is installed and the repository variable is changed. Actual live scheduler ownership remains unverified.
+- Deployment documentation describes systemd services/timers and retains a conditional GitHub Actions cron path until systemd is installed and the repository variable is changed. Actual live scheduler ownership remains `[UNKNOWN]`.
 
 ## Git evidence and provenance
 
-- The original uploaded ZIP snapshot omitted `.git` metadata, so archive-only analysis could not establish branch, HEAD, history, or working-tree status.
-- Subsequent user-provided terminal output dated 2026-12-29 reports that the live `div_dev` checkout created Commit 1 `f1f0071` (`feat(skills): integrate 10x-team with sixth-sense`) and Commit 2 `eda45e7` (`state(discovery): initialize project knowledge`). The user reported the working tree clean immediately after Commit 2.
-- Those live-checkout facts are recorded as user-provided terminal evidence; they were not independently re-run in this archive environment. Recheck the real checkout before staging the C1–C5 reconciliation as Commit 3.
+- The original uploaded ZIP snapshot omitted `.git` metadata, so initial archive-only analysis could not establish branch, HEAD, history, or working-tree status.
+- Verified directly on the live `div_dev` checkout (2026-12-29):
+  - Commit 1: `f1f0071` — `feat(skills): integrate 10x-team with sixth-sense` (15 files)
+  - Commit 2: `eda45e7` — `state(discovery): initialize project knowledge` (53 files, `.10x/` only)
+  - Commit 3: `07cd5d6` — `state(discovery): reconcile baseline evidence and handoff` (39 files, `.10x/` only)
+  - Commit 4: `state(discovery): accept verified repository baseline` (`.10x/` only)
+- All commits are local-only on `div_dev`; no push or deployment has occurred.
 
-## Known documentation discrepancy
+## Known documentation discrepancy (open maintenance item)
 
+- Severity: Documentation inconsistency; Status: Open, remediation deferred; Canonical source: `docs/adr/README.md`.
 - The current ADR-004 body says it is superseded by ADR-005. The ADR-005 body says it supersedes ADR-004 where they conflict.
-- `docs/adr/README.md` still lists ADR-004 as Accepted, and its Former ID table reuses `ADR-005` for an older owner-payment-proof/OCR item. This is recorded in the six KYC discovery files. `docs/adr/` is intentionally untouched by this reconciliation.
+- `docs/adr/README.md` still lists ADR-004 as Accepted, and its Former ID table reuses `ADR-005` for an older owner-payment-proof/OCR item. This is recorded in the six KYC domain baselines and `.10x/adrs/_index.md`. `docs/adr/` is intentionally untouched.
 
-## Open operational unknowns
+## Open operational unknowns (`[UNKNOWN]`)
 
-- Installed Go binary in the live local checkout and the exact version used by a specific CI run; verify with local `go version` and the relevant CI log.
+- Exact Go binary used by a specific CI runner or production build host (local Windows workstation verified as `go1.26.12 windows/amd64`; verify CI via a live CI run log).
 - Live staging/production HA topology, replica/failover behavior, load-balancer/GSLB configuration, and Cloudflare Tunnel health.
-- Installed systemd timers versus active GitHub Actions cron/scheduler variables.
+- Installed systemd timers versus active GitHub Actions cron/scheduler variables (`SYSTEMD_SCHEDULER`).
 - Live database roles/grants, provider console configuration, webhook delivery health, secrets, and production runtime state.
 - Current live reconciliation, backup/restore, and operational SLO evidence.
 
@@ -53,4 +59,4 @@ No live production or staging verification was performed as part of this reposit
 
 ## Gate to next phase
 
-**Await user review and confirmation/correction of the `[DISCOVERED]` baseline.** Do not remove discovery tags or begin strategy/design for a new feature until the relevant baseline is confirmed. Keep production release status on HOLD.
+**Discovery baseline accepted.** Incoming tasks now follow the routing policy in `AGENTS.md` (Sixth Sense directly for bugs and small well-defined changes; 10x-Team Phase 0 Brainstorming for new features, strategy, or architectural changes). Keep production release status on **HOLD** and keep all `[UNKNOWN]` operational items open until live evidence is gathered.

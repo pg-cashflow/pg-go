@@ -1,6 +1,6 @@
 # Search — Dba Discovery
 
-**Evidence status:** `[DISCOVERED]` — reverse-engineered from the supplied repository snapshot; not yet user-confirmed.
+**Evidence status:** Accepted repository baseline (2026-12-29, verified on `div_dev` at `07cd5d6`). Repository facts accepted; `[ROLE GUIDANCE]` and `[UNKNOWN]` operational items remain distinct and open. Acceptance of repository facts does not constitute architectural approval or release readiness.
 
 ## Domain summary
 
@@ -8,11 +8,11 @@ Search is a local Go domain with lexical query fan-out, policy/type filtering, n
 
 ## Observed evidence
 
-- [DISCOVERED] The search package is decomposed into service, repository, policy, tokenizer, normalization, merge, cache, and type definitions under `internal/search/`.
-- [DISCOVERED] `internal/search/service.go` documents an 800 ms overall search budget, caps the requested global limit at 50, and returns partial results when an entity query times out.
-- [DISCOVERED] `internal/search/repository.go` and `internal/search/service.go` state that the implementation is lexical-only and that vector/hybrid search is disabled, consistent with canonical ADR-012.
-- [DISCOVERED] ADR-012 records PostgreSQL full-text/trigram search and removal of vector/RRF design; ADRs 013–014 record fan-out/merge/latency and search optimization/paging context.
-- [DISCOVERED] Role-based allowed entity types and per-type caps are implemented in policy/service paths.
+- The search package is decomposed into service, repository, policy, tokenizer, normalization, merge, cache, and type definitions under `internal/search/`.
+- `internal/search/service.go` documents an 800 ms overall search budget, caps the requested global limit at 50, and returns partial results when an entity query times out.
+- `internal/search/repository.go` and `internal/search/service.go` state that the implementation is lexical-only and that vector/hybrid search is disabled, consistent with canonical ADR-012.
+- ADR-012 records PostgreSQL full-text/trigram search and removal of vector/RRF design; ADRs 013–014 record fan-out/merge/latency and search optimization/paging context.
+- Role-based allowed entity types and per-type caps are implemented in policy/service paths.
 
 ## Role-specific interpretation
 
@@ -35,4 +35,4 @@ Search is a local Go domain with lexical query fan-out, policy/type filtering, n
 
 ## Confirmation rule
 
-The user must confirm or correct these observations before `[DISCOVERED]` is removed. Any disagreement is resolved by inspecting current source and recording the correction; do not silently overwrite the historical discovery note.
+Observed repository facts were verified against live `div_dev` source and accepted on 2026-12-29 (Commit 4). `[ROLE GUIDANCE]` and `[UNKNOWN]` operational items remain distinct and open. Acceptance of repository facts does not constitute architectural approval or release readiness; resolve any future disagreement by inspecting current source and recording an explicit update.

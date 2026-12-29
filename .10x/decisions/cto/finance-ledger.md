@@ -1,6 +1,6 @@
 # Finance Ledger — Cto Discovery
 
-**Evidence status:** `[DISCOVERED]` — reverse-engineered from the supplied repository snapshot; not yet user-confirmed.
+**Evidence status:** Accepted repository baseline (2026-12-29, verified on `div_dev` at `07cd5d6`). Repository facts accepted; `[ROLE GUIDANCE]` and `[UNKNOWN]` operational items remain distinct and open. Acceptance of repository facts does not constitute architectural approval or release readiness.
 
 ## Domain summary
 
@@ -8,10 +8,10 @@ Finance and ledger behavior is concentrated in `internal/finance/`, with explici
 
 ## Observed evidence
 
-- [DISCOVERED] The finance package includes journal, ledger worker, balancer, mirror, payout dispatch, reconciliation, and concurrency/invariant tests. Source anchors: `internal/finance/journal.go`, `ledger_worker.go`, `balancer.go`, `mirror.go`, `payout_dispatcher.go`, and package tests.
-- [DISCOVERED] The project documents accounting invariants and journal entry types in `docs/finance/financial-invariants.md` and `docs/finance/journal-entry-catalogue.md`.
-- [DISCOVERED] Canonical ADRs 007–009, 015–016, 020, 023–024, 037 contain relevant liability, gateway clearing, payout lifecycle, ledger integrity, accounting-period, role/pool, invariant, and refund-dispatch decisions. See `docs/adr/README.md`.
-- [DISCOVERED] The checked-in migration sequence extends through 195 in this archive. Migrations 191 and 194 have finance-related titles.
+- The finance package includes journal, ledger worker, balancer, mirror, payout dispatch, reconciliation, and concurrency/invariant tests. Source anchors: `internal/finance/journal.go`, `ledger_worker.go`, `balancer.go`, `mirror.go`, `payout_dispatcher.go`, and package tests.
+- The project documents accounting invariants and journal entry types in `docs/finance/financial-invariants.md` and `docs/finance/journal-entry-catalogue.md`.
+- Canonical ADRs 007–009, 015–016, 020, 023–024, 037 contain relevant liability, gateway clearing, payout lifecycle, ledger integrity, accounting-period, role/pool, invariant, and refund-dispatch decisions. See `docs/adr/README.md`.
+- The checked-in migration sequence extends through 195 in this archive. Migrations 191 and 194 have finance-related titles.
 
 ## Role-specific interpretation
 
@@ -36,4 +36,4 @@ Finance and ledger behavior is concentrated in `internal/finance/`, with explici
 
 ## Confirmation rule
 
-The user must confirm or correct these observations before `[DISCOVERED]` is removed. Any disagreement is resolved by inspecting current source and recording the correction; do not silently overwrite the historical discovery note.
+Observed repository facts were verified against live `div_dev` source and accepted on 2026-12-29 (Commit 4). `[ROLE GUIDANCE]` and `[UNKNOWN]` operational items remain distinct and open. Acceptance of repository facts does not constitute architectural approval or release readiness; resolve any future disagreement by inspecting current source and recording an explicit update.

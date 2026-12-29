@@ -1,6 +1,6 @@
 # Payments — Devops Discovery
 
-**Evidence status:** `[DISCOVERED]` — reverse-engineered from the supplied repository snapshot; not yet user-confirmed.
+**Evidence status:** Accepted repository baseline (2026-12-29, verified on `div_dev` at `07cd5d6`). Repository facts accepted; `[ROLE GUIDANCE]` and `[UNKNOWN]` operational items remain distinct and open. Acceptance of repository facts does not constitute architectural approval or release readiness.
 
 ## Domain summary
 
@@ -8,10 +8,10 @@ Payment flows span the payment domain, Cashfree adapters/webhooks/settlement/pay
 
 ## Observed evidence
 
-- [DISCOVERED] The `internal/payment/` package contains intent lifecycle, matching, Cashfree adapter, concurrency, and settlement tests. The `internal/cashfree/` package contains API client, webhook, settlement, refund classification/validation, payout client/transfer, and bank/KYC integration files.
-- [DISCOVERED] `cmd/cashfree-poll` is a separate missed-webhook settlement/reconciliation command; the README describes it as a fallback poller.
-- [DISCOVERED] Migrations 179, 180, and 192 are named for webhook idempotency claims, reconciliation exceptions, and RLS on webhook idempotency claims.
-- [DISCOVERED] Canonical ADRs 006, 008, 009, 031, 034, and 037 are relevant to Cashfree ingress, clearing reconciliation, payout approvals, webhook secret policy, payout webhook parity, and hybrid refund dispatch.
+- The `internal/payment/` package contains intent lifecycle, matching, Cashfree adapter, concurrency, and settlement tests. The `internal/cashfree/` package contains API client, webhook, settlement, refund classification/validation, payout client/transfer, and bank/KYC integration files.
+- `cmd/cashfree-poll` is a separate missed-webhook settlement/reconciliation command; the README describes it as a fallback poller.
+- Migrations 179, 180, and 192 are named for webhook idempotency claims, reconciliation exceptions, and RLS on webhook idempotency claims.
+- Canonical ADRs 006, 008, 009, 031, 034, and 037 are relevant to Cashfree ingress, clearing reconciliation, payout approvals, webhook secret policy, payout webhook parity, and hybrid refund dispatch.
 
 ## Role-specific interpretation
 
@@ -38,4 +38,4 @@ Payment flows span the payment domain, Cashfree adapters/webhooks/settlement/pay
 
 ## Confirmation rule
 
-The user must confirm or correct these observations before `[DISCOVERED]` is removed. Any disagreement is resolved by inspecting current source and recording the correction; do not silently overwrite the historical discovery note.
+Observed repository facts were verified against live `div_dev` source and accepted on 2026-12-29 (Commit 4). `[ROLE GUIDANCE]` and `[UNKNOWN]` operational items remain distinct and open. Acceptance of repository facts does not constitute architectural approval or release readiness; resolve any future disagreement by inspecting current source and recording an explicit update.

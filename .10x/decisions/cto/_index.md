@@ -1,6 +1,6 @@
 # Cto — Decision Index
 
-**Status:** Initial project discovery initialized; entries remain provisional until user confirmation.
+**Status:** Repository discovery baseline accepted (2026-12-29); operational `[UNKNOWN]` items remain open and acceptance of observed facts does not approve architecture or release readiness.
 
 ## Cross-cutting operating rule
 
@@ -8,7 +8,7 @@ Do not treat reverse-engineered observations as accepted decisions. Verify `[DIS
 
 ## Initial coverage
 
-Initial [DISCOVERED] domain baselines: auth, finance-ledger, payments, kyc, search, infra
+Accepted repository domain baselines: auth, finance-ledger, payments, kyc, search, infra (operational `[UNKNOWN]` items remain open)
 
 ## Active feature decisions
 
