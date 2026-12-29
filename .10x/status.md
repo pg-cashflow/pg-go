@@ -1,10 +1,10 @@
 # 10x-Team Project Status — pg-go
 
 **As of:** 2026-12-29
-**Phase:** Phase 3 Complete — Awaiting User Approval for Phase 4 Sixth Sense Implementation (`bulk-mark-paid`)
+**Phase:** Phase 4 Slice T1 Authorized — ADR-038 Accepted (`bulk-mark-paid`)
 **Active Feature:** `bulk-mark-paid` ([spec](specs/2026-12-29-bulk-mark-paid-design.md) · [ADR-038](../docs/adr/038-bulk-mark-paid-atomic-batch.md))
 **Release status:** HOLD
-**Execution status:** Phase 0–3 complete and committed locally. **PAUSED** — Phase 4 implementation, SQL migration `196`, and code changes require explicit user approval.
+**Execution status:** Design baseline `d1115ef` approved; ADR-038 accepted; Phase 4 Slice **T1 only** authorized (Migrations `196`–`198`, lifecycle trigger, RLS/role verification, and live PG17 DB tests). **T2–T6 remain unauthorized** pending T1 exit-gate review.
 
 ## Scope completed
 

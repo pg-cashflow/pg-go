@@ -1,6 +1,6 @@
 # ADR-038: Atomic Single-Transaction Bulk Mark-Paid with Batch-Bound Step-Up OTP and Cashfree Fencing
 
-**Status:** Proposed
+**Status:** Accepted (2026-12-29)
 **Date:** 2026-12-29
 **Feature:** `bulk-mark-paid`
 **Author:** 10x-Team (Principal Architect + Staff Engineer + DBA + Security Engineer)

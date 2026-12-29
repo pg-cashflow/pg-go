@@ -9,7 +9,7 @@
 
 ## Verified canonical ADR inventory (`div_dev`, 2026-12-29)
 
-- 38 numbered ADR documents on `div_dev`: `docs/adr/001` through `docs/adr/037` (baseline) plus `docs/adr/038-bulk-mark-paid-atomic-batch.md` (**Proposed**, feature `bulk-mark-paid`).
+- 38 numbered ADR documents on `div_dev`: `docs/adr/001` through `docs/adr/037` (baseline) plus `docs/adr/038-bulk-mark-paid-atomic-batch.md` (**Accepted**, feature `bulk-mark-paid`).
 - Relevant subject areas include Cashfree/payment collection (ADR-006, ADR-008, ADR-009, ADR-031, ADR-034, ADR-037, ADR-038), KYC/identity (ADR-004, ADR-005, ADR-011, ADR-029), ledger controls (ADR-015, ADR-016, ADR-023, ADR-024), search (ADR-012–014), database roles/pools/replicas (ADR-017–020, ADR-030), CI/deployment (ADR-022, ADR-026, ADR-035), and delegated manager capabilities (ADR-032).
 - Open documentation-maintenance item (KYC ADR index discrepancy): the ADR-004 body says Superseded by ADR-005 and ADR-005 says it supersedes ADR-004, but `docs/adr/README.md` still lists ADR-004 as Accepted. The README Former ID table also reuses ADR-005 for an older owner-payment-proof/OCR item. Details are recorded in each KYC domain baseline. Existing ADR-004/005 records were not modified.
 
