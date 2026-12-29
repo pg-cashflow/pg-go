@@ -2,20 +2,27 @@
 
 ## Current Handoff
 
-**From:** User Approval Gate → Sixth Sense Execution Engine (`test-driven-development` + `backend-engineering-discipline/references/migration-safety.md`)
-**To:** Phase 4 Slice **T1** Executor (DBA + SDE)
+**From:** Phase 4 Slice T1 Executor (DBA + SDE)
+**To:** User Review Gate → Phase 4 Slice T2 (Pending Explicit Authorization)
 **Feature:** `bulk-mark-paid`
-**Canonical ADR:** `docs/adr/038-bulk-mark-paid-atomic-batch.md` (**Accepted**, 2026-12-29)
-**Status:** **Phase 4 Slice T1 ONLY authorized.** Pause after T1 exit gates pass; **T2–T6 are NOT authorized** until T1 is reviewed. Production remains **HOLD**.
+**Canonical ADR:** `docs/adr/038-bulk-mark-paid-atomic-batch.md` (**Accepted**, `65a54dd`)
+**Status:** **T1 COMPLETE — PAUSED BEFORE T2.** All 6 T1 exit gates passed on disposable local PostgreSQL 17.4 (`127.0.0.1:54399`, cleaned up after run). **T2–T6 remain unauthorized** until user reviews T1. Production remains **HOLD**.
 
-### Authorized T1 Scope
+### T1 Deliverables & Evidence
 - `migrations/196_bulk_mark_paid_batches.sql`, `migrations/197_payments_batch_ref_index.sql`, `migrations/198_validate_payments_bulk_batch_fk.sql`
-- Live PostgreSQL 17 T1 test suite (`internal/postgres/bulk_mark_paid_rls_live_test.go`) against a disposable local loopback PG17 cluster (`127.0.0.1`), covering: fresh DB (`001`–`198`) & existing DB upgrade (`001`–`195` -> `196`–`198`), negative invalid-data validation, `197` concurrent-index failure & recovery, effective RLS composition + `pgapp_app`/`pgapp_maint`/`pgapp_worker`/`pgapp_platform_ops`, B1 lifecycle trigger (expiry barrier, 90-day retention, 6-field confirmation consistency, snapshot immutability), and B2 `chk_payment_batch_requires_property` + `fk_payments_bulk_batch`.
-- Keep all commits local on `div_dev`; no push, no deploy, no `pg-react` edits, Production **HOLD**.
+- `internal/postgres/bulk_mark_paid_rls_live_test.go`
+- Live PG 17.4 (`REQUIRE_DB=1`, 10/10 PASS in `11.76s`):
+  - `TestBulkMarkPaid_RLSIsolationAndRoleGuards_LivePG` (5.08s)
+  - `TestBulkMarkPaid_LifecycleTriggerAndRetention_LivePG` (0.41s)
+  - `TestMigration197_InvalidConcurrentIndexRecovery_LivePG` (0.22s)
+  - `TestMigration196To198_ExistingUpgradeAndInvalidDataValidation_LivePG` (5.04s)
+  - `TestGate07_MigrationSequenceContinuity`, `TestGate07_LiveMigrationFreshnessAndIdempotency`, `TestGate07_SchemaTableAndIndexInvariants`, `TestGate07_LockSafetyStaticLinter`
+  - `TestLiveSQL_RLSCoverage`, `TestLiveSQL_RLSDeepVerifyPG17`
 
 ## Handoff History
 
-- 2026-12-29: Design baseline `d1115ef` approved; ADR-038 promoted to `Accepted`; Phase 4 Slice T1 only authorized (T2–T6 paused pending T1 exit gates).
+- 2026-12-29: Phase 4 Slice T1 completed & verified on disposable local PG 17.4 (10/10 PASS); paused at T1 review gate before T2.
+- 2026-12-29: Design baseline `d1115ef` approved; ADR-038 promoted to `Accepted` (`65a54dd`); Phase 4 Slice T1 only authorized (T2–T6 paused pending T1 exit gates).
 
 - 2026-12-29: Phase 3 Planning complete (`engineering-manager/bulk-mark-paid.md`, `senior-engineer/bulk-mark-paid.md`); paused at user approval gate prior to Sixth Sense Phase 4 execution.
 - 2026-12-29: Phase 2 Design complete — canonical ADR-038 (`docs/adr/038-bulk-mark-paid-atomic-batch.md`), Architect, Staff Engineer, DBA, and Security records written; handing off to Phase 3 Planning.
