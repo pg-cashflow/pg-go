@@ -2,20 +2,23 @@
 
 ## Current Handoff
 
-**From:** Phase 0 Brainstorming Coordinator
-**To:** CTO + Product Manager (Phase 1 Strategy)
+**From:** CTO + Product Manager (Phase 1 Strategy)
+**To:** Principal Architect + Staff Engineer + DBA + Security Engineer (Phase 2 Design)
 **Feature:** `bulk-mark-paid`
-**Spec:** `.10x/specs/2026-12-29-bulk-mark-paid-design.md`
-**Status:** Phase 0 design spec written and self-reviewed; proceeding to Phase 1 Strategy within authorized Phase 0–3 scope (pause after Phase 3 before any Phase 4 implementation).
+**Upstream Records:**
+- `.10x/specs/2026-12-29-bulk-mark-paid-design.md`
+- `.10x/decisions/cto/bulk-mark-paid.md`
+- `.10x/decisions/product-manager/bulk-mark-paid.md`
+**Status:** Phase 1 Strategy complete; proceeding to Phase 2 Design + Canonical ADR-038 (`docs/adr/038-bulk-mark-paid-atomic-batch.md`) + DBA migration assessment + Security threat model.
 
-### Key Phase 0 Decisions Settled
-- Owner-only (`ownerAuth`), Approach A (single PostgreSQL tx + `bulk_mark_paid_batches` + tx-aware OTP consumption + `payments.batch_ref`).
-- Max batch size: 50 dues; Preview TTL: 10 minutes; explicit step-up OTP (`POST /api/owner/dues/bulk-mark-paid/step-up`, `purpose = "bulk_mark_paid"`).
-- Hard-fence active/uncertain Cashfree `payment_intents` AND unresolved `payment_intent_quarantine`.
-- Upgrade existing endpoints in place; no response aliases; `pg-react` edits out of scope (coordinated update documented).
-- Production remains **HOLD**; no push or application code changes.
+### Constraints & Scope Passed to Design
+- Zero new external services; stay inside Go 1.26 modular monolith + PostgreSQL 17.
+- Owner-only (`ownerAuth`), 50-due hard cap, 10m Preview TTL, explicit `bulk_mark_paid` step-up OTP, durable `Idempotency-Key`, hard Cashfree intent + quarantine fencing.
+- Single canonical ADR in `docs/adr/038-bulk-mark-paid-atomic-batch.md` (update `docs/adr/README.md` with ADR-038 only; do NOT touch ADR-004/005).
 
 ## Handoff History
+
+- 2026-12-29: Phase 1 Strategy complete (`cto/bulk-mark-paid.md`, `product-manager/bulk-mark-paid.md`); handing off to Phase 2 Design.
 
 - 2026-12-29: Phase 0 brainstorming completed and spec written (`.10x/specs/2026-12-29-bulk-mark-paid-design.md`); handing off to Phase 1 Strategy.
 - 2026-12-29: Discovery baseline verified against live `div_dev` (`07cd5d6`) and accepted by user (Commit 4 `68cda4c`); ready for Phase 0 / task routing.

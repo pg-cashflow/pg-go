@@ -12,4 +12,4 @@ Accepted repository domain baselines: auth, finance-ledger, payments, kyc, searc
 
 ## Active feature decisions
 
-_None yet. Initial domain baselines are discovery records, not feature approvals._
+- [`bulk-mark-paid`](bulk-mark-paid.md) — Remediate Bulk Mark-Paid in place using single PostgreSQL tx, batch-bound OTP, and Cashfree fencing (Proposed — Phase 1 complete).

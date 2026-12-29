@@ -12,4 +12,4 @@ No per-domain baseline created during initial discovery by design; create featur
 
 ## Active feature decisions
 
-_None yet. Initial domain baselines are discovery records, not feature approvals._
+- [`bulk-mark-paid`](bulk-mark-paid.md) — P0 owner-only Bulk Mark-Paid (Preview, explicit Step-Up OTP, atomic Confirm, 50-due cap, 10m TTL) (Proposed — Phase 1 complete).
