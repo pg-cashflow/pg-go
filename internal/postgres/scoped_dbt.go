@@ -111,9 +111,10 @@ func (s *ScopedDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows
 }
 
 type batchedScopedRows struct {
-	rows   pgx.Rows
-	br     pgx.BatchResults
-	closed bool
+	rows      pgx.Rows
+	br        pgx.BatchResults
+	closed    bool
+	commitErr error
 }
 
 func (r *batchedScopedRows) Close() {
@@ -123,13 +124,20 @@ func (r *batchedScopedRows) Close() {
 	r.closed = true
 	r.rows.Close()
 	if r.br != nil {
-		_, _ = r.br.Exec() // Consume COMMIT
-		_ = r.br.Close()
+		if _, err := r.br.Exec(); err != nil && r.commitErr == nil {
+			r.commitErr = err
+		}
+		if err := r.br.Close(); err != nil && r.commitErr == nil {
+			r.commitErr = err
+		}
 	}
 }
 
 func (r *batchedScopedRows) Err() error {
-	return r.rows.Err()
+	if err := r.rows.Err(); err != nil {
+		return err
+	}
+	return r.commitErr
 }
 
 func (r *batchedScopedRows) CommandTag() pgconn.CommandTag {

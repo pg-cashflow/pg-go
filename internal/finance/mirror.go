@@ -127,7 +127,7 @@ func (s *Service) MirrorPaymentAllocations(ctx context.Context, propertyID uuid.
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -149,7 +149,7 @@ func (s *Service) MirrorUnappliedPayment(ctx context.Context, propertyID, paymen
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -172,7 +172,7 @@ func (s *Service) MirrorRefund(ctx context.Context, propertyID, refundID uuid.UU
 			return err
 		}
 		err = s.Store.InsertJournal(ctx, lines)
-		if err == ErrDuplicateIdempotency {
+		if errors.Is(err, ErrDuplicateIdempotency) {
 			return nil
 		}
 		return err
@@ -259,7 +259,7 @@ func (s *Service) MirrorRefundAllocations(ctx context.Context, propertyID, refun
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -305,7 +305,7 @@ func (s *Service) MirrorProration(ctx context.Context, due *domain.Due, original
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -335,7 +335,7 @@ func (s *Service) MirrorApplyCredit(ctx context.Context, propertyID, dueID uuid.
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -357,7 +357,7 @@ func (s *Service) MirrorRewardRedeem(ctx context.Context, propertyID, tenantID, 
 		SourceID:    redemptionID,
 		OccurredAt:  at,
 	}
-	if err := s.Store.InsertRewardLiability(ctx, txn); err != nil && err != ErrDuplicateIdempotency {
+	if err := s.Store.InsertRewardLiability(ctx, txn); err != nil && !errors.Is(err, ErrDuplicateIdempotency) {
 		return err
 	}
 	lines, err := MakeLines(propertyID, redemptionID, "reward_redeem", at, []LineSpec{
@@ -368,7 +368,7 @@ func (s *Service) MirrorRewardRedeem(ctx context.Context, propertyID, tenantID, 
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -390,7 +390,7 @@ func (s *Service) MirrorPointsIssued(ctx context.Context, propertyID, tenantID, 
 		SourceID:    ledgerID,
 		OccurredAt:  at,
 	}
-	if err := s.Store.InsertRewardLiability(ctx, txn); err != nil && err != ErrDuplicateIdempotency {
+	if err := s.Store.InsertRewardLiability(ctx, txn); err != nil && !errors.Is(err, ErrDuplicateIdempotency) {
 		return err
 	}
 	lines, err := MakeLines(propertyID, ledgerID, "reward_issue", at, []LineSpec{
@@ -401,7 +401,7 @@ func (s *Service) MirrorPointsIssued(ctx context.Context, propertyID, tenantID, 
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -464,7 +464,7 @@ func (s *Service) MirrorDepartureSettlement(
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -488,7 +488,7 @@ func (s *Service) MirrorPayoutSettled(ctx context.Context, propertyID, payoutIte
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -512,7 +512,7 @@ func (s *Service) MirrorPayoutReversed(ctx context.Context, propertyID, payoutIt
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -536,7 +536,7 @@ func (s *Service) MirrorBankStatementCredit(ctx context.Context, propertyID, ban
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -569,7 +569,7 @@ func (s *Service) MirrorUnappliedAllocation(ctx context.Context, propertyID, ban
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -593,7 +593,7 @@ func (s *Service) MirrorBankDepositRefund(ctx context.Context, propertyID, bankT
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -620,7 +620,7 @@ func (s *Service) MirrorUnappliedReclassification(ctx context.Context, propertyI
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -686,7 +686,7 @@ func (s *Service) MirrorDepositSettlement(
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -732,7 +732,7 @@ func (s *Service) MirrorPaymentCorrectionDetailed(
 			return err
 		}
 		err = s.Store.InsertJournal(ctx, lines)
-		if err == ErrDuplicateIdempotency {
+		if errors.Is(err, ErrDuplicateIdempotency) {
 			return nil
 		}
 		return err
@@ -808,7 +808,7 @@ func (s *Service) MirrorPaymentCorrectionDetailed(
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err
@@ -832,7 +832,7 @@ func (s *Service) MirrorCashRefundDisbursed(ctx context.Context, propertyID, dep
 		return err
 	}
 	err = s.Store.InsertJournal(ctx, lines)
-	if err == ErrDuplicateIdempotency {
+	if errors.Is(err, ErrDuplicateIdempotency) {
 		return nil
 	}
 	return err

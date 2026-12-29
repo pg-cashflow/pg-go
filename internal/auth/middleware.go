@@ -341,12 +341,15 @@ func verifyActiveTenant(c *gin.Context, tenantRepo TenantRepository, claims *Cla
 			return nil, false
 		}
 		if !ArePositiveAuthCachesDisabled() {
-			setCachedTenant(tenantID, tenant)
+			cachedCopy := *tenant
+			setCachedTenant(tenantID, &cachedCopy)
 		}
 	}
 	switch tenant.Status {
 	case domain.TenantStatusActive, domain.TenantStatusPendingAllocation:
-		return tenant, true
+		// F-P2-29: Return a per-request copy so handlers can never race on a shared cached pointer.
+		reqCopy := *tenant
+		return &reqCopy, true
 	default:
 		InvalidateTenantCache(tenantID)
 		apierr.Abort(c, http.StatusForbidden, "access revoked", apierr.CodeAuthAccessRevoked)

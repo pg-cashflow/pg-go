@@ -685,13 +685,10 @@ func (h *Handlers) TenantAadhaar(c *gin.Context) {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "update failed"})
 				return
 			}
-			if last4Changed {
-				t.AadhaarLast4 = &last4
-			}
-			if nameChanged {
-				t.Name = data.Name
-			}
+			// F-P2-29: Never mutate the potentially cached *domain.Tenant pointer in place.
+			// Invalidate cache first, then rebind local pointer to the updated copy.
 			auth.InvalidateTenantCache(t.ID)
+			t = &cloned
 		}
 	}
 

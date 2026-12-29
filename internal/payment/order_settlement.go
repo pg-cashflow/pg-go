@@ -807,8 +807,8 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 
 				var lockedIntent domain.PaymentIntent
 				err = tx.QueryRow(ctx, `SELECT id, status FROM payment_intents WHERE id=$1 FOR UPDATE`, intent.ID).Scan(&lockedIntent.ID, &lockedIntent.Status)
-				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-					return err
+				if err != nil {
+					return fmt.Errorf("lock payment intent %s: %w", intent.ID, err)
 				}
 				if lockedIntent.Status == domain.IntentPaid {
 					// If this exact payment was already recorded, return idempotently.
@@ -935,6 +935,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 				// APPLIED TO OPEN DUES BRANCH
 				var existingCount int
 				if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM payments WHERE cf_payment_id = $1`, cfPaymentID).Scan(&existingCount); err == nil && existingCount > 0 {
+					outcome = OutcomeAlreadyProcessed
 					return nil
 				}
 

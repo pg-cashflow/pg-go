@@ -457,6 +457,16 @@ func (d *PayoutDispatcher) DispatchBatch(ctx context.Context, batchID uuid.UUID)
 		}
 	}
 
+	if resp != nil && strings.TrimSpace(resp.CFBatchTransferID) != "" {
+		if recorder, ok := d.repo.(interface {
+			RecordBatchCFTransferIDFenced(ctx context.Context, lease *postgres.PayoutDispatchLease, cfBatchTransferID string) error
+		}); ok {
+			if recErr := recorder.RecordBatchCFTransferIDFenced(leaseCtx, lease, strings.TrimSpace(resp.CFBatchTransferID)); recErr != nil {
+				return fmt.Errorf("payout dispatcher: persist cf_batch_transfer_id %s: %w", resp.CFBatchTransferID, recErr)
+			}
+		}
+	}
+
 	slog.Info("cashfree batch transfer successfully received",
 		"batch_id", batch.ID,
 		"batch_transfer_id", batchTransferID,

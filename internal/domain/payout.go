@@ -207,6 +207,7 @@ type PayoutBatch struct {
 	ApprovedAt                     *time.Time        `json:"approved_at,omitempty"`
 	FileChecksum                   *string           `json:"file_checksum,omitempty"`
 	Notes                          *string           `json:"notes,omitempty"`
+	CFBatchTransferID              *string           `json:"cf_batch_transfer_id,omitempty"`
 	DispatchFenceGeneration        int64             `json:"dispatch_fence_generation"`
 	DispatchAttemptOpenedAt        *time.Time        `json:"dispatch_attempt_opened_at,omitempty"`
 	DispatchAttemptCount           int               `json:"dispatch_attempt_count"`

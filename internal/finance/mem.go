@@ -173,6 +173,15 @@ func (m *MemoryStore) InsertCapital(_ context.Context, tx *domain.CapitalTransac
 	if tx.ID == uuid.Nil {
 		tx.ID = uuid.New()
 	}
+	if tx.Reference == "" {
+		n := 0
+		for _, c := range m.capital {
+			if c.PropertyID == tx.PropertyID {
+				n++
+			}
+		}
+		tx.Reference = nextCapitalRef(n)
+	}
 	m.capital = append(m.capital, *tx)
 	return nil
 }
@@ -185,6 +194,15 @@ func (m *MemoryStore) InsertCapitalAtomic(_ context.Context, tx *domain.CapitalT
 	}
 	if tx.ID == uuid.Nil {
 		tx.ID = uuid.New()
+	}
+	if tx.Reference == "" {
+		n := 0
+		for _, c := range m.capital {
+			if c.PropertyID == tx.PropertyID {
+				n++
+			}
+		}
+		tx.Reference = nextCapitalRef(n)
 	}
 	m.capital = append(m.capital, *tx)
 	for _, l := range lines {

@@ -66,10 +66,6 @@ func (s *Service) AddCapital(ctx context.Context, propertyID, ownerID uuid.UUID,
 		return nil, ErrInvalidKind
 	}
 	_ = s.Store.EnsureDefaults(ctx, propertyID)
-	n, err := s.Store.CountCapital(ctx, propertyID)
-	if err != nil {
-		return nil, err
-	}
 	at := s.Now()
 	tx := &domain.CapitalTransaction{
 		ID:             uuid.New(),
@@ -78,7 +74,7 @@ func (s *Service) AddCapital(ctx context.Context, propertyID, ownerID uuid.UUID,
 		Kind:           kind,
 		AmountPaise:    amount,
 		Purpose:        purpose,
-		Reference:      nextCapitalRef(n),
+		Reference:      "", // F-P2-14: assigned atomically inside InsertCapitalAtomic
 		IdempotencyKey: idem,
 		OccurredAt:     at,
 		CreatedAt:      at,

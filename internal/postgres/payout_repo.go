@@ -1473,6 +1473,35 @@ func checkDispatchLeasePrecondition(lease *PayoutDispatchLease) error {
 	return nil
 }
 
+// RecordBatchCFTransferIDFenced persists Cashfree's cf_batch_transfer_id on payout_batches
+// only if the worker's dispatch lease and monotonic fencing generation remain valid (F-P2-13).
+func (r *PayoutRepo) RecordBatchCFTransferIDFenced(ctx context.Context, lease *PayoutDispatchLease, cfBatchTransferID string) error {
+	if err := checkDispatchLeasePrecondition(lease); err != nil {
+		return err
+	}
+	return withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
+		if err := r.verifyDispatchFenceTx(ctx, tx, lease); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `
+			UPDATE payout_batches
+			SET cf_batch_transfer_id = $2,
+			    updated_at = NOW()
+			WHERE id = $1
+			  AND dispatch_fence_generation = $3
+			  AND dispatch_lease_token = $4`,
+			lease.BatchID, cfBatchTransferID, lease.Generation, lease.Lease.LeaseToken,
+		)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return domain.ErrStaleDispatchLease
+		}
+		return nil
+	})
+}
+
 // SetBatchDispatchUnknownFenced sets batch status to dispatch_unknown only if the worker's
 // dispatch lease and monotonic fencing generation remain valid.
 func (r *PayoutRepo) SetBatchDispatchUnknownFenced(ctx context.Context, lease *PayoutDispatchLease, reason string) error {

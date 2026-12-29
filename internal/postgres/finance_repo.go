@@ -246,13 +246,29 @@ func (r *FinanceRepo) InsertCapitalAtomic(ctx context.Context, txRecord *domain.
 		return err
 	}
 	return withinConfiguredTx(txCtx, r.pool, r.txRole, "finance_repo:insert_capital_atomic", func(tx pgx.Tx) error {
+		// F-P2-14: Serialize per-property reference assignment inside the transaction
+		// to eliminate the CountCapital TOCTOU race while preserving INV-NNNN ordering.
+		if _, err := tx.Exec(txCtx, `SELECT pg_advisory_xact_lock(hashtextextended('capital-ref:' || $1::text, 0))`, txRecord.PropertyID); err != nil {
+			return fmt.Errorf("lock capital reference sequence: %w", err)
+		}
+		if txRecord.Reference == "" {
+			var count int
+			if err := tx.QueryRow(txCtx, `SELECT COUNT(*) FROM capital_transactions WHERE property_id=$1`, txRecord.PropertyID).Scan(&count); err != nil {
+				return fmt.Errorf("count capital transactions: %w", err)
+			}
+			txRecord.Reference = fmt.Sprintf("INV-%04d", count+1)
+		}
 		err := tx.QueryRow(txCtx, `
 		INSERT INTO capital_transactions (id, property_id, owner_user_id, kind, amount_paise, purpose, reference, idempotency_key, occurred_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING created_at`,
 			txRecord.ID, txRecord.PropertyID, txRecord.OwnerUserID, txRecord.Kind, txRecord.AmountPaise, txRecord.Purpose, txRecord.Reference, txRecord.IdempotencyKey, txRecord.OccurredAt,
 		).Scan(&txRecord.CreatedAt)
 		if isUnique(err) {
-			return domain.ErrDuplicateIdempotency
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.ConstraintName == "uq_capital_idempotency" {
+				return domain.ErrDuplicateIdempotency
+			}
+			return fmt.Errorf("insert capital unique violation: %w", err)
 		}
 		if err != nil {
 			return fmt.Errorf("insert capital: %w", err)
@@ -326,49 +342,62 @@ func (r *FinanceRepo) InsertJournal(ctx context.Context, lines []domain.JournalL
 
 	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo", func(tx pgx.Tx) error {
 		firstLine := lines[0]
-		existingRows, err := tx.Query(ctx, `
-			SELECT id, line_kind, account_code, debit_paise, credit_paise 
-			FROM financial_journal_entries 
-			WHERE source_type=$1 AND source_id=$2`, firstLine.SourceType, firstLine.SourceID)
-		if err != nil {
-			return mapLedgerPgErr(err)
-		}
-		defer existingRows.Close()
-
-		type lineSummary struct {
-			acct   string
-			debit  int64
-			credit int64
-		}
-		existingMap := make(map[string]lineSummary)
-		for existingRows.Next() {
-			var id uuid.UUID
-			var lKind, acct string
-			var dr, cr int64
-			if err := existingRows.Scan(&id, &lKind, &acct, &dr, &cr); err != nil {
-				return err
+		compareExisting := func() (bool, error) {
+			existingRows, err := tx.Query(ctx, `
+				SELECT id, line_kind, account_code, debit_paise, credit_paise 
+				FROM financial_journal_entries 
+				WHERE source_type=$1 AND source_id=$2`, firstLine.SourceType, firstLine.SourceID)
+			if err != nil {
+				return false, mapLedgerPgErr(err)
 			}
-			existingMap[lKind] = lineSummary{acct: acct, debit: dr, credit: cr}
-		}
-		if err := existingRows.Err(); err != nil {
-			return err
-		}
+			defer existingRows.Close()
 
-		if len(existingMap) > 0 {
+			type lineSummary struct {
+				acct   string
+				debit  int64
+				credit int64
+			}
+			existingMap := make(map[string]lineSummary)
+			for existingRows.Next() {
+				var id uuid.UUID
+				var lKind, acct string
+				var dr, cr int64
+				if err := existingRows.Scan(&id, &lKind, &acct, &dr, &cr); err != nil {
+					return false, err
+				}
+				existingMap[lKind] = lineSummary{acct: acct, debit: dr, credit: cr}
+			}
+			if err := existingRows.Err(); err != nil {
+				return false, err
+			}
+
+			if len(existingMap) == 0 {
+				return false, nil
+			}
 			if len(existingMap) != len(lines) {
-				return fmt.Errorf("%w: journal source %s has %d existing lines but incoming has %d",
+				return true, fmt.Errorf("%w: journal source %s has %d existing lines but incoming has %d",
 					domain.ErrIdempotencyConflict, firstLine.SourceID, len(existingMap), len(lines))
 			}
 			for _, l := range lines {
 				ex, found := existingMap[l.LineKind]
 				if !found || ex.acct != l.AccountCode || ex.debit != l.DebitPaise || ex.credit != l.CreditPaise {
-					return fmt.Errorf("%w: journal line %s (%s) has conflicting values (existing %s dr:%d cr:%d vs incoming %s dr:%d cr:%d)",
+					return true, fmt.Errorf("%w: journal line %s (%s) has conflicting values (existing %s dr:%d cr:%d vs incoming %s dr:%d cr:%d)",
 						domain.ErrIdempotencyConflict, l.ID, l.LineKind, ex.acct, ex.debit, ex.credit, l.AccountCode, l.DebitPaise, l.CreditPaise)
 				}
 			}
-			return domain.ErrDuplicateIdempotency
+			return true, domain.ErrDuplicateIdempotency
 		}
 
+		if found, err := compareExisting(); found || err != nil {
+			return err
+		}
+
+		// F-P2-05: Use a savepoint around the insert loop so a concurrent identical retry
+		// hitting SQLSTATE 23505 can roll back the subtransaction, re-read the committed
+		// rows, and accurately return ErrDuplicateIdempotency (not ErrIdempotencyConflict).
+		if _, err := tx.Exec(ctx, `SAVEPOINT sp_insert_journal`); err != nil {
+			return mapLedgerPgErr(err)
+		}
 		for _, l := range lines {
 			_, err := tx.Exec(ctx, `
 				INSERT INTO financial_journal_entries (id, property_id, account_code, debit_paise, credit_paise, source_type, source_id, line_kind, occurred_at)
@@ -376,6 +405,12 @@ func (r *FinanceRepo) InsertJournal(ctx context.Context, lines []domain.JournalL
 				l.ID, l.PropertyID, l.AccountCode, l.DebitPaise, l.CreditPaise, l.SourceType, l.SourceID, l.LineKind, l.OccurredAt)
 			if err != nil {
 				if isUnique(err) {
+					if _, rbErr := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT sp_insert_journal`); rbErr != nil {
+						return mapLedgerPgErr(rbErr)
+					}
+					if found, cmpErr := compareExisting(); found || cmpErr != nil {
+						return cmpErr
+					}
 					return domain.ErrIdempotencyConflict
 				}
 				return mapLedgerPgErr(err)
