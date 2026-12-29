@@ -2193,6 +2193,41 @@ func (r *PaymentRepo) ReconcileUncapturedRefundCorrectionExceptions(ctx context.
 	return created, nil
 }
 
+// SumOtherActiveAllocationsForDue returns the net paise allocated to dueID by
+// active, non-corrected, non-unapplied positive payments other than excludePaymentID,
+// subtracting succeeded refund_allocations on those other payments.
+func (r *PaymentRepo) SumOtherActiveAllocationsForDue(ctx context.Context, dueID, excludePaymentID uuid.UUID) (int64, error) {
+	var total int64
+	err := r.db.QueryRow(ctx, `
+		SELECT GREATEST(0,
+			COALESCE((
+				SELECT SUM(pa.amount_paise)::bigint
+				FROM payment_allocations pa
+				JOIN payments p ON p.id = pa.payment_id
+				WHERE pa.due_id = $1
+				  AND pa.payment_id <> $2
+				  AND p.amount > 0
+				  AND p.is_unapplied = false
+				  AND NOT EXISTS (
+				      SELECT 1 FROM financial_corrections fc
+				      WHERE fc.original_payment_id = pa.payment_id
+				  )
+			), 0) -
+			COALESCE((
+				SELECT SUM(ra.amount_paise)::bigint
+				FROM refund_allocations ra
+				JOIN gateway_refunds gr ON gr.id = ra.refund_id
+				WHERE ra.due_id = $1
+				  AND gr.payment_id <> $2
+				  AND gr.status = 'succeeded'
+			), 0)
+		)::bigint`, dueID, excludePaymentID).Scan(&total)
+	if err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
 func (r *PaymentRepo) RecordCorrection(ctx context.Context, c *domain.FinancialCorrection) error {
 	now := time.Now().UTC()
 	if c.OccurredAt.IsZero() {

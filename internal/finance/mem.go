@@ -38,6 +38,14 @@ type MemoryStore struct {
 	idempotency   map[string]struct{}
 	tenantCredits map[uuid.UUID]int64
 	catBehaviors  map[string]string
+	reopenAudits  []reopenAuditRecord
+}
+
+type reopenAuditRecord struct {
+	PropertyID uuid.UUID
+	Period     string
+	Actor      string
+	Reason     string
 }
 
 func NewMemoryStore() *MemoryStore {
@@ -228,6 +236,16 @@ func (m *MemoryStore) InsertExpense(_ context.Context, e *domain.Expense) error 
 func (m *MemoryStore) InsertExpenseAtomic(_ context.Context, e *domain.Expense, lines []domain.JournalLine, approval *domain.ApprovalRequest) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	switch e.CreatedByRole {
+	case string(domain.RoleOwner), string(domain.RoleManager):
+	case "system":
+		if e.Status != domain.ExpensePendingApproval {
+			return ErrForbidden
+		}
+	default:
+		return ErrForbidden
+	}
 
 	if e.CreatedByRole == string(domain.RoleManager) {
 		pol, ok := m.policies[e.PropertyID]
@@ -1085,7 +1103,7 @@ func (m *MemoryStore) GetMealPrep(_ context.Context, propertyID uuid.UUID, date 
 	return out, nil
 }
 
-func (m *MemoryStore) ReopenTieOut(_ context.Context, propertyID uuid.UUID, period, actor string) error {
+func (m *MemoryStore) ReopenTieOut(_ context.Context, propertyID uuid.UUID, period, actor, reason string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := propertyID.String() + period
@@ -1099,6 +1117,12 @@ func (m *MemoryStore) ReopenTieOut(_ context.Context, propertyID uuid.UUID, peri
 	t.Status = "open"
 	t.ClosedAt = nil
 	m.tieouts[key] = t
+	m.reopenAudits = append(m.reopenAudits, reopenAuditRecord{
+		PropertyID: propertyID,
+		Period:     period,
+		Actor:      actor,
+		Reason:     reason,
+	})
 	return nil
 }
 

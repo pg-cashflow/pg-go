@@ -498,6 +498,22 @@ func (s *Service) CorrectPayment(ctx context.Context, in CorrectPaymentInput) (*
 			return errors.New("payment: no associated due found for correction")
 		}
 
+		// F-P1-12: Query other active allocations on this due BEFORE inserting
+		// reversal/corrected payments so the newly inserted corrected row is never
+		// self-counted in PostgreSQL within the same transaction.
+		var otherPaid int64
+		var hasOtherPaid bool
+		if allocSummer, ok := payments.(interface {
+			SumOtherActiveAllocationsForDue(ctx context.Context, dueID, excludePaymentID uuid.UUID) (int64, error)
+		}); ok {
+			var err error
+			otherPaid, err = allocSummer.SumOtherActiveAllocationsForDue(ctx, due.ID, orig.ID)
+			if err != nil {
+				return fmt.Errorf("sum other active allocations for due: %w", err)
+			}
+			hasOtherPaid = true
+		}
+
 		at := s.now()
 		// 1. Reversing entry
 		revNote := fmt.Sprintf("Reversal of payment %s: %s", orig.ID, in.Reason)
@@ -550,6 +566,18 @@ func (s *Service) CorrectPayment(ctx context.Context, in CorrectPaymentInput) (*
 		if dueRemainingBeforeOrig > int64(due.OriginalAmount) {
 			dueRemainingBeforeOrig = int64(due.OriginalAmount)
 		}
+		if hasOtherPaid {
+			maxRemaining := int64(due.OriginalAmount) - otherPaid
+			if maxRemaining < due.Amount {
+				maxRemaining = due.Amount
+			}
+			if maxRemaining < 0 {
+				maxRemaining = 0
+			}
+			if maxRemaining < dueRemainingBeforeOrig {
+				dueRemainingBeforeOrig = maxRemaining
+			}
+		}
 		oldExcess := orig.Amount - (dueRemainingBeforeOrig - due.Amount)
 		if oldExcess < 0 {
 			oldExcess = 0
@@ -587,6 +615,7 @@ func (s *Service) CorrectPayment(ctx context.Context, in CorrectPaymentInput) (*
 		} else {
 			due.Amount = dueRemainingBeforeOrig - in.CorrectedAmount
 			due.Status = domain.DueStatusPartial
+			due.PaidAt = nil
 			if oldExcess > 0 {
 				if err := addTenantCredit(ctx, tenants, due.TenantID, -oldExcess); err != nil {
 					return fmt.Errorf("reclaim overpayment credit: %w", err)
@@ -718,7 +747,7 @@ func (s *Service) MarkCashPaid(ctx context.Context, dueID uuid.UUID, amountPaise
 		if tx, inTx := postgres.TxFromContext(ctx); inTx {
 			pCopy := out
 			postgres.AddPostCommit(ctx, tx, func() {
-				s.fireSettle(context.WithoutCancel(ctx), pCopy, dueID)
+				s.fireSettle(postgres.DetachedPostCommitContext(ctx), pCopy, dueID)
 			})
 		} else {
 			s.fireSettle(ctx, out, dueID)
@@ -741,11 +770,16 @@ func (s *Service) SettleDeposit(ctx context.Context, tenantID uuid.UUID, refunde
 		return fmt.Errorf("%w: requested %d > deposit %d", postgres.ErrInvalidRefundAmount, refundedPaise, deposit.OriginalAmount)
 	}
 	at := s.now()
+	noticeDays, policyMet := billing.NoticeCompliance(tenant, at)
 
 	if s.depositSettler != nil {
 		deductionsPaise := int64(deposit.OriginalAmount) - refundedPaise
 		if deductionsPaise < 0 {
 			deductionsPaise = 0
+		}
+		refundMode := ""
+		if refundedPaise > 0 {
+			refundMode = "bank"
 		}
 		idempotencyKey := fmt.Sprintf("deposit-settle:%s:%s", deposit.ID, tenantID)
 		params := postgres.SettleDepositParams{
@@ -754,16 +788,19 @@ func (s *Service) SettleDeposit(ctx context.Context, tenantID uuid.UUID, refunde
 			DepositDueID:    deposit.ID,
 			RefundedPaise:   refundedPaise,
 			DeductionsPaise: deductionsPaise,
+			RefundMode:      refundMode,
+			NoticeDaysGiven: noticeDays,
+			PolicyMet:       policyMet,
 			IdempotencyKey:  idempotencyKey,
 			Reason:          reason,
 			SettledAt:       at,
 		}
-		if _, err := s.depositSettler.SettleDepositAtomic(ctx, params); err != nil {
-			return err
-		}
+		// F-P1-13: SettleDepositAtomic atomically persists deposit_settlements,
+		// ledger_outbox_events, and the EvtDepositSettled domain event in ONE DB tx.
+		_, err := s.depositSettler.SettleDepositAtomic(ctx, params)
+		return err
 	}
 
-	noticeDays, policyMet := billing.NoticeCompliance(tenant, at)
 	payload, _ := json.Marshal(domain.DepositSettledPayload{
 		DepositDueID:    deposit.ID.String(),
 		OriginalPaise:   int64(deposit.OriginalAmount),
@@ -1002,7 +1039,7 @@ func (s *Service) settleMatched(
 		if tx, inTx := postgres.TxFromContext(ctx); inTx {
 			pCopy := out
 			postgres.AddPostCommit(ctx, tx, func() {
-				s.fireSettle(context.WithoutCancel(ctx), pCopy, dueID)
+				s.fireSettle(postgres.DetachedPostCommitContext(ctx), pCopy, dueID)
 			})
 		} else {
 			s.fireSettle(ctx, out, dueID)

@@ -84,28 +84,45 @@ func (s *Service) VarianceBridge(ctx context.Context, propertyID uuid.UUID, peri
 	if err != nil {
 		return nil, err
 	}
-	cats, _ := s.CategoryOpex(ctx, propertyID, from, to)
-	buds, _ := s.Store.ListBudgets(ctx, propertyID, period)
+	cats, err := s.CategoryOpex(ctx, propertyID, from, to)
+	if err != nil {
+		return nil, err
+	}
+	buds, err := s.Store.ListBudgets(ctx, propertyID, period)
+	if err != nil {
+		return nil, err
+	}
 	budMap := map[string]int64{}
 	var budgetOCF int64
+	var budgetRentPerBed int64
+	budgetOccBPS := 8000
 	for _, b := range buds {
-		if b.CategoryCode == "ocf" {
+		switch b.CategoryCode {
+		case "ocf":
 			budgetOCF = b.AmountPaise
-			continue
+		case "rent_per_bed":
+			budgetRentPerBed = b.AmountPaise
+		case "occupancy_bps":
+			if b.AmountPaise > 0 && b.AmountPaise <= 10000 {
+				budgetOccBPS = int(b.AmountPaise)
+			}
+		default:
+			budMap[b.CategoryCode] = b.AmountPaise
 		}
-		budMap[b.CategoryCode] = b.AmountPaise
 	}
-	loyalty, _ := s.Store.SumRewardLiability(ctx, propertyID, "issued", from, to)
-	st, _ := s.Store.GetSettings(ctx, propertyID)
-	rentPerBed := int64(0)
-	if occ.OccupiedBeds > 0 {
-		rentPerBed = billedRent / int64(occ.OccupiedBeds)
+	loyalty, err := s.Store.SumRewardLiability(ctx, propertyID, "issued", from, to)
+	if err != nil {
+		return nil, err
+	}
+	st, err := s.Store.GetSettings(ctx, propertyID)
+	if err != nil {
+		return nil, err
 	}
 	in := VarianceInput{
 		Period:             period,
 		BudgetedOCFPaise:   budgetOCF,
-		BudgetOccupancyBPS: 8000,
-		BudgetRentPerBed:   rentPerBed,
+		BudgetOccupancyBPS: budgetOccBPS,
+		BudgetRentPerBed:   budgetRentPerBed,
 		CapacityBeds:       occ.CapacityBeds,
 		OccupiedBeds:       occ.OccupiedBeds,
 		BilledRentPaise:    billedRent,

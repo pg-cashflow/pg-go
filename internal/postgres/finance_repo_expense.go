@@ -31,6 +31,16 @@ func (r *FinanceRepo) InsertExpenseAtomic(ctx context.Context, e *domain.Expense
 		return err
 	}
 	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo:insert_expense_atomic", func(tx pgx.Tx) error {
+		switch e.CreatedByRole {
+		case string(domain.RoleOwner), string(domain.RoleManager):
+			// permitted
+		case "system":
+			if e.Status != domain.ExpensePendingApproval {
+				return domain.ErrForbidden
+			}
+		default:
+			return domain.ErrForbidden
+		}
 
 		if e.CreatedByRole == string(domain.RoleManager) {
 			if err := AssertCapabilityTx(ctx, tx, e.PropertyID, e.CreatedBy, e.CreatedByRole, "expenses.post"); err != nil {

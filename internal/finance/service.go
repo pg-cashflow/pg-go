@@ -139,13 +139,26 @@ func (s *Service) CreateExpense(ctx context.Context, in CreateExpenseInput) (*do
 		in.CategoryCode = "vendor"
 	}
 	_ = s.Store.EnsureDefaults(ctx, in.PropertyID)
+	now := s.Now()
 	at := in.OccurredAt
 	if at.IsZero() {
-		at = s.Now()
+		at = now
+	} else if err := ValidateExpenseDate(now, at); err != nil {
+		return nil, nil, err
 	}
 	initialStatus := domain.ExpenseApproved
 	if in.RequireApproval {
 		initialStatus = domain.ExpensePendingApproval
+	}
+	switch in.ActorRole {
+	case string(domain.RoleOwner), string(domain.RoleManager):
+		// permitted
+	case "system":
+		if initialStatus != domain.ExpensePendingApproval {
+			return nil, nil, ErrForbidden
+		}
+	default:
+		return nil, nil, ErrForbidden
 	}
 	e := &domain.Expense{
 		ID:             uuid.New(),

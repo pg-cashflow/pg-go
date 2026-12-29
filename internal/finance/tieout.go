@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -222,6 +223,11 @@ func (s *Service) CloseTieOut(ctx context.Context, propertyID uuid.UUID, period 
 // ReopenTieOut reopens a previously closed period with an audited actor and reason.
 // Trigger C-3 in PostgreSQL audits this action immutably in ledger_control_overrides.
 func (s *Service) ReopenTieOut(ctx context.Context, propertyID uuid.UUID, period, actor, reason string) (*domain.PeriodTieOut, error) {
+	actor = strings.TrimSpace(actor)
+	reason = strings.TrimSpace(reason)
+	if actor == "" {
+		return nil, fmt.Errorf("%w: actor is required", ErrPeriodNotReopenable)
+	}
 	if reason == "" {
 		return nil, fmt.Errorf("%w: reason is required", ErrPeriodNotReopenable)
 	}
@@ -232,7 +238,7 @@ func (s *Service) ReopenTieOut(ctx context.Context, propertyID uuid.UUID, period
 	if t.Status != "closed" {
 		return t, ErrPeriodNotReopenable
 	}
-	if err := s.Store.ReopenTieOut(ctx, propertyID, period, actor); err != nil {
+	if err := s.Store.ReopenTieOut(ctx, propertyID, period, actor, reason); err != nil {
 		return nil, err
 	}
 	t.Status = "open"

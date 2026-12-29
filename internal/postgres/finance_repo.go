@@ -582,7 +582,7 @@ func (r *FinanceRepo) SaveTieOut(ctx context.Context, t *domain.PeriodTieOut) er
 	})
 }
 
-func (r *FinanceRepo) ReopenTieOut(ctx context.Context, propertyID uuid.UUID, period string, actor string) error {
+func (r *FinanceRepo) ReopenTieOut(ctx context.Context, propertyID uuid.UUID, period, actor, reason string) error {
 	if r.maintPool == nil {
 		return fmt.Errorf("ReopenTieOut requires maintPool access, got nil maintPool")
 	}
@@ -605,6 +605,9 @@ func (r *FinanceRepo) ReopenTieOut(ctx context.Context, propertyID uuid.UUID, pe
 		}
 		if tag.RowsAffected() == 0 {
 			return domain.ErrNotFound
+		}
+		if _, err := tx.Exec(ctx, `SELECT public.ledger_log_override('period_reopen_reason', $1, $2, $3)`, propertyID, period, reason); err != nil {
+			return fmt.Errorf("persist reopen reason audit: %w", err)
 		}
 		return nil
 	})

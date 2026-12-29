@@ -103,6 +103,7 @@ func TestLivePostgresGateA_AnchorBatches(t *testing.T) {
 			DepositDueID:    depositDueID,
 			RefundedPaise:   35000,
 			DeductionsPaise: 15000,
+			RefundMode:      "bank",
 			IdempotencyKey:  idemKey,
 			Reason:          "departure move-out settlement",
 			SettledAt:       time.Now().UTC(),
@@ -174,6 +175,7 @@ func TestLivePostgresGateA_AnchorBatches(t *testing.T) {
 			DepositDueID:    unsettledDueID,
 			RefundedPaise:   40000,
 			DeductionsPaise: 20000, // 40k + 20k = 60k > 50k
+			RefundMode:      "bank",
 			IdempotencyKey:  "idem-over-" + uuid.New().String(),
 			Reason:          "over refund",
 		}

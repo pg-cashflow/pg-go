@@ -220,6 +220,9 @@ func (s *Service) Prorate(ctx context.Context, tenantID uuid.UUID, vacateDate ti
 	daysOccupied := domain.DaysInPeriod(due.PeriodStart, vacate)
 	daysInPeriod := domain.DaysInPeriod(due.PeriodStart, due.PeriodEnd)
 	prorated := domain.ProrateAmount(due.OriginalAmount, daysOccupied, daysInPeriod)
+	// Capture pre-proration state before due.Prorate overwrites due.Amount so
+	// onProrate / MirrorProration can compute exact paid = original - preProrationDue.Amount.
+	preProrationDue := *due
 	due.Prorate(prorated)
 	due.ContractualCeilingPaise = &prorated
 	if err := s.dues.Update(ctx, due); err != nil {
@@ -244,7 +247,7 @@ func (s *Service) Prorate(ctx context.Context, tenantID uuid.UUID, vacateDate ti
 		return nil, err
 	}
 	if s.onProrate != nil {
-		s.onProrate(ctx, due, int64(due.OriginalAmount), int64(prorated))
+		s.onProrate(ctx, &preProrationDue, int64(due.OriginalAmount), int64(prorated))
 	}
 	return due, nil
 }

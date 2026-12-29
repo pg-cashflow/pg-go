@@ -41,6 +41,7 @@ type LedgerMirrorer interface {
 		ctx context.Context,
 		propertyID, settlementID, tenantID, dueID uuid.UUID,
 		originalDepositPaise, refundedPaise, deductionsPaise int64,
+		refundMode string,
 		at time.Time,
 	) error
 	MirrorRefund(
@@ -295,6 +296,7 @@ func (w *LedgerOutboxWorker) dispatch(ctx context.Context, evt *domain.LedgerOut
 			p.OriginalDepositPaise,
 			p.RefundedPaise,
 			p.DeductionsPaise,
+			p.RefundMode,
 			p.OccurredAt,
 		)
 	case "refund_mirror":

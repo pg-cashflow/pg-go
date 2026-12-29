@@ -2,7 +2,9 @@ package finance
 
 import (
 	"context"
+	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -273,13 +275,31 @@ func (s *Service) MirrorProration(ctx context.Context, due *domain.Due, original
 	if due.Status != domain.DueStatusPaid && due.Status != domain.DueStatusPartial {
 		return nil
 	}
-	diff := original - prorated
-	if diff <= 0 {
+	var reversal int64
+	if due.Status == domain.DueStatusPaid {
+		reversal = original - prorated
+	} else {
+		// Partial due: due.Amount is remaining unpaid balance; paid = original - due.Amount.
+		// Reverse only the overpaid portion (paid - prorated) when paid > prorated.
+		paid := original - due.Amount
+		if paid <= prorated {
+			return nil
+		}
+		reversal = paid - prorated
+	}
+	if reversal <= 0 {
 		return nil
 	}
+	revAccount := domain.AcctRentRevenue
+	switch due.Kind {
+	case domain.DueKindDeposit:
+		revAccount = domain.AcctDepositLiability
+	case domain.DueKindElectricity, domain.DueKindWater:
+		revAccount = domain.AcctUtilityRecoveryRevenue
+	}
 	lines, err := MakeLines(due.PropertyID, due.ID, "proration", s.Now(), []LineSpec{
-		{Account: domain.AcctRentRevenue, Debit: diff, LineKind: "proration_dr"},
-		{Account: domain.AcctTenantReceivable, Credit: diff, LineKind: "proration_cr"},
+		{Account: revAccount, Debit: reversal, LineKind: "proration_dr"},
+		{Account: domain.AcctTenantReceivable, Credit: reversal, LineKind: "proration_cr"},
 	})
 	if err != nil {
 		return err
@@ -608,12 +628,13 @@ func (s *Service) MirrorUnappliedReclassification(ctx context.Context, propertyI
 
 // MirrorDepositSettlement posts deposit settlement lines:
 // Dr deposit_liability (totalSettled)
-// Cr cash/bank (refundedPaise)
-// Cr rent_revenue (deductionsPaise)
+// Cr cash / bank (refundedPaise, per explicit refundMode)
+// Cr damages_income (deductionsPaise)
 func (s *Service) MirrorDepositSettlement(
 	ctx context.Context,
 	propertyID, settlementID, tenantID, dueID uuid.UUID,
 	originalDepositPaise, refundedPaise, deductionsPaise int64,
+	refundMode string,
 	at time.Time,
 ) error {
 	if s == nil || s.Store == nil {
@@ -635,15 +656,26 @@ func (s *Service) MirrorDepositSettlement(
 		LineKind: "deposit_release",
 	})
 	if refundedPaise > 0 {
+		var refundAcct, refundLineKind string
+		switch strings.ToLower(strings.TrimSpace(refundMode)) {
+		case "cash":
+			refundAcct = domain.AcctCash
+			refundLineKind = "deposit_refund_cash"
+		case "bank", "upi", "payout":
+			refundAcct = domain.AcctBank
+			refundLineKind = "deposit_refund_bank"
+		default:
+			return fmt.Errorf("%w: unsupported deposit refund mode %q (must be cash, bank, upi, or payout)", ErrInvalidAmount, refundMode)
+		}
 		specs = append(specs, LineSpec{
-			Account:  domain.AcctCash,
+			Account:  refundAcct,
 			Credit:   refundedPaise,
-			LineKind: "deposit_refund_cash",
+			LineKind: refundLineKind,
 		})
 	}
 	if deductionsPaise > 0 {
 		specs = append(specs, LineSpec{
-			Account:  domain.AcctRentRevenue,
+			Account:  domain.AcctDamagesIncome,
 			Credit:   deductionsPaise,
 			LineKind: "damage_deduction",
 		})

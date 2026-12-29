@@ -64,7 +64,7 @@ type Store interface {
 
 	GetTieOut(ctx context.Context, propertyID uuid.UUID, period string) (*domain.PeriodTieOut, error)
 	SaveTieOut(ctx context.Context, t *domain.PeriodTieOut) error
-	ReopenTieOut(ctx context.Context, propertyID uuid.UUID, period string, actor string) error
+	ReopenTieOut(ctx context.Context, propertyID uuid.UUID, period, actor, reason string) error
 	ListTieOuts(ctx context.Context, propertyID uuid.UUID, limit int) ([]domain.PeriodTieOut, error)
 
 	InsertApproval(ctx context.Context, a *domain.ApprovalRequest) error

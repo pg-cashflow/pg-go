@@ -269,7 +269,7 @@ func TestFinance_CoverageBoost(t *testing.T) {
 
 	// Deposit Settlement & Payment Correction
 	settleID := uuid.New()
-	if err := svc.MirrorDepositSettlement(ctx, propID, settleID, tenantID, uuid.New(), 200000, 150000, 50000, now); err != nil {
+	if err := svc.MirrorDepositSettlement(ctx, propID, settleID, tenantID, uuid.New(), 200000, 150000, 50000, "bank", now); err != nil {
 		t.Fatalf("MirrorDepositSettlement failed: %v", err)
 	}
 	corrID := uuid.New()
@@ -394,8 +394,8 @@ func TestFinance_CoverageBoost(t *testing.T) {
 	}
 	store.mu.Unlock()
 	_ = svc.RecurringTieOutAlert(ctx, propID)
-	_, _ = svc.ReopenTieOut(ctx, propID, "2026-10", "Need adjustment", "owner")
-	_ = store.ReopenTieOut(ctx, propID, "2026-10", "owner")
+	_, _ = svc.ReopenTieOut(ctx, propID, "2026-10", "owner", "Need adjustment")
+	_ = store.ReopenTieOut(ctx, propID, "2026-10", "owner", "Need adjustment")
 
 	// 11. Additional Store methods & helpers
 	capTx := domain.CapitalTransaction{

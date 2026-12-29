@@ -455,7 +455,7 @@ func (r *BankTransactionRepo) ConfirmMatchAtomic(
 	var outTxn *domain.BankTransaction
 	var outPay *domain.Payment
 	var idempotent bool
-	err = WithinPropertyTx(txCtx, r.pool, propertyID, func(tx pgx.Tx) error {
+	err = withinConfiguredTx(txCtx, r.pool, DBRoleApp, "bank_txn_repo:confirm_match_atomic", func(tx pgx.Tx) error {
 		txn, err := getBankTxnForUpdateTx(txCtx, tx, propertyID, txnID)
 		if err != nil {
 			return err

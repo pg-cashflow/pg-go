@@ -120,8 +120,14 @@ func (n *EmailDeadLetterNotifier) NotifyDeadLetter(ctx context.Context, evt *dom
 
 // NotifyPaymentCommandDeadLetter dispatches a formatted critical email alert when a payment gateway command permanently fails.
 func (n *EmailDeadLetterNotifier) NotifyPaymentCommandDeadLetter(ctx context.Context, cmd *domain.PaymentCommand, failureErr string) error {
-	if n == nil || n.mailer == nil || n.adminEmail == "" {
-		return nil
+	if n == nil {
+		return fmt.Errorf("email dead-letter notifier is nil")
+	}
+	if n.mailer == nil {
+		return fmt.Errorf("mailer not configured for payment command dead-letter notification")
+	}
+	if n.adminEmail == "" {
+		return fmt.Errorf("admin email not configured for payment command dead-letter notification")
 	}
 
 	subject := fmt.Sprintf("🚨 CRITICAL: Payment Command #%d Dead-Lettered", cmd.ID)
@@ -148,18 +154,34 @@ func (n *EmailDeadLetterNotifier) NotifyPaymentCommandDeadLetter(ctx context.Con
 		cmd.CreatedAt.Format(time.RFC3339),
 		failureErr,
 	)
-	_ = n.mailer.Send(ctx, n.adminEmail, subject, body)
-	if n.smsGateway != nil && n.adminPhone != "" {
-		smsMsg := fmt.Sprintf("🚨 CRITICAL: Payment command #%d dead-lettered (%s). Immediate manual investigation required.", cmd.ID, cmd.CommandType)
-		_ = n.smsGateway.Send(ctx, n.adminPhone, smsMsg)
+	var dispatchErrs []error
+	if err := n.mailer.Send(ctx, n.adminEmail, subject, body); err != nil {
+		dispatchErrs = append(dispatchErrs, fmt.Errorf("email send: %w", err))
 	}
-	return nil
+	if n.smsGateway != nil && n.adminPhone != "" {
+		if strings.Contains(fmt.Sprintf("%T", n.smsGateway), "Noop") {
+			slog.Warn("payment command dead-letter alert: SMS backstop gateway is a no-op; skipped",
+				"admin_phone", n.adminPhone, "command_id", cmd.ID)
+		} else {
+			smsMsg := fmt.Sprintf("🚨 CRITICAL: Payment command #%d dead-lettered (%s). Immediate manual investigation required.", cmd.ID, cmd.CommandType)
+			if err := n.smsGateway.Send(ctx, n.adminPhone, smsMsg); err != nil {
+				dispatchErrs = append(dispatchErrs, fmt.Errorf("sms backstop send: %w", err))
+			}
+		}
+	}
+	return errors.Join(dispatchErrs...)
 }
 
 // NotifyPayoutProtectAlert dispatches an alert when a payout transfer requires manual approval in Cashfree Dashboard.
 func (n *EmailDeadLetterNotifier) NotifyPayoutProtectAlert(ctx context.Context, itemID, propertyID uuid.UUID, amountPaise int64, cfTransferID string) error {
-	if n == nil || n.mailer == nil || n.adminEmail == "" {
-		return nil
+	if n == nil {
+		return fmt.Errorf("email dead-letter notifier is nil")
+	}
+	if n.mailer == nil {
+		return fmt.Errorf("mailer not configured for payout protect notification")
+	}
+	if n.adminEmail == "" {
+		return fmt.Errorf("admin email not configured for payout protect notification")
 	}
 
 	subject := fmt.Sprintf("⚠️ ACTION REQUIRED: Payout Transfer %s Pending Cashfree Approval", cfTransferID)
@@ -179,18 +201,34 @@ func (n *EmailDeadLetterNotifier) NotifyPayoutProtectAlert(ctx context.Context, 
 		float64(amountPaise)/100.0,
 		cfTransferID,
 	)
-	_ = n.mailer.Send(ctx, n.adminEmail, subject, body)
-	if n.smsGateway != nil && n.adminPhone != "" {
-		smsMsg := fmt.Sprintf("⚠️ ACTION REQUIRED: Payout transfer for ₹%.2f requires manual approval in Cashfree dashboard (transfer: %s).", float64(amountPaise)/100.0, cfTransferID)
-		_ = n.smsGateway.Send(ctx, n.adminPhone, smsMsg)
+	var dispatchErrs []error
+	if err := n.mailer.Send(ctx, n.adminEmail, subject, body); err != nil {
+		dispatchErrs = append(dispatchErrs, fmt.Errorf("email send: %w", err))
 	}
-	return nil
+	if n.smsGateway != nil && n.adminPhone != "" {
+		if strings.Contains(fmt.Sprintf("%T", n.smsGateway), "Noop") {
+			slog.Warn("payout protect alert: SMS backstop gateway is a no-op; skipped",
+				"admin_phone", n.adminPhone, "transfer_id", cfTransferID)
+		} else {
+			smsMsg := fmt.Sprintf("⚠️ ACTION REQUIRED: Payout transfer for ₹%.2f requires manual approval in Cashfree dashboard (transfer: %s).", float64(amountPaise)/100.0, cfTransferID)
+			if err := n.smsGateway.Send(ctx, n.adminPhone, smsMsg); err != nil {
+				dispatchErrs = append(dispatchErrs, fmt.Errorf("sms backstop send: %w", err))
+			}
+		}
+	}
+	return errors.Join(dispatchErrs...)
 }
 
 // NotifyRefundStuck dispatches an alert when a refund transitions to needs_review or exceeds stuck threshold.
 func (n *EmailDeadLetterNotifier) NotifyRefundStuck(ctx context.Context, refundID, orderID string, amountPaise int64, reason string, age time.Duration) error {
-	if n == nil || n.mailer == nil || n.adminEmail == "" {
-		return nil
+	if n == nil {
+		return fmt.Errorf("email dead-letter notifier is nil")
+	}
+	if n.mailer == nil {
+		return fmt.Errorf("mailer not configured for refund stuck notification")
+	}
+	if n.adminEmail == "" {
+		return fmt.Errorf("admin email not configured for refund stuck notification")
 	}
 
 	subject := fmt.Sprintf("🚨 ACTION REQUIRED: Refund %s Stuck / Needs Review", refundID)
@@ -212,10 +250,20 @@ func (n *EmailDeadLetterNotifier) NotifyRefundStuck(ctx context.Context, refundI
 		age.Round(time.Second).String(),
 		reason,
 	)
-	_ = n.mailer.Send(ctx, n.adminEmail, subject, body)
-	if n.smsGateway != nil && n.adminPhone != "" {
-		smsMsg := fmt.Sprintf("🚨 ACTION REQUIRED: Refund %s for ₹%.2f stuck/needs review (%s). Reconcile in gateway.", refundID, float64(amountPaise)/100.0, reason)
-		_ = n.smsGateway.Send(ctx, n.adminPhone, smsMsg)
+	var dispatchErrs []error
+	if err := n.mailer.Send(ctx, n.adminEmail, subject, body); err != nil {
+		dispatchErrs = append(dispatchErrs, fmt.Errorf("email send: %w", err))
 	}
-	return nil
+	if n.smsGateway != nil && n.adminPhone != "" {
+		if strings.Contains(fmt.Sprintf("%T", n.smsGateway), "Noop") {
+			slog.Warn("refund stuck alert: SMS backstop gateway is a no-op; skipped",
+				"admin_phone", n.adminPhone, "refund_id", refundID)
+		} else {
+			smsMsg := fmt.Sprintf("🚨 ACTION REQUIRED: Refund %s for ₹%.2f stuck/needs review (%s). Reconcile in gateway.", refundID, float64(amountPaise)/100.0, reason)
+			if err := n.smsGateway.Send(ctx, n.adminPhone, smsMsg); err != nil {
+				dispatchErrs = append(dispatchErrs, fmt.Errorf("sms backstop send: %w", err))
+			}
+		}
+	}
+	return errors.Join(dispatchErrs...)
 }

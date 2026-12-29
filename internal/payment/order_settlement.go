@@ -671,6 +671,28 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 				return fmt.Errorf("acquire unmatched receipt advisory lock: %w", err)
 			}
 
+			// F-P1-15: Resolve authoritative PropertyID BEFORE evaluatePriorHeldReceipt
+			// and BEFORE dropping to pgapp_app RLS if intent.PropertyID is Nil.
+			resolvedPropID := intent.PropertyID
+			if resolvedPropID == uuid.Nil {
+				if intent.DueID != uuid.Nil {
+					_ = tx.QueryRow(ctx, `SELECT property_id FROM dues WHERE id = $1`, intent.DueID).Scan(&resolvedPropID)
+				}
+				if resolvedPropID == uuid.Nil && intent.ID != uuid.Nil {
+					_ = tx.QueryRow(ctx, `
+						SELECT d.property_id
+						FROM payment_intent_dues pid
+						JOIN dues d ON d.id = pid.due_id
+						WHERE pid.payment_intent_id = $1
+						LIMIT 1`, intent.ID).Scan(&resolvedPropID)
+				}
+				if resolvedPropID == uuid.Nil {
+					return fmt.Errorf("settle gateway order %s: unable to resolve authoritative property_id before RLS downgrade", orderID)
+				}
+				intent.PropertyID = resolvedPropID
+				ctx = requestscope.WithPropertyID(ctx, resolvedPropID)
+			}
+
 			txPayRepo := postgres.NewPaymentRepo(tx)
 			var prior priorHeldReceipt
 			var hasPriorUnknown bool
@@ -695,7 +717,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 				&prior.failureReason,
 			)
 			if errPrior == nil {
-				if reason, ok := evaluatePriorHeldReceipt(prior, orderID, intent.PropertyID, amountPaise); !ok {
+				if reason, ok := evaluatePriorHeldReceipt(prior, orderID, resolvedPropID, amountPaise); !ok {
 					outcome = OutcomeQuarantined
 					quarantineReason = reason
 					if hasEvtID {
@@ -712,10 +734,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 
 			// Drop down to property-scoped pgapp_app in the SAME transaction while keeping
 			// both the advisory lock and the FOR UPDATE row lock held until COMMIT.
-			propGUC := ""
-			if intent.PropertyID != uuid.Nil {
-				propGUC = intent.PropertyID.String()
-			}
+			propGUC := resolvedPropID.String()
 			if _, err := tx.Exec(ctx, `SELECT set_config('role', 'pgapp_app', true), set_config('app.current_user_id', '', true), set_config('app.current_property_id', $1, true), set_config('app.current_tenant_id', '', true), set_config('app.current_role', '', true)`, propGUC); err != nil {
 				return fmt.Errorf("drop settlement tx to pgapp_app: %w", err)
 			}
@@ -833,14 +852,17 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 						note = "late capture from a superseded Cashfree order: held for owner review, credit or refund"
 					}
 					providerPaymentAt, _ := ProviderPaymentAtFromContext(ctx)
+					propIDCopy := due0.PropertyID
 					p := &domain.Payment{
-						DueID:             snapshot[0].DueID,
+						PropertyID:        &propIDCopy,
+						DueID:             gatewayPaymentDueID(snapshot),
 						TenantID:          tenantID,
 						UPITxnID:          nil,
 						BankReference:     nonEmptyStrPtr(bankRef),
 						CFPaymentID:       &cfPaymentID,
 						Amount:            amountPaise,
 						MatchedBy:         domain.MatchedByCashfree,
+						Provider:          "cashfree",
 						MatchedAt:         at,
 						ProviderPaymentAt: providerPaymentAt,
 						IsUnapplied:       true,
@@ -927,6 +949,7 @@ func (s *OrderSettlementService) SettleGatewayOrder(
 					CFPaymentID:       &cfPaymentID,
 					Amount:            amountPaise,
 					MatchedBy:         domain.MatchedByCashfree,
+					Provider:          "cashfree",
 					MatchedAt:         at,
 					ProviderPaymentAt: providerPaymentAt,
 					IsUnapplied:       false,
@@ -1260,11 +1283,29 @@ func (s *OrderSettlementService) handlePostRollbackCollision(
 		}
 	}
 
+	// F-P1-14: Route post-rollback collision quarantine through runQuarantineTx
+	// (with cf_unmatched advisory lock, RLS downgrade, and webhook_events.status='unmatched').
+	// Canonical cf_payment_id collisions with identity mismatch are terminally quarantined
+	// (OutcomeQuarantined, nil); non-canonical 23505 collisions preserve the retryable error.
+	if s.pool != nil {
+		suppressIfExactSettled := coll.constraintName != canonicalCashfreePaymentConstraint
+		outcome, qErr := s.runQuarantineTx(ctx, orderID, cfPaymentID, intent, amountPaise, "INR", "duplicate_payment", rawPayload, suppressIfExactSettled)
+		if qErr != nil {
+			return "", fmt.Errorf("quarantine unmatched receipt after collision (%s): %w", coll.constraintName, qErr)
+		}
+		if coll.constraintName == canonicalCashfreePaymentConstraint {
+			return outcome, nil
+		}
+		return outcome, coll
+	}
 	if s.gatewayPaymentRepo == nil {
 		return "", fmt.Errorf("unmatched receipt persistence unavailable after collision (%s): %w", coll.constraintName, coll)
 	}
 	if recErr := s.gatewayPaymentRepo.RecordUnmatchedReceipt(ctx, orderID, cfPaymentID, intentIDPtr, amountPaise, "duplicate_payment", rawPayload); recErr != nil {
 		return "", fmt.Errorf("record unmatched receipt after collision (%s): %w", coll.constraintName, recErr)
+	}
+	if coll.constraintName == canonicalCashfreePaymentConstraint {
+		return OutcomeQuarantined, nil
 	}
 	return "", coll
 }

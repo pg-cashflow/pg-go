@@ -66,26 +66,32 @@ func (s *Service) GetClearingDriftReport(ctx context.Context, propertyID uuid.UU
 	// T+3 business days cutoff: subtracts 3 full business days skipping weekends
 	t3Cutoff := SubBusinessDays(now, 3)
 
-	// Fetch all journal lines on gateway_clearing
-	lines, err := s.Store.ListJournal(ctx, propertyID, time.Time{}, now.Add(24*time.Hour), domain.AcctGatewayClearing)
+	// Fetch all journal lines on gateway_clearing up to and including now (excluding future-dated entries).
+	lines, err := s.Store.ListJournal(ctx, propertyID, time.Time{}, now.Add(time.Nanosecond), domain.AcctGatewayClearing)
 	if err != nil {
 		return nil, fmt.Errorf("list gateway_clearing journal lines: %w", err)
 	}
 
-	var totalDr, totalCr, past3DaysDr, past3DaysCr int64
+	var totalDr, totalCr, totalRefunded, past3DaysDr int64
 	for _, l := range lines {
 		totalDr += l.DebitPaise
 		totalCr += l.CreditPaise
+		if l.SourceType == "refund" {
+			totalRefunded += l.CreditPaise
+		}
 		if l.OccurredAt.Before(t3Cutoff) {
 			past3DaysDr += l.DebitPaise
-			past3DaysCr += l.CreditPaise
 		}
 	}
 
 	netUncleared := totalDr - totalCr
-	agingPast3Days := past3DaysDr - past3DaysCr
+	// FIFO aging: compare collections older than T-3 against cumulative credits (settlements + refunds).
+	agingPast3Days := past3DaysDr - totalCr
 	if agingPast3Days < 0 {
 		agingPast3Days = 0
+	}
+	if netUncleared >= 0 && agingPast3Days > netUncleared {
+		agingPast3Days = netUncleared
 	}
 
 	hasBreach := agingPast3Days > 0
@@ -105,7 +111,8 @@ func (s *Service) GetClearingDriftReport(ctx context.Context, propertyID uuid.UU
 		PropertyID:               propertyID,
 		AsOf:                     now,
 		TotalGrossCollectedPaise: totalDr,
-		TotalGrossSettledPaise:   totalCr,
+		TotalGrossSettledPaise:   totalCr - totalRefunded,
+		TotalRefundedPaise:       totalRefunded,
 		NetUnclearedPaise:        netUncleared,
 		AgingPast3DaysPaise:      agingPast3Days,
 		HasDriftBreach:           hasBreach,

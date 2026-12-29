@@ -110,6 +110,7 @@ func (m *mockMirrorer) MirrorDepositSettlement(
 	ctx context.Context,
 	propertyID, settlementID, tenantID, dueID uuid.UUID,
 	originalDepositPaise, refundedPaise, deductionsPaise int64,
+	refundMode string,
 	at time.Time,
 ) error {
 	if m.fail {

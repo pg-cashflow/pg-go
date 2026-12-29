@@ -355,7 +355,10 @@ func (j *CashfreePollJob) runPaymentIntents(ctx context.Context) error {
 		intentCopy := intent
 		if _, err := j.OrderSettler.SettleGatewayOrder(settleCtx, intent.ProviderOrderID, cfID, bankRefTrimmed, amount, paymentCurrency, &intentCopy, nil); err != nil {
 			log.Error("cashfree poll settle order", "order", intent.ProviderOrderID, "err", err)
-			if amount != intent.AmountPaise {
+			// F-P1-19: Never call Intents.Touch after a transient settlement failure
+			// so the intent remains immediately eligible for retry. Only touch on
+			// terminal ErrDueNotOpen (preserved by TestCashfreePollSkipsMarkPaidOnDueNotOpen).
+			if !errors.Is(err, payment.ErrDueNotOpen) {
 				continue
 			}
 		}
@@ -562,6 +565,7 @@ func (j *CashfreePollJob) pollSingleRefund(ctx context.Context, now time.Time, r
 	} else if discoveredCFID {
 		ref.UpdatedAt = time.Now().UTC()
 		if err := j.Refunds.CreateOrUpdateRefund(ctx, &ref); err != nil {
+			reconcileErr = err
 			log.Error("cashfree poll persist discovered cf_refund_id failed", "refund_id", refundID, "cf_refund_id", details.CFRefundID, "err", err)
 		}
 	}
@@ -578,5 +582,5 @@ func (j *CashfreePollJob) pollSingleRefund(ctx context.Context, now time.Time, r
 			}
 		}
 	}
-	return nil
+	return reconcileErr
 }

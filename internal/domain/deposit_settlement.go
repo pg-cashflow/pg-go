@@ -38,5 +38,6 @@ type DepositSettlementMirrorPayload struct {
 	OriginalDepositPaise int64     `json:"original_deposit_paise"`
 	RefundedPaise        int64     `json:"refunded_paise"`
 	DeductionsPaise      int64     `json:"deductions_paise"`
+	RefundMode           string    `json:"refund_mode,omitempty"`
 	OccurredAt           time.Time `json:"occurred_at"`
 }

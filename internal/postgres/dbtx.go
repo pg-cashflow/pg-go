@@ -349,7 +349,18 @@ func ContextWithTx(ctx context.Context, tx pgx.Tx) context.Context {
 // TxFromContext retrieves an active pgx.Tx from the context if present.
 func TxFromContext(ctx context.Context) (pgx.Tx, bool) {
 	tx, ok := ctx.Value(txContextKey{}).(pgx.Tx)
-	return tx, ok
+	return tx, ok && tx != nil
+}
+
+// DetachedPostCommitContext returns a non-canceled copy of ctx with active transaction,
+// transaction-role, and post-commit queue handles cleared so post-commit callbacks open
+// fresh transactions instead of reusing an already-committed pgx.Tx.
+func DetachedPostCommitContext(ctx context.Context) context.Context {
+	detached := context.WithoutCancel(ctx)
+	detached = context.WithValue(detached, txContextKey{}, nil)
+	detached = context.WithValue(detached, txRoleContextKey{}, "")
+	detached = context.WithValue(detached, postCommitContextKey{}, nil)
+	return detached
 }
 
 // WithinTx runs fn inside an application transaction strictly scoped to pgapp_app.

@@ -82,16 +82,15 @@ func (r *SQLSummaryRepository) QueryReconciliation(ctx context.Context, property
 				SELECT SUM(d.original_amount)::bigint FROM dues d
 				WHERE d.property_id = $1 AND d.kind = 'deposit' AND d.status = 'paid'
 				  AND NOT EXISTS (
-					SELECT 1 FROM events e
-					WHERE e.due_id = d.id AND e.event_type = 'DepositSettled'
+					SELECT 1 FROM deposit_settlements ds
+					WHERE ds.deposit_due_id = d.id AND ds.status IN ('settling', 'settled')
 				  )
 			), 0),
 			COALESCE((
-				SELECT SUM(CASE WHEN payload->>'refunded_amount_paise' ~ '^\-?[0-9]+$'
-				                THEN (payload->>'refunded_amount_paise')::bigint END)
-				FROM events
-				WHERE property_id = $1 AND event_type = 'DepositSettled'
-				  AND occurred_at >= $2 AND occurred_at < $3
+				SELECT SUM(ds.refunded_paise)::bigint
+				FROM deposit_settlements ds
+				WHERE ds.property_id = $1 AND ds.status = 'settled'
+				  AND ds.settled_at >= $2 AND ds.settled_at < $3
 			), 0)
 	`, propertyID, from, to).Scan(
 		&rentCollected, &byChannelJSON, &outstanding, &creditsHeld, &depositsHeld, &depositsRefunded,

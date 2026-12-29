@@ -47,7 +47,7 @@ func TestPhase1A_F_P1_01_NoParameterizedSetLocalInPostgres(t *testing.T) {
 
 	// Fail-closed check: ReopenTieOut without maintPool must return error immediately.
 	repo := NewFinanceRepo(nil)
-	if err := repo.ReopenTieOut(context.Background(), uuid.New(), "2026-09", "owner:test"); err == nil || !strings.Contains(err.Error(), "maintPool") {
+	if err := repo.ReopenTieOut(context.Background(), uuid.New(), "2026-09", "owner:test", "audit reason"); err == nil || !strings.Contains(err.Error(), "maintPool") {
 		t.Fatalf("expected ReopenTieOut without maintPool to fail closed with maintPool error, got %v", err)
 	}
 }

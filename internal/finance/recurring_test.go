@@ -32,6 +32,7 @@ func TestRecurringExpenseScheduler(t *testing.T) {
 	mem.SetCategoryCostBehavior(pid, "security_retainer", "fixed")
 
 	asOf := time.Date(2026, 9, 15, 10, 0, 0, 0, time.UTC)
+	svc.Now = func() time.Time { return asOf }
 	period := "2026-09"
 
 	// 1. Fixed category with AutoAccrue=false (default disabled) -> MUST NOT accrue.

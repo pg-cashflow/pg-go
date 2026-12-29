@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -34,6 +35,9 @@ type SettleDepositParams struct {
 	IdempotencyKey  string
 	RefundedPaise   int64
 	DeductionsPaise int64
+	RefundMode      string
+	NoticeDaysGiven int
+	PolicyMet       bool
 	Reason          string
 	SettledAt       time.Time
 }
@@ -56,6 +60,14 @@ func scanDepositSettlement(row pgx.Row) (*domain.DepositSettlement, error) {
 func (r *DepositSettlementRepo) SettleDepositAtomic(ctx context.Context, p SettleDepositParams) (*domain.DepositSettlement, error) {
 	if p.RefundedPaise < 0 || p.DeductionsPaise < 0 {
 		return nil, errors.New("refunded paise and deductions must be non-negative")
+	}
+	normRefundMode := strings.ToLower(strings.TrimSpace(p.RefundMode))
+	if p.RefundedPaise > 0 {
+		switch normRefundMode {
+		case "cash", "bank", "upi", "payout":
+		default:
+			return nil, fmt.Errorf("invalid deposit refund mode %q (expected cash, bank, upi, or payout)", p.RefundMode)
+		}
 	}
 	if p.SettledAt.IsZero() {
 		p.SettledAt = time.Now().UTC()
@@ -168,6 +180,7 @@ func (r *DepositSettlementRepo) SettleDepositAtomic(ctx context.Context, p Settl
 			OriginalDepositPaise: dueOriginalAmount,
 			RefundedPaise:        p.RefundedPaise,
 			DeductionsPaise:      p.DeductionsPaise,
+			RefundMode:           normRefundMode,
 			OccurredAt:           p.SettledAt,
 		}
 		rawPayload, err := json.Marshal(mirrorPayload)
@@ -184,6 +197,26 @@ func (r *DepositSettlementRepo) SettleDepositAtomic(ctx context.Context, p Settl
 		)
 		if err != nil {
 			return fmt.Errorf("enqueue outbox event: %w", err)
+		}
+
+		// 8. Atomic in-transaction EvtDepositSettled domain event emission (F-P1-13)
+		eventPayload, err := json.Marshal(domain.DepositSettledPayload{
+			DepositDueID:    p.DepositDueID.String(),
+			OriginalPaise:   dueOriginalAmount,
+			RefundedPaise:   p.RefundedPaise,
+			NoticeDaysGiven: p.NoticeDaysGiven,
+			PolicyMet:       p.PolicyMet,
+			Reason:          p.Reason,
+		})
+		if err != nil {
+			return fmt.Errorf("marshal deposit settled event payload: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO events (tenant_id, property_id, event_type, due_id, occurred_at, payload)
+			VALUES ($1, $2, $3, $4, $5, $6)`,
+			p.TenantID, p.PropertyID, domain.EvtDepositSettled, p.DepositDueID, p.SettledAt, eventPayload,
+		); err != nil {
+			return fmt.Errorf("insert deposit settled event: %w", err)
 		}
 
 		out = settlement

@@ -618,7 +618,7 @@ func (h *Handlers) ReopenFinanceTieOut(c *gin.Context) {
 		return
 	}
 
-	actor := fmt.Sprintf("owner:%s: %s", uid, req.Reason)
+	actor := fmt.Sprintf("owner:%s", uid)
 	t, err := h.Finance.ReopenTieOut(c.Request.Context(), pid, req.Period, actor, req.Reason)
 	if err != nil {
 		respondErr(c, financeClientErr(err))
