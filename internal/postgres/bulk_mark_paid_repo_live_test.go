@@ -232,10 +232,13 @@ func TestBulkMarkPaidRepo_LifecyclePaymentBatchRefAndCleanup_LivePG(t *testing.T
 				t.Fatalf("seed superseded intent %d: %v", i, err)
 			}
 			if _, err := pool.Exec(ctx, `
-				INSERT INTO public.payment_intent_quarantine (payment_intent_id, property_id, provider_order_id, due_ids, status, created_at)
-				VALUES ($1, $2, $3, ARRAY[$4::uuid], 'pending', $5)
+				INSERT INTO public.payment_intent_quarantine (
+					payment_intent_id, due_id, property_id, provider_order_id, amount_paise,
+					original_status, quarantine_reason, due_ids, status, created_at
+				)
+				VALUES ($1, $2, $3, $4, 1500000, 'created', 'test_c8_tied_quarantine', ARRAY[$2::uuid], 'pending', $5)
 				ON CONFLICT DO NOTHING
-			`, piID, propC, orderID, dueC, tiedTS); err != nil {
+			`, piID, dueC, propC, orderID, tiedTS); err != nil {
 				t.Fatalf("seed quarantine %d: %v", i, err)
 			}
 		}
