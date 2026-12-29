@@ -83,6 +83,18 @@ const (
 	IntentNeedsReview     PaymentIntentStatus = "needs_review"
 )
 
+// IsBlockingManualSettlement reports whether a payment intent in this status
+// represents an active, uncertain, or already-paid gateway lifecycle that must
+// fence manual cash settlement (ADR-038).
+func (s PaymentIntentStatus) IsBlockingManualSettlement() bool {
+	switch s {
+	case IntentInitiating, IntentCreated, IntentDispatchUnknown, IntentNeedsReview, IntentPaid:
+		return true
+	default:
+		return false
+	}
+}
+
 type PaymentIntentDue struct {
 	ID              uuid.UUID           `json:"id"`
 	PaymentIntentID uuid.UUID           `json:"payment_intent_id"`

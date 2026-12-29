@@ -218,7 +218,18 @@ func (r *OTPRepo) IncrementAttempts(ctx context.Context, id uuid.UUID) error {
 }
 
 func (r *OTPRepo) MarkUsed(ctx context.Context, id uuid.UUID) error {
-	tag, err := r.pool.Exec(ctx, `UPDATE otp_requests SET used=TRUE WHERE id=$1 AND used=FALSE`, id)
+	const q = `UPDATE otp_requests SET used=TRUE WHERE id=$1 AND used=FALSE`
+	if tx, ok := TxFromContext(ctx); ok {
+		tag, err := tx.Exec(ctx, q, id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrOTPAlreadyUsed
+		}
+		return nil
+	}
+	tag, err := r.pool.Exec(ctx, q, id)
 	if err != nil {
 		return err
 	}

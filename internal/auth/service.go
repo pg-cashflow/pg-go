@@ -20,11 +20,12 @@ import (
 )
 
 const (
-	OTPTTL            = 5 * time.Minute
-	OTPRateWindow     = 10 * time.Minute
-	OTPMaxPerWindow   = 3
-	OTPMaxAttempts    = 5
-	OTPCooldownWindow = 30 * time.Second
+	OTPTTL              = 5 * time.Minute
+	OTPRateWindow       = 10 * time.Minute
+	OTPMaxPerWindow     = 3
+	OTPMaxAttempts      = 5
+	OTPCooldownWindow   = 30 * time.Second
+	PurposeBulkMarkPaid = "bulk_mark_paid"
 )
 
 var (
@@ -330,8 +331,11 @@ func (s *Service) RequestStepUpOTPWithChannel(ctx context.Context, phone, purpos
 
 	if channel == "email" {
 		subject := fmt.Sprintf("Your PG Cashflow %s code", strings.ReplaceAll(purpose, "_", " "))
-		if purpose == "payout_approval" {
+		switch purpose {
+		case "payout_approval":
 			subject = "Your PG Cashflow Payout Approval Code"
+		case PurposeBulkMarkPaid:
+			subject = "Your PG Cashflow Bulk Mark-Paid Verification Code"
 		}
 		body := fmt.Sprintf(
 			"<h2>Verification Code</h2>"+
@@ -350,6 +354,8 @@ func (s *Service) RequestStepUpOTPWithChannel(ctx context.Context, phone, purpos
 	switch purpose {
 	case "payout_approval":
 		msg = fmt.Sprintf("Your payout approval code is %s. Valid for %d minutes.", code, int(OTPTTL.Minutes()))
+	case PurposeBulkMarkPaid:
+		msg = fmt.Sprintf("Your bulk mark-paid verification code is %s. Valid for %d minutes.", code, int(OTPTTL.Minutes()))
 	default:
 		msg = fmt.Sprintf("Your login OTP is %s. Valid for %d minutes.", code, int(OTPTTL.Minutes()))
 	}
