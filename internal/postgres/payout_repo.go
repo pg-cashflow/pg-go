@@ -669,7 +669,7 @@ func (r *PayoutRepo) ListPayoutItemsByBatch(ctx context.Context, batchID uuid.UU
 
 const batchCols = `id, property_id, batch_number, format_type, status,
 	total_amount_paise, item_count, created_by, approved_by, approved_at,
-	file_checksum, notes, dispatch_fence_generation, dispatch_attempt_opened_at,
+	file_checksum, notes, cf_batch_transfer_id, dispatch_fence_generation, dispatch_attempt_opened_at,
 	dispatch_attempt_count, dispatch_reconciliation_attempts, dispatch_last_reconciled_at,
 	dispatch_review_required_at, created_at, updated_at`
 
@@ -678,7 +678,7 @@ func scanBatch(row pgx.Row) (*domain.PayoutBatch, error) {
 	err := row.Scan(
 		&b.ID, &b.PropertyID, &b.BatchNumber, &b.FormatType, &b.Status,
 		&b.TotalAmountPaise, &b.ItemCount, &b.CreatedBy, &b.ApprovedBy, &b.ApprovedAt,
-		&b.FileChecksum, &b.Notes, &b.DispatchFenceGeneration, &b.DispatchAttemptOpenedAt,
+		&b.FileChecksum, &b.Notes, &b.CFBatchTransferID, &b.DispatchFenceGeneration, &b.DispatchAttemptOpenedAt,
 		&b.DispatchAttemptCount, &b.DispatchReconciliationAttempts, &b.DispatchLastReconciledAt,
 		&b.DispatchReviewRequiredAt, &b.CreatedAt, &b.UpdatedAt,
 	)
@@ -1475,30 +1475,73 @@ func checkDispatchLeasePrecondition(lease *PayoutDispatchLease) error {
 
 // RecordBatchCFTransferIDFenced persists Cashfree's cf_batch_transfer_id on payout_batches
 // only if the worker's dispatch lease and monotonic fencing generation remain valid (F-P2-13).
+// It is idempotent when the same non-empty ID is recorded again, rejects empty/whitespace IDs,
+// and rejects conflicting overwrites while distinguishing missing batches, stale fences, and conflicts.
 func (r *PayoutRepo) RecordBatchCFTransferIDFenced(ctx context.Context, lease *PayoutDispatchLease, cfBatchTransferID string) error {
 	if err := checkDispatchLeasePrecondition(lease); err != nil {
 		return err
 	}
+	trimmed := strings.TrimSpace(cfBatchTransferID)
+	if trimmed == "" {
+		return domain.ErrInvalidCFBatchTransferID
+	}
 	return withinConfiguredTx(ctx, r.pool, r.txRole, "payout_repo", func(tx pgx.Tx) error {
-		if err := r.verifyDispatchFenceTx(ctx, tx, lease); err != nil {
-			return err
+		if err := lease.Ctx.Err(); err != nil {
+			return fmt.Errorf("%w: %v", domain.ErrStaleDispatchLease, err)
 		}
+		manager := NewResourceLeaseManager(r.pool)
+		valid, err := manager.ValidateLeaseTx(ctx, tx, lease.Lease)
+		if err != nil {
+			return fmt.Errorf("validate dispatch lease: %w", err)
+		}
+		if !valid {
+			return domain.ErrStaleDispatchLease
+		}
+
 		tag, err := tx.Exec(ctx, `
 			UPDATE payout_batches
-			SET cf_batch_transfer_id = $2,
+			SET cf_batch_transfer_id = COALESCE(NULLIF(cf_batch_transfer_id, ''), $2),
 			    updated_at = NOW()
 			WHERE id = $1
 			  AND dispatch_fence_generation = $3
-			  AND dispatch_lease_token = $4`,
-			lease.BatchID, cfBatchTransferID, lease.Generation, lease.Lease.LeaseToken,
+			  AND dispatch_lease_token = $4
+			  AND (
+			      cf_batch_transfer_id IS NULL
+			      OR cf_batch_transfer_id = ''
+			      OR cf_batch_transfer_id = $2
+			  )`,
+			lease.BatchID, trimmed, lease.Generation, lease.Lease.LeaseToken,
 		)
 		if err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 0 {
+		if tag.RowsAffected() == 1 {
+			return nil
+		}
+
+		var existingCFID *string
+		var gen int64
+		var leaseToken *uuid.UUID
+		err = tx.QueryRow(ctx, `
+			SELECT cf_batch_transfer_id, dispatch_fence_generation, dispatch_lease_token
+			FROM payout_batches
+			WHERE id = $1
+			FOR UPDATE`,
+			lease.BatchID,
+		).Scan(&existingCFID, &gen, &leaseToken)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("payout batch %s: %w", lease.BatchID, pgx.ErrNoRows)
+			}
+			return err
+		}
+		if gen != lease.Generation || leaseToken == nil || *leaseToken != lease.Lease.LeaseToken {
 			return domain.ErrStaleDispatchLease
 		}
-		return nil
+		if existingCFID != nil && *existingCFID != "" && *existingCFID != trimmed {
+			return fmt.Errorf("%w: existing=%q incoming=%q", domain.ErrCFBatchTransferIDConflict, *existingCFID, trimmed)
+		}
+		return domain.ErrStaleDispatchLease
 	})
 }
 

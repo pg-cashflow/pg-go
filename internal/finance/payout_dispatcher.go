@@ -458,12 +458,8 @@ func (d *PayoutDispatcher) DispatchBatch(ctx context.Context, batchID uuid.UUID)
 	}
 
 	if resp != nil && strings.TrimSpace(resp.CFBatchTransferID) != "" {
-		if recorder, ok := d.repo.(interface {
-			RecordBatchCFTransferIDFenced(ctx context.Context, lease *postgres.PayoutDispatchLease, cfBatchTransferID string) error
-		}); ok {
-			if recErr := recorder.RecordBatchCFTransferIDFenced(leaseCtx, lease, strings.TrimSpace(resp.CFBatchTransferID)); recErr != nil {
-				return fmt.Errorf("payout dispatcher: persist cf_batch_transfer_id %s: %w", resp.CFBatchTransferID, recErr)
-			}
+		if recErr := d.repo.RecordBatchCFTransferIDFenced(leaseCtx, lease, strings.TrimSpace(resp.CFBatchTransferID)); recErr != nil {
+			return fmt.Errorf("payout dispatcher: persist cf_batch_transfer_id %s: %w", resp.CFBatchTransferID, recErr)
 		}
 	}
 
@@ -663,6 +659,19 @@ func (d *PayoutDispatcher) reconcileBatchStatusFenced(
 		return errors.New("payout batch reconcile: nil Cashfree batch status response")
 	}
 	if lease != nil && d.repo != nil {
+		if cfID := strings.TrimSpace(statusResp.CFBatchTransferID); cfID != "" {
+			if err := d.repo.RecordBatchCFTransferIDFenced(ctx, lease, cfID); err != nil {
+				if errors.Is(err, domain.ErrCFBatchTransferIDConflict) {
+					if recErr := d.recordBatchIncident(ctx, lease, batch.ID, "CF_BATCH_TRANSFER_ID_CONFLICT", err.Error()); recErr != nil {
+						return fmt.Errorf("payout batch reconcile: persist cf_batch_transfer_id conflict incident: %w (conflict: %v)", recErr, err)
+					}
+					if _, failErr := d.repo.RecordBatchDispatchReconciliationFailureFenced(ctx, lease, err.Error()); failErr != nil {
+						return fmt.Errorf("payout batch reconcile: record conflict reconciliation failure: %w (conflict: %v)", failErr, err)
+					}
+				}
+				return fmt.Errorf("payout batch reconcile: persist cf_batch_transfer_id %s: %w", cfID, err)
+			}
+		}
 		if err := d.repo.MarkBatchDispatchReconciliationSuccessFenced(ctx, lease); err != nil {
 			return fmt.Errorf("payout batch reconcile: mark provider status lookup successful: %w", err)
 		}

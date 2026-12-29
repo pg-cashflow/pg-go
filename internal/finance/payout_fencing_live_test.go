@@ -203,6 +203,9 @@ func TestLivePayoutFencing_And_500ItemCap(t *testing.T) {
 		if err := repoA.RecordBatchIncidentFenced(ctx, leaseA, "UNKNOWN_TRANSFER_ID", "stale"); !errors.Is(err, domain.ErrStaleDispatchLease) {
 			t.Fatalf("expected ErrStaleDispatchLease from stale RecordBatchIncidentFenced, got %v", err)
 		}
+		if err := repoA.RecordBatchCFTransferIDFenced(ctx, leaseA, "cf_batch_stale"); !errors.Is(err, domain.ErrStaleDispatchLease) {
+			t.Fatalf("expected ErrStaleDispatchLease from stale RecordBatchCFTransferIDFenced, got %v", err)
+		}
 		if err := repoA.RecordItemIncidentFenced(ctx, leaseA, item.ID, "TRANSFER_ID_MISMATCH", "exp", "got", "stale"); !errors.Is(err, domain.ErrStaleDispatchLease) {
 			t.Fatalf("expected ErrStaleDispatchLease from stale RecordItemIncidentFenced, got %v", err)
 		}
@@ -277,6 +280,9 @@ func TestLivePayoutFencing_And_500ItemCap(t *testing.T) {
 		}
 		if finalBatch.DispatchFenceGeneration < 3 {
 			t.Fatalf("expected dispatch_fence_generation >= 3, got %d", finalBatch.DispatchFenceGeneration)
+		}
+		if finalBatch.CFBatchTransferID == nil || *finalBatch.CFBatchTransferID != "cf_batch_recovered" {
+			t.Fatalf("expected recovered CFBatchTransferID=%q, got %v", "cf_batch_recovered", finalBatch.CFBatchTransferID)
 		}
 		leaseA.Unlock()
 	})

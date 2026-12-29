@@ -71,6 +71,9 @@ func TestFencedMutations_RejectNilOrCancelledLease(t *testing.T) {
 			if err := repo.RecordItemIncidentFenced(context.Background(), tc.lease, itemID, "TRANSFER_ID_MISMATCH", "exp", "got", "details"); !errors.Is(err, domain.ErrStaleDispatchLease) {
 				t.Fatalf("RecordItemIncidentFenced: expected ErrStaleDispatchLease, got %v", err)
 			}
+			if err := repo.RecordBatchCFTransferIDFenced(context.Background(), tc.lease, "cf_batch_123"); !errors.Is(err, domain.ErrStaleDispatchLease) {
+				t.Fatalf("RecordBatchCFTransferIDFenced: expected ErrStaleDispatchLease, got %v", err)
+			}
 		})
 	}
 }

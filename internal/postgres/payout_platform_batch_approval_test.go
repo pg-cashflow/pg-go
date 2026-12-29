@@ -205,15 +205,16 @@ func (tx *fakeBatchApprovalTx) QueryRow(_ context.Context, sql string, args ...a
 				*dest[14].(*time.Time) = b.UpdatedAt
 				return nil
 			}
-			// UPDATE payout_batches ... RETURNING batchCols (20 columns)
-			*dest[12].(*int64) = b.DispatchFenceGeneration
-			*dest[13].(**time.Time) = b.DispatchAttemptOpenedAt
-			*dest[14].(*int) = b.DispatchAttemptCount
-			*dest[15].(*int16) = b.DispatchReconciliationAttempts
-			*dest[16].(**time.Time) = b.DispatchLastReconciledAt
-			*dest[17].(**time.Time) = b.DispatchReviewRequiredAt
-			*dest[18].(*time.Time) = b.CreatedAt
-			*dest[19].(*time.Time) = b.UpdatedAt
+			// UPDATE payout_batches ... RETURNING batchCols (21 columns)
+			*dest[12].(**string) = b.CFBatchTransferID
+			*dest[13].(*int64) = b.DispatchFenceGeneration
+			*dest[14].(**time.Time) = b.DispatchAttemptOpenedAt
+			*dest[15].(*int) = b.DispatchAttemptCount
+			*dest[16].(*int16) = b.DispatchReconciliationAttempts
+			*dest[17].(**time.Time) = b.DispatchLastReconciledAt
+			*dest[18].(**time.Time) = b.DispatchReviewRequiredAt
+			*dest[19].(*time.Time) = b.CreatedAt
+			*dest[20].(*time.Time) = b.UpdatedAt
 			return nil
 		}}
 	}

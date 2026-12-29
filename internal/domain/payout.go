@@ -188,6 +188,10 @@ var (
 	ErrBatchItemLimitExceeded = errors.New("payout batch exceeds maximum allowed item count")
 	// ErrStaleDispatchLease is returned when a worker attempts a mutation with an expired or superseded lease/generation.
 	ErrStaleDispatchLease = errors.New("payout dispatch lease is stale or lost")
+	// ErrInvalidCFBatchTransferID is returned when an empty or whitespace-only cf_batch_transfer_id is supplied.
+	ErrInvalidCFBatchTransferID = errors.New("payout dispatch: cf_batch_transfer_id must be non-empty")
+	// ErrCFBatchTransferIDConflict is returned when a batch already has a different cf_batch_transfer_id recorded.
+	ErrCFBatchTransferIDConflict = errors.New("payout dispatch: conflicting cf_batch_transfer_id already recorded")
 	// ErrBatchDispatchAttemptAlreadyOpened prevents a second POST while a prior dispatch may have reached the provider.
 	ErrBatchDispatchAttemptAlreadyOpened = errors.New("payout batch dispatch attempt is already open")
 	// ErrBatchDispatchManualReview prevents automatic work after bounded reconciliation is exhausted.

@@ -318,8 +318,8 @@ func TestPayoutRepo_ConstructorCompatibility(t *testing.T) {
 func newMockBatchRow(batchID, propID uuid.UUID, status domain.PayoutBatchStatus, approverID *uuid.UUID, approvedAt *time.Time, now time.Time) *mockPayoutRow {
 	return &mockPayoutRow{
 		scanFn: func(dest ...any) error {
-			if len(dest) != 20 {
-				return fmt.Errorf("expected 20 scan destinations, got %d", len(dest))
+			if len(dest) != 21 {
+				return fmt.Errorf("expected 21 scan destinations, got %d", len(dest))
 			}
 			*dest[0].(*uuid.UUID) = batchID
 			*dest[1].(*uuid.UUID) = propID
@@ -333,14 +333,15 @@ func newMockBatchRow(batchID, propID uuid.UUID, status domain.PayoutBatchStatus,
 			*dest[9].(**time.Time) = approvedAt
 			*dest[10].(**string) = nil
 			*dest[11].(**string) = nil
-			*dest[12].(*int64) = 0
-			*dest[13].(**time.Time) = nil
-			*dest[14].(*int) = 0
-			*dest[15].(*int16) = 0
-			*dest[16].(**time.Time) = nil
+			*dest[12].(**string) = nil
+			*dest[13].(*int64) = 0
+			*dest[14].(**time.Time) = nil
+			*dest[15].(*int) = 0
+			*dest[16].(*int16) = 0
 			*dest[17].(**time.Time) = nil
-			*dest[18].(*time.Time) = now
+			*dest[18].(**time.Time) = nil
 			*dest[19].(*time.Time) = now
+			*dest[20].(*time.Time) = now
 			return nil
 		},
 	}
