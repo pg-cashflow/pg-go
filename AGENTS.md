@@ -8,7 +8,7 @@ Note: `pg-go/web/` is the embedded Go-served UI; keep edits minimal and aligned 
 
 ## Sixth Sense Workflow (Project-Local)
 
-Project-local engineering skills live in `.agents/skills/` (adapted from `dariovr1/sixth-sense`, MIT; see `.sixth-sense/NOTICE.md`). Persistent workflow state lives in `.sixth-sense/`:
+Project-local engineering skills live in `.agents/skills/` (adapted from `dariovr1/sixth-sense`, MIT; see `.sixth-sense/NOTICE.md`). Sixth Sense execution state lives in `.sixth-sense/`; 10x-Team phase/role state lives separately in `.10x/`:
 
 - **Bootstrap & routing:** Read `.agents/skills/using-sixth-sense/SKILL.md` for the signal table (diagnose → feasibility → TDD → roundtable/spec → verification & review).
 - **Model preferences:** `.sixth-sense/model-preferences.md` (`opus-review: true`, `opus-routing: true`; Opus reserved for second opinions, novel design, and round-5 escalation).
@@ -24,3 +24,17 @@ Project-local engineering skills live in `.agents/skills/` (adapted from `dariov
   - `pg-go` Go backend & PostgreSQL migrations → `test-driven-development/references/go.md`
   - `pg-go/web/` → frozen vanilla HTML/CSS/JS local-dev shell (`embedded-web.md` + `.ux-profile.md`); no React/TS/Vite assumptions
   - `pg-react/` → separate sibling repo (React 19, TypeScript, Vite, TanStack Router, Vitest); apply `react.md` only when explicitly editing `pg-react/`
+
+## 10x-Team / Sixth Sense Routing
+
+`10x-Team` and `Sixth Sense` are complementary workflows with separate state ownership. Route by task intent and risk; do not run both orchestrators independently.
+
+- **Route directly to Sixth Sense** for reproducible bugs, small and well-defined changes (normally no more than three independent tasks and two files per task), implementation-level refactors with bounded scope, test work, and read-only code review. Start at `.agents/skills/using-sixth-sense/SKILL.md` and follow its existing signal table and mandatory gates.
+- **Start with 10x-Team** for new product features, product strategy or scope decisions, system/component architecture, data-model or migration decisions with architectural impact, cross-domain changes, and multi-phase initiatives. Load `.agents/skills/10x-team/SKILL.md`; load only the specialist references needed.
+- **Execution handoff:** 10x-Team owns Phase 0–3 (discovery/brainstorming, strategy, design, planning) and Phase 6 (delivery/operations coordination). Approved Phase 4 implementation and Phase 5 verification delegate to Sixth Sense. Sixth Sense remains authoritative for TDD, diagnosis, bounded parallel execution, read-only code review, and evidence-based verification. Neither workflow may bypass the other's mandatory gates.
+- **Escalate upward:** If a Sixth Sense task reveals a product, cross-domain, data-model, or architectural decision, stop the affected implementation slice and hand the finding to 10x-Team. Resume only after the relevant decision and approval are recorded.
+- **State ownership:** `.10x/` owns 10x role decisions, phase status, handoffs, approved specs, and review summaries. `.sixth-sense/` retains all existing execution state, issue/triage records, worktree claims, TDD progress, verification evidence, and learnings. Do not consolidate or duplicate these state stores.
+- **ADR authority:** `docs/adr/` is the sole canonical ADR repository. New ADRs continue from the next available number after inspecting the actual branch. `.10x/adrs/_index.md` is a pointer index only; never store a second ADR body or create a second numbering series there.
+- **Discovery truthfulness:** Reverse-engineered findings in `.10x/decisions/` remain tagged `[DISCOVERED]` until the user confirms or corrects them. Do not present a discovered fact as an approved decision.
+- **Commit and release boundary:** State commits are local and narrowly scoped. Stage explicit paths only; never use `git add -A` for state checkpoints. Never push, deploy, change production configuration, merge to `dev`/`main`, or lift production **HOLD** without separate authorization. Discovery does not authorize application-code, schema, or deployment changes.
+- **Repository boundaries:** `pg-go/web/` remains the frozen embedded shell. `pg-react/` remains a separate sibling repository and is out of scope unless explicitly authorized.

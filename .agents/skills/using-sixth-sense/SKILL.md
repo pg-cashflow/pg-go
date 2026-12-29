@@ -1,6 +1,6 @@
 ---
 name: using-sixth-sense
-description: Framework bootstrap for Sixth Sense in pg-go — platform detection, subagent-stop guard, signal routing table, project boundaries, and skill discovery order.
+description: Framework bootstrap for Sixth Sense in pg-go — task routing, platform detection, subagent-stop guard, signal table, project boundaries, and skill discovery order.
 ---
 
 # Using Sixth Sense (PG Cashflow / pg-go Edition)
@@ -15,6 +15,19 @@ If you were dispatched as a subagent (your first message is a bounded task assig
 - Execute the assigned task directly.
 - Do **not** spawn nested subagents or invoke nested `invoke_subagent` calls unless explicitly instructed.
 
+
+## Upstream Task Routing
+
+Apply the repository policy in `AGENTS.md` before selecting a Sixth Sense workflow:
+
+- **Go directly through Sixth Sense** for reproducible bugs, small bounded changes, implementation-level refactors, test-only work, and read-only code review.
+- **Route to 10x-Team first** for new product features, strategy or scope decisions, architecture changes, data-model/migration decisions with architectural impact, cross-domain work, and multi-phase initiatives. Read `.agents/skills/10x-team/SKILL.md` and only the specialist references it requests.
+- When 10x-Team has completed discovery, obtained design approval, recorded required ADRs in canonical `docs/adr/`, and completed planning, it delegates implementation (Phase 4) and verification (Phase 5) back to Sixth Sense. This skill remains the execution contract for TDD, diagnosis, parallel TDD, read-only review, and verification.
+- If work routed directly here uncovers a product, architecture, cross-domain, or data-model decision, stop the affected slice and escalate to 10x-Team. Do not silently make that decision in implementation.
+- Do not create or maintain `.10x/` role state from a Sixth Sense execution task. Record execution progress in the existing `.sixth-sense/` locations and hand the outcome back to the 10x-Team coordinator when applicable.
+
+This routing clause does not relax any Sixth Sense gate or authorize push, deployment, production configuration changes, or lifting production **HOLD**.
+
 ## Signal Routing Table
 
 Before writing code, check which signal fired, in order (earlier wins):
@@ -22,13 +35,13 @@ Before writing code, check which signal fired, in order (earlier wins):
 1. **Something is broken or behaves unexpectedly** → `diagnosing-bugs` (with `backend-engineering-discipline/references/debugging-discipline.md`; load `production-resilience.md` when a dependency, retry, timeout, queue, resource limit, readiness, or recovery path is involved; load `refactoring-and-legacy.md` when behavior is poorly characterized or no correct regression seam exists).
 2. **Feasibility question, no build intended yet** → investigate directly and report a recommendation (no roundtable, no spec); consult `backend-engineering-discipline/references/boring-by-default.md` when evaluating new tech, `performance-and-scaling.md` for capacity claims, and `stress-testing.md` for a plan with meaningful load, money, automation, user, or account risk.
 3. **Small, well-defined request** (≤3 independent tasks, ≤2 files each) → `crossroad-stack` + `backend-engineering-discipline` (load relevant references only: e.g. `think-before-coding`, `auth-and-authorization`, `security-discipline`, `query-discipline`, `migration-safety`, `idempotency-and-side-effects`, `error-handling-as-design`, `production-resilience`, `refactoring-and-legacy`) + `test-driven-development`.
-4. **Large or ambiguous request** → `roundtable` → `specifying-and-implementing` (incorporating relevant `backend-engineering-discipline` gates) → `test-driven-development`. Use `stress-testing.md` for materially risky plans and `dylan-dog` Premortem before implementation.
+4. **Large or ambiguous request that is not a product/architecture initiative** → `roundtable` → `specifying-and-implementing` (incorporating relevant `backend-engineering-discipline` gates) → `test-driven-development`. New features, strategy/architecture decisions, cross-domain work, and multi-phase initiatives route to 10x-Team first under `AGENTS.md`; approved implementation and verification still return here. Use `stress-testing.md` for materially risky plans and `dylan-dog` Premortem before implementation.
 5. **Several independent, accepted slices** → `triage` → `parallel-tdd` only when acceptance criteria, dependencies, file ownership, and test isolation are explicit. Otherwise execute serially. `to-issues` records verified follow-up work; it does not authorize implementation.
 6. **Work looks done, about to commit/merge** → `verification-before-completion` → `requesting-code-review` (Dylan Dog Hunting: triage → hunter, with the configured read-only Opus second opinion). The default review is lean; the optional six-lens scan is only for substantial or high-risk diffs. Review never auto-applies fixes; handle any approved remediation as a separate TDD step.
 
 ## Project Artifacts
 
-All persistent workflow state lives under `.sixth-sense/` at the repo root:
+Sixth Sense execution state lives under `.sixth-sense/` at the repo root. 10x-Team strategy, phase decisions, handoffs, and review summaries live separately under `.10x/`; do not mirror either state store:
 
 - `.sixth-sense/model-preferences.md` — model/effort routing (`opus-review: true`, `opus-routing: true`)
 - `.sixth-sense/CONTEXT.md` — living domain vocabulary, invariants, and minimal ADR pointers
