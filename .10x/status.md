@@ -1,10 +1,10 @@
 # 10x-Team Project Status — pg-go
 
 **As of:** 2026-12-30
-**Phase:** Phase 4–5 Complete (Slices T1–T7 Done) — Paused at Final Release Gate (`bulk-mark-paid`)
+**Phase:** Phase 4–5 Complete (Slices T1–T7 Done) — Post-Merge Remediation on `fix/post-merge-remediation`
 **Active Feature:** `bulk-mark-paid` ([spec](specs/2026-12-29-bulk-mark-paid-design.md) · [ADR-038](../docs/adr/038-bulk-mark-paid-atomic-batch.md) · [review](reviews/2026-12-30-bulk-mark-paid-qa-security-review.md))
 **Release status:** HOLD
-**Execution status:** Phase 4 Slices **T1** (`2395661`), **T2** (`4c7e08c`, `933db47`), **T3** (`6e25436`, `c641600`, `6e85682`, `f636b12`), **T4** (`651b724`, `af91fdc`, `9ad4631`), **T5** (`443edd2`), **T6** (`0113eb2`, `f8c99ac`, `4920488`, `ad7a401`), **T7** (`650c0fd`), and merged PRs #3–#6 (`1788480`) are on `div_dev`. Local PG 17.4 (`REQUIRE_DB=1`) verification closed **`SS-0001`**, **`SS-0006`**, and **`SS-0007`** (moved to `.sixth-sense/issues/_done/`); 4 RLS-scoping test fixes applied locally (uncommitted) in `idor_rls_live_test.go`, `idor_rls_pool_live_test.go`, `e2e_money_lifecycle_test.go`, and `e2e_feature_journey_test.go`. Open HITL/CI items: **`SS-0002`**, **`SS-0003`** (PR #5 merged; pending `actionlint` & live CI run URL), **`SS-0004`**, **`SS-0005`**, and CI `govulncheck`. **No push, no deployment, Production remains HOLD.**
+**Execution status:** Phase 4 Slices **T1** (`2395661`), **T2** (`4c7e08c`, `933db47`), **T3** (`6e25436`, `c641600`, `6e85682`, `f636b12`), **T4** (`651b724`, `af91fdc`, `9ad4631`), **T5** (`443edd2`), **T6** (`0113eb2`, `f8c99ac`, `4920488`, `ad7a401`), and **T7** (full production `api.NewRouter` test, Step-Up phone-masking check, `LedgerOutboxWorker.dispatch` `uuid.Nil` parent-scope clearing hardening, `go vet`, `gosec`, `gitleaks`, Dylan Dog read-only adversarial review, Phase 5–6 closeout report) complete locally on `div_dev`. **No push, no deployment, Production remains HOLD.**
 
 ## Scope completed
 
@@ -42,11 +42,10 @@
   - Commit 4: `state(discovery): accept verified repository baseline` (`.10x/` only)
 - All commits are local-only on `div_dev`; no push or deployment has occurred.
 
-## Known documentation discrepancy (open maintenance item)
+## Documentation maintenance (resolved)
 
-- Severity: Documentation inconsistency; Status: Open, remediation deferred; Canonical source: `docs/adr/README.md`.
-- The current ADR-004 body says it is superseded by ADR-005. The ADR-005 body says it supersedes ADR-004 where they conflict.
-- `docs/adr/README.md` still lists ADR-004 as Accepted, and its Former ID table reuses `ADR-005` for an older owner-payment-proof/OCR item. This is recorded in the six KYC domain baselines and `.10x/adrs/_index.md`. `docs/adr/` is intentionally untouched.
+- Severity: Documentation inconsistency; Status: **Resolved** on `fix/post-merge-remediation` (`2196dd7`); Canonical source: `docs/adr/README.md`.
+- `docs/adr/README.md` now lists `ADR-004` as `Superseded by ADR-005`, adds the `ADR-004` row under Superseded ADRs, and notes the historical `ADR-005` former-ID reuse (`superseded/2026-09-25-owner-payment-screenshot-proof.md`). Existing ADR-004/005 bodies remain untouched.
 
 ## Open operational unknowns (`[UNKNOWN]`)
 
