@@ -209,6 +209,12 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", migFile, err)
 		}
+		if migFile == "198_validate_payments_bulk_batch_fk.sql" {
+			// Extend the test-only copy's migration transaction AFTER VALIDATE CONSTRAINT acquires
+			// ShareUpdateExclusiveLock so writer transactions deterministically complete both pre-write
+			// and post-write pg_locks checks without modifying production migration SQL.
+			data = append(data, []byte("\nSELECT pg_sleep(0.3);\n")...)
+		}
 		if err := os.WriteFile(filepath.Join(stepDir, migFile), data, 0o600); err != nil {
 			t.Fatalf("write %s: %v", migFile, err)
 		}
