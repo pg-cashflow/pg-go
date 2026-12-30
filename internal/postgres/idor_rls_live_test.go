@@ -59,7 +59,7 @@ func TestLiveIDOR_RLSIsolationAndForceRLS(t *testing.T) {
 	tenantB := uuid.New()
 
 	// Seed Property A and Property B + one tenant each under maintenance mode.
-	err = WithinTx(ctx, pool, func(tx pgx.Tx) error {
+	err = WithinMaintTx(ctx, pool, "idor_rls_seed", func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SET LOCAL app.ledger_maintenance = 'on'"); err != nil {
 			return err
 		}
@@ -81,7 +81,7 @@ func TestLiveIDOR_RLSIsolationAndForceRLS(t *testing.T) {
 		t.Fatalf("seed IDOR RLS fixtures: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = WithinTx(context.Background(), pool, func(tx pgx.Tx) error {
+		_ = WithinMaintTx(context.Background(), pool, "idor_rls_cleanup", func(tx pgx.Tx) error {
 			_, _ = tx.Exec(context.Background(), "SET LOCAL app.ledger_maintenance = 'on'")
 			_, _ = tx.Exec(context.Background(), "DELETE FROM tenants WHERE id IN ($1, $2)", tenantA, tenantB)
 			_, _ = tx.Exec(context.Background(), "DELETE FROM properties WHERE id IN ($1, $2)", propA, propB)

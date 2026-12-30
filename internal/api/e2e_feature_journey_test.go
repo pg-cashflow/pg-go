@@ -22,6 +22,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/finance"
 	"github.com/pg-cashflow/pg-go/internal/payment"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 	"github.com/pg-cashflow/pg-go/internal/tenant"
 	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
@@ -309,7 +310,8 @@ func TestE2E_FullFeatureLifecycleJourney(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query due: %v", err)
 	}
-	if err := financeSvc.MirrorPayment(ctx, payObj, dueObj); err != nil {
+	scopedCtx := requestscope.WithPropertyID(ctx, propID)
+	if err := financeSvc.MirrorPayment(scopedCtx, payObj, dueObj); err != nil {
 		t.Fatalf("MirrorPayment failed: %v", err)
 	}
 

@@ -4,14 +4,14 @@ type: bug
 wave: 0
 wave_slot: null
 category: authorization
-status: in_progress
+status: done
 priority: P1
 blocked_by: []
 claimed_by: null
 mode: HITL
 parent: null
 created_at: "2026-12-30T06:58:00Z"
-updated_at: "2026-12-30T08:30:00Z"
+updated_at: "2026-12-30T10:19:00Z"
 ---
 
 # Fix Capability 2PL live test timeout caused by missing requestscope context
@@ -28,12 +28,12 @@ Root cause (baseline test-harness defect, not introduced by T6): the test calls 
 - Triage candidate: `TRIAGE-20261230-001` (direct owner-authorized capture; separate baseline remediation backlog).
 
 ## Acceptance criteria
-- [ ] AC-01: Manager mutation transaction uses `requestscope` populated with `propID`, `managerID`, and role `"manager"`.
-- [ ] AC-02: Owner revocation transaction uses `requestscope` populated with `propID`, `ownerID`, and role `"owner"`.
-- [ ] AC-03: Synchronization channels use bounded `context.WithTimeout` + `select` so neither goroutine can hang indefinitely on unexpected error.
-- [ ] AC-04: Test deterministically observes PostgreSQL lock wait via `pg_stat_activity` + `pg_blocking_pids` and verifies revocation commits only after mutation commits.
+- [x] AC-01: Manager mutation transaction uses `requestscope` populated with `propID`, `managerID`, and role `"manager"`.
+- [x] AC-02: Owner revocation transaction uses `requestscope` populated with `propID`, `ownerID`, and role `"owner"`.
+- [x] AC-03: Synchronization channels use bounded `context.WithTimeout` + `select` so neither goroutine can hang indefinitely on unexpected error.
+- [x] AC-04: Test deterministically observes PostgreSQL lock wait via `pg_stat_activity` + `pg_blocking_pids` and verifies revocation commits only after mutation commits.
 - [x] AC-05: Test passes `-race` on Linux PG 17.12 well under 30 seconds (PR #4 run `52709499648`, job `163127960301`: `0.16s` and `0.16s`, zero race warnings, original 10-minute timeout eliminated).
-- [ ] AC-06: PR #4 is merged into `div_dev` and the merged commit is verified before moving `SS-0001` to `_done/`.
+- [x] AC-06: PR #4 is merged into `div_dev` and the merged commit is verified before moving `SS-0001` to `_done/`.
 
 ## Test plan
 - `AC-01`..`AC-05` → `TestLivePostgres_Capability_2PL_MutationPrecedesRevocation` → `$env:REQUIRE_DB="1"; go test -count=2 -v ./internal/postgres -run TestLivePostgres_Capability_2PL_MutationPrecedesRevocation` (and `-race` in Linux CI).
@@ -49,3 +49,4 @@ Root cause (baseline test-harness defect, not introduced by T6): the test calls 
 - `2026-12-30`: Local fix committed on `fix/capability-2pl-test` (`545ac36`, `+264/-67`, local PG 17.4 `2/2 PASS` in `3.350s`).
 - `2026-12-30`: Authorized push and dedicated PR opened: https://github.com/pg-cashflow/pg-go/pull/4 (`div_dev@ad7a401` ← `fix/capability-2pl-test@545ac36`). Linux PG 17 `-race` CI verification in progress; no merge authorized.
 - `2026-12-30`: **Linux PG 17.12 `-race` evidence accepted** (run `52709499648`, job `163127960301`, `go test -race -v -coverprofile=coverage.out ./... -timeout 10m`): `TestLivePostgres_Capability_2PL_MutationPrecedesRevocation` PASS (`0.16s`), `TestLivePostgres_Capability_2PL_ConcurrentRevocation_BlocksAndDenies` PASS (`0.16s`), zero race-detector warnings, original 10-minute timeout did not reproduce. Aggregate CI still failed due to unrelated baseline/security failures (tracked separately, incl. `SS-0006` and `SS-0007`). Status remains `in_progress` until PR #4 is merged into `div_dev` and the merged commit is verified; then move to `_done/`. Production remains **HOLD**.
+- `2026-12-30`: **Merged & verified locally (`done`):** PR #4 merged into `div_dev` as `9d8eddb`. Verified on clean disposable PostgreSQL 17.4 (`REQUIRE_DB=1`, `-count=2`): `TestLivePostgres_Capability_2PL_MutationPrecedesRevocation` PASS (`0.56s`/`0.64s`), `TestLivePostgres_Capability_2PL_ConcurrentRevocation_BlocksAndDenies` PASS (`0.54s`/`0.48s`). Moved to `_done/`. Production remains **HOLD**.

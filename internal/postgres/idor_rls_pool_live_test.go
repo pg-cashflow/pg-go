@@ -88,7 +88,7 @@ func TestLivePhase5_RLSPoolReuseAndConcurrency(t *testing.T) {
 	tenantAPhone := fmt.Sprintf("+918%08d3", seed)
 	tenantBPhone := fmt.Sprintf("+918%08d4", seed)
 
-	err := WithinTx(ctx, pool, func(tx pgx.Tx) error {
+	err := WithinMaintTx(ctx, pool, "idor_rls_pool_seed", func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SET LOCAL app.ledger_maintenance = 'on'"); err != nil {
 			return err
 		}
@@ -99,11 +99,25 @@ func TestLivePhase5_RLSPoolReuseAndConcurrency(t *testing.T) {
 			propA, propB, "RA"+uuid.NewString()[:6], "RB"+uuid.NewString()[:6], ownerAPhone, ownerBPhone); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO users (id, phone, role, property_id)
-			VALUES ($1,$5,'owner',$3),
-			       ($2,$6,'owner',$4)`,
-			ownerA, ownerB, propA, propB, ownerAPhone, ownerBPhone); err != nil {
+		for _, u := range []struct {
+			id    uuid.UUID
+			phone string
+			prop  uuid.UUID
+		}{
+			{ownerA, ownerAPhone, propA},
+			{ownerB, ownerBPhone, propB},
+		} {
+			if _, err := tx.Exec(ctx, "SELECT set_config('app.current_property_id', $1, true)", u.prop.String()); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `
+				INSERT INTO users (id, phone, role, property_id)
+				VALUES ($1,$2,'owner',$3)`,
+				u.id, u.phone, u.prop); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, "SELECT set_config('app.current_property_id', '', true)"); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `
@@ -140,11 +154,26 @@ func TestLivePhase5_RLSPoolReuseAndConcurrency(t *testing.T) {
 			"DELETE FROM payment_allocations WHERE payment_id IN (SELECT id FROM payments WHERE property_id IN ($1, $2))",
 			"DELETE FROM payments WHERE property_id IN ($1, $2)",
 			"DELETE FROM dues WHERE property_id IN ($1, $2)",
-			"DELETE FROM users WHERE property_id IN ($1, $2)",
+		} {
+			_ = WithinMaintTx(bg, pool, "idor_rls_pool_cleanup", func(tx pgx.Tx) error {
+				_, _ = tx.Exec(bg, "SET LOCAL app.ledger_maintenance = 'on'")
+				_, err := tx.Exec(bg, q, propA, propB)
+				return err
+			})
+		}
+		for _, pid := range []uuid.UUID{propA, propB} {
+			_ = WithinMaintTx(bg, pool, "idor_rls_pool_cleanup_users", func(tx pgx.Tx) error {
+				_, _ = tx.Exec(bg, "SET LOCAL app.ledger_maintenance = 'on'")
+				_, _ = tx.Exec(bg, "SELECT set_config('app.current_property_id', $1, true)", pid.String())
+				_, err := tx.Exec(bg, "DELETE FROM users WHERE property_id = $1", pid)
+				return err
+			})
+		}
+		for _, q := range []string{
 			"DELETE FROM tenants WHERE property_id IN ($1, $2)",
 			"DELETE FROM properties WHERE id IN ($1, $2)",
 		} {
-			_ = WithinTx(bg, pool, func(tx pgx.Tx) error {
+			_ = WithinMaintTx(bg, pool, "idor_rls_pool_cleanup", func(tx pgx.Tx) error {
 				_, _ = tx.Exec(bg, "SET LOCAL app.ledger_maintenance = 'on'")
 				_, err := tx.Exec(bg, q, propA, propB)
 				return err

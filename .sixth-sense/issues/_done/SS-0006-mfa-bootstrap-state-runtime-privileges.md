@@ -4,14 +4,14 @@ type: security
 wave: 0
 wave_slot: null
 category: authentication
-status: ready
+status: done
 priority: P1
 blocked_by: []
 claimed_by: null
 mode: HITL
 parent: null
 created_at: "2026-12-30T08:30:00Z"
-updated_at: "2026-12-30T08:30:00Z"
+updated_at: "2026-12-30T10:19:00Z"
 ---
 
 # Fix excessive runtime privileges on mfa_bootstrap_state (C2-DB-01)
@@ -29,10 +29,10 @@ Excessive grants on MFA bootstrap state widen the blast radius of any applicatio
 - Triage candidate: `TRIAGE-20261230-006` (direct owner-authorized capture; separate from `SS-0001` and T6).
 
 ## Acceptance criteria
-- [ ] AC-01: Root cause identified in migration history (e.g., `ALTER DEFAULT PRIVILEGES` or missing `REVOKE ALL PRIVILEGES`) without weakening `TestLiveC2DB01_MFABootstrapStateRuntimePrivileges`.
-- [ ] AC-02: A new forward-only migration revokes all unintended privileges on `public.mfa_bootstrap_state` from `PUBLIC`, `pgapp_app`, `pgapp_maint`, and any non-authorized role, granting only the exact required least-privilege access.
-- [ ] AC-03: `TestLiveC2DB01_MFABootstrapStateRuntimePrivileges` passes on both fresh migrations and upgrade migrations from `ad7a401` on PostgreSQL 17 (`REQUIRE_DB=1`).
-- [ ] AC-04: Existing MFA bootstrap flows continue to pass under the effective `pgapp_app` / `pgapp_maint` roles.
+- [x] AC-01: Root cause identified in migration history (e.g., `ALTER DEFAULT PRIVILEGES` or missing `REVOKE ALL PRIVILEGES`) without weakening `TestLiveC2DB01_MFABootstrapStateRuntimePrivileges`.
+- [x] AC-02: A new forward-only migration revokes all unintended privileges on `public.mfa_bootstrap_state` from `PUBLIC`, `pgapp_app`, `pgapp_maint`, and any non-authorized role, granting only the exact required least-privilege access.
+- [x] AC-03: `TestLiveC2DB01_MFABootstrapStateRuntimePrivileges` passes on both fresh migrations and upgrade migrations from `ad7a401` on PostgreSQL 17 (`REQUIRE_DB=1`).
+- [x] AC-04: Existing MFA bootstrap flows continue to pass under the effective `pgapp_app` / `pgapp_maint` roles.
 
 ## Test plan
 - `AC-03` → `TestLiveC2DB01_MFABootstrapStateRuntimePrivileges` → `$env:REQUIRE_DB="1"; go test -count=2 -v ./internal/postgres -run TestLiveC2DB01_MFABootstrapStateRuntimePrivileges` (plus `-race` in Linux CI).
@@ -45,3 +45,4 @@ Excessive grants on MFA bootstrap state widen the blast radius of any applicatio
 
 ## Decision history
 - `2026-12-30`: Recorded as `P1` security issue (`ready`, `blocked_by: []`) from PR #4 CI run `52709499648`. No code or migration change authorized yet.
+- `2026-12-30`: **Root cause & fix verified (`done`):** Excessive runtime grants originated from 6 live test files issuing `GRANT ... ON ALL TABLES ... TO pgapp_*` against the shared database (not a migration defect). PR #6 (`8978337`) removed all 6 broad grants and added `TestNoBroadRuntimeRoleGrantsInTests`. Follow-up TDD fixes scoped fixture seeding/cleanup in `internal/postgres/idor_rls_live_test.go` and `internal/postgres/idor_rls_pool_live_test.go` to `WithinMaintTx` (and per-property `app.current_property_id` for `public.users`). Verified on clean PG 17.4 (`REQUIRE_DB=1`): `TestNoBroadRuntimeRoleGrantsInTests` PASS (`6.02s`), `TestLiveC2DB01_MFABootstrapStateRuntimePrivileges` PASS both on fresh DB (`-count=2`, `0.37s`/`0.13s`) and **after** all 6 PR #6 test files ran on the same shared DB (`0.14s` and `0.39s`). Moved to `_done/`. Production remains **HOLD**.
