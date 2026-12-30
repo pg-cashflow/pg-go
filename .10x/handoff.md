@@ -2,15 +2,16 @@
 
 ## Current Handoff
 
-**From:** Phase 4–5 Slice T7 Integration Owner (Verification, Security Scans, Dylan Dog Review & Closeout)
-**To:** Project Owner — Final Feature Sign-Off (Production Remains **HOLD**)
-**Feature:** `bulk-mark-paid`
+**From:** Post-Merge Remediation (`fix/post-merge-remediation` off `div_dev@1788480`)
+**To:** Project Owner — Review Local Fixes & Authorize Next CI/Release Step (Production Remains **HOLD**)
+**Feature:** `bulk-mark-paid` + `t6-integration-blockers` reconciliation
 **Canonical ADR:** `docs/adr/038-bulk-mark-paid-atomic-batch.md` (**Accepted**, `65a54dd`)
 **Review Report:** `.10x/reviews/2026-12-30-bulk-mark-paid-qa-security-review.md`
-**Status:** **T1–T7 COMPLETE — LOCAL ONLY ON `div_dev`.** All T5 carry-forward items (`api.NewRouter` full middleware chain + Step-Up phone-masking assertion) and T6 `uuid.Nil` parent-scope clearing hardening are verified; `go vet` PASS, `gosec` 0 findings in `bulk-mark-paid`, `gitleaks` 0 leaks across 17 commits, Dylan Dog read-only adversarial review PASS (0 defects ≥ 80). `govulncheck` timed out locally (>6m) and should be run in CI before release. **No push, no deployment, Production remains HOLD.**
+**Status:** **Local-only on `fix/post-merge-remediation` — Production remains HOLD.** Verified `CI Gates` run `52724647378` on `div_dev@1788480` (`ADR-2` PASS, `Gitleaks` PASS, `Govulncheck` PASS, `Capability_2PL` PASS `0.36s`/`0.30s`, `MFABootstrapState` PASS `0.09s`, `RLSCoverage` PASS `0.06s`, `OutboxAppPrivilegeRatchet` PASS `0.06s`). Moved `SS-0001`, `SS-0003`, `SS-0006` to `_done/`. Fixed `gosec G304` (`b878c59`), ADR-004/005 index (`2196dd7`), and `SS-0007` AC-04 E2E `requestscope.WithPropertyID` scoping. Open items: `SS-0007` AC-04 live PG17/CI re-verification; `SS-0002` (`GH_PAT` / GitHub App secret); `SS-0004` (`div_dev` branch protection); `SS-0005` (staging HA); CI `securego/gosec@v2.22.1` container bundles Go `1.23.4` (`GOTOOLCHAIN=local`) vs `go.mod` `>= 1.26.12`; remaining unrelated `internal/api` failures reported in run `52724647378`.
 
 ## Handoff History
 
+- 2026-12-30: Post-merge remediation on local branch `fix/post-merge-remediation` off `div_dev@1788480` — verified CI run `52724647378` (PRs #3–#6 merged), moved `SS-0001`/`SS-0003`/`SS-0006` to `_done/`, fixed `gosec G304` with `os.OpenRoot` (`b878c59`), reconciled ADR-004/005 index (`2196dd7`), scoped `SS-0007` AC-04 E2E callers (`requestscope.WithPropertyID`); flagged `securego/gosec@v2.22.1` Go `1.23.4` container mismatch. Production remains **HOLD**.
 - 2026-12-30: Phase 4–5 Slice T7 completed (`api.NewRouter` E2E + phone masking `-count=2` PG 17.4 PASS, `uuid.Nil` scope clearing hardening, `go vet`, `gosec`, `gitleaks`, Dylan Dog PASS, `.10x/reviews/2026-12-30-bulk-mark-paid-qa-security-review.md`); Production remains **HOLD**.
 - 2026-12-30: Phase 4 Slice T6 `#19` closed (`ad7a401`, preserving `0113eb2`, `f8c99ac`, `4920488`) — 25k+ rows, non-empty `192 kB` partial index, deterministic requested + granted `ShareUpdateExclusiveLock`, `<= 50 ms` on `197`/`198`, `<= 500 ms` on `196`.
 
