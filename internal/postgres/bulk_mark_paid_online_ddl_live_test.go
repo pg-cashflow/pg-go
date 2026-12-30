@@ -2,6 +2,9 @@ package postgres
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
 
@@ -181,7 +185,15 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 	t.Logf("[#19 baseline] payments_rows=%d heap_size=%s total_size=%s mig_pid=%d", payRowCount, payRelSize, payTotalSize, migPID)
 
 	var writeSeq atomic.Int64
-	runStep := func(migFile string, expectShareUpdateExcl bool, maxStallBound time.Duration) {
+	type writerSlot struct {
+		dueID    uuid.UUID
+		batchRef string
+	}
+	var writerSlots []writerSlot
+	var writerSlotIdx atomic.Int64
+	var qualifyingWritesMode atomic.Bool
+
+	runStep := func(migFile string, expectShareUpdateExcl bool, maxStallBound time.Duration) int64 {
 		t.Helper()
 		data, err := os.ReadFile(filepath.Join(migDir, migFile))
 		if err != nil {
@@ -192,10 +204,11 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		}
 
 		stop := make(chan struct{})
-		var reads, writes, errs, blockedByMig atomic.Int64
+		var reads, writes, qualWrites, errs, obsErrs, blockedByMig atomic.Int64
 		var maxReadNs, maxWriteNs atomic.Int64
 		var lockMu sync.Mutex
 		observedMigLocks := make(map[string]int)
+		var firstObsErr atomic.Value
 
 		updateMax := func(dst *atomic.Int64, d time.Duration) {
 			ns := d.Nanoseconds()
@@ -241,24 +254,44 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 					case <-stop:
 						return
 					default:
-						seq := writeSeq.Add(1)
-						dueID := uuid.New()
-						payID := uuid.New()
-						pDate := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, int(seq))
 						start := time.Now()
-						if _, err := pool.Exec(ctx, `
-							INSERT INTO public.dues (id, property_id, tenant_id, kind, amount, original_amount, status, period_start, period_end, due_date, due_code)
-							VALUES ($1, $2, $3, 'electricity', 0, 50000, 'paid', $4, $4, $4, $5)`,
-							dueID, propID, tenantID, pDate, fmt.Sprintf("W%07d", seq)); err != nil {
-							errs.Add(1)
-						} else if _, err := pool.Exec(ctx, `
-							INSERT INTO public.payments (id, property_id, tenant_id, due_id, amount, matched_by, provider, matched_at, created_at)
-							VALUES ($1, $2, $3, $4, 50000, 'cash', 'manual', NOW(), NOW())`,
-							payID, propID, tenantID, dueID); err != nil {
-							errs.Add(1)
+						if qualifyingWritesMode.Load() {
+							idx := int(writerSlotIdx.Add(1) - 1)
+							if idx >= len(writerSlots) {
+								errs.Add(1)
+								return
+							}
+							slot := writerSlots[idx]
+							payID := uuid.New()
+							if _, err := pool.Exec(ctx, `
+								INSERT INTO public.payments (id, property_id, tenant_id, due_id, amount, matched_by, provider, batch_ref, matched_at, created_at)
+								VALUES ($1, $2, $3, $4, 50000, 'cash', 'manual', $5, NOW(), NOW())`,
+								payID, propID, tenantID, slot.dueID, slot.batchRef); err != nil {
+								errs.Add(1)
+							} else {
+								writes.Add(1)
+								qualWrites.Add(1)
+								updateMax(&maxWriteNs, time.Since(start))
+							}
 						} else {
-							writes.Add(1)
-							updateMax(&maxWriteNs, time.Since(start))
+							seq := writeSeq.Add(1)
+							dueID := uuid.New()
+							payID := uuid.New()
+							pDate := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, int(seq))
+							if _, err := pool.Exec(ctx, `
+								INSERT INTO public.dues (id, property_id, tenant_id, kind, amount, original_amount, status, period_start, period_end, due_date, due_code)
+								VALUES ($1, $2, $3, 'electricity', 0, 50000, 'paid', $4, $4, $4, $5)`,
+								dueID, propID, tenantID, pDate, fmt.Sprintf("W%07d", seq)); err != nil {
+								errs.Add(1)
+							} else if _, err := pool.Exec(ctx, `
+								INSERT INTO public.payments (id, property_id, tenant_id, due_id, amount, matched_by, provider, matched_at, created_at)
+								VALUES ($1, $2, $3, $4, 50000, 'cash', 'manual', NOW(), NOW())`,
+								payID, propID, tenantID, dueID); err != nil {
+								errs.Add(1)
+							} else {
+								writes.Add(1)
+								updateMax(&maxWriteNs, time.Since(start))
+							}
 						}
 						time.Sleep(3 * time.Millisecond)
 					}
@@ -269,6 +302,13 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			recordObsErr := func(err error) {
+				if err == nil || ctx.Err() != nil {
+					return
+				}
+				obsErrs.Add(1)
+				firstObsErr.CompareAndSwap(nil, err.Error())
+			}
 			for {
 				select {
 				case <-stop:
@@ -283,15 +323,22 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 						  AND c.relname = 'payments'
 						  AND l.locktype = 'relation'
 						  AND l.pid = $2`, tmpDB, migPID)
-					if qErr == nil {
+					if qErr != nil {
+						recordObsErr(fmt.Errorf("pg_locks query: %w", qErr))
+					} else {
 						for rows.Next() {
 							var mode string
 							var granted bool
-							if sErr := rows.Scan(&mode, &granted); sErr == nil && granted {
+							if sErr := rows.Scan(&mode, &granted); sErr != nil {
+								recordObsErr(fmt.Errorf("pg_locks scan: %w", sErr))
+							} else if granted {
 								lockMu.Lock()
 								observedMigLocks[mode]++
 								lockMu.Unlock()
 							}
+						}
+						if rErr := rows.Err(); rErr != nil {
+							recordObsErr(fmt.Errorf("pg_locks rows.Err: %w", rErr))
 						}
 						rows.Close()
 					}
@@ -300,7 +347,9 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 						SELECT COUNT(*) FROM pg_stat_activity
 						WHERE datname = $1
 						  AND pid <> $2
-						  AND array_position(pg_blocking_pids(pid), $2) IS NOT NULL`, tmpDB, migPID).Scan(&blockedCnt); bErr == nil && blockedCnt > 0 {
+						  AND array_position(pg_blocking_pids(pid), $2) IS NOT NULL`, tmpDB, migPID).Scan(&blockedCnt); bErr != nil {
+						recordObsErr(fmt.Errorf("pg_blocking_pids query: %w", bErr))
+					} else if blockedCnt > 0 {
 						blockedByMig.Add(blockedCnt)
 					}
 					time.Sleep(1 * time.Millisecond)
@@ -319,6 +368,7 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		// Reset per-migration window counters right as migration executes.
 		reads.Store(0)
 		writes.Store(0)
+		qualWrites.Store(0)
 		maxReadNs.Store(0)
 		maxWriteNs.Store(0)
 		blockedByMig.Store(0)
@@ -390,7 +440,9 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 
 		stepReads := reads.Load()
 		stepWrites := writes.Load()
+		stepQualWrites := qualWrites.Load()
 		stepErrs := errs.Load()
+		stepObsErrs := obsErrs.Load()
 		stepMaxRead := time.Duration(maxReadNs.Load())
 		stepMaxWrite := time.Duration(maxWriteNs.Load())
 		stepBlocked := blockedByMig.Load()
@@ -406,20 +458,26 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		close(stop)
 		wg.Wait()
 
-		t.Logf("[#19 %s] dur=%v mig_pid=%d reads=%d (max=%v) writes=%d (max=%v) errs=%d blocked_by_mig=%d requested_lock=%q blocked_on_holder=%v mig_pay_locks=%v",
+		t.Logf("[#19 %s] dur=%v mig_pid=%d reads=%d (max=%v) writes=%d (qualifying=%d, max=%v) errs=%d obs_errs=%d blocked_by_mig=%d requested_lock=%q blocked_on_holder=%v mig_pay_locks=%v",
 			migFile, migDur.Round(time.Millisecond), migPID,
 			stepReads, stepMaxRead.Round(time.Microsecond),
-			stepWrites, stepMaxWrite.Round(time.Microsecond),
-			stepErrs, stepBlocked, waitMode, waitOnHolder, locksCopy)
+			stepWrites, stepQualWrites, stepMaxWrite.Round(time.Microsecond),
+			stepErrs, stepObsErrs, stepBlocked, waitMode, waitOnHolder, locksCopy)
 
 		if migErr != nil {
 			t.Fatalf("%s failed: %v", migFile, migErr)
+		}
+		if stepObsErrs != 0 {
+			t.Fatalf("%s: observed %d observer query errors (first: %v)", migFile, stepObsErrs, firstObsErr.Load())
 		}
 		if stepErrs != 0 {
 			t.Fatalf("%s: observed %d OLTP errors", migFile, stepErrs)
 		}
 		if stepReads == 0 || stepWrites == 0 {
 			t.Fatalf("%s: expected real OLTP overlap (reads=%d, writes=%d)", migFile, stepReads, stepWrites)
+		}
+		if qualifyingWritesMode.Load() && stepQualWrites == 0 {
+			t.Fatalf("%s: expected qualifying concurrent inserts with batch_ref IS NOT NULL, got 0", migFile)
 		}
 		if expectShareUpdateExcl {
 			if waitMode != "ShareUpdateExclusiveLock" || !waitOnHolder {
@@ -448,38 +506,140 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 				t.Fatalf("%s: max OLTP write latency %v exceeded %v bound", migFile, stepMaxWrite, maxStallBound)
 			}
 		}
+		return stepQualWrites
 	}
 
 	// 196: brief metadata lock (new table + nullable column + NOT VALID constraints); explicit bounded stall gate restored.
 	runStep(files196To198[0], false, 500*time.Millisecond)
 
-	// Populate batch_ref on all 25,000 seeded payments using a REAL valid batch record
-	// (respecting trg_bulk_mark_paid_batches_lifecycle: INSERT as 'previewed', zero trigger bypass)
-	// so migration 197 builds a real 25,000-entry partial index and 198 validates 25,000 real FK rows.
+	// Distribute the 25,000 seeded payments across 500 legitimate batches of 50 dues each
+	// (using the production domain.BulkMarkPaidSnapshotItem struct, matching due_ids, and
+	// exact expected_total_paise = 50 * 50000 = 2500000; zero trigger/FK bypass).
 	ownerID := uuid.New()
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO public.users (id, phone, role, property_id)
 		VALUES ($1, '+917700000009', 'owner', $2)`, ownerID, propID); err != nil {
 		t.Fatalf("seed owner for batch: %v", err)
 	}
-	const seedBatchRef = "bulk_ddl_seed_batch"
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO public.bulk_mark_paid_batches (
-			batch_ref, property_id, actor_user_id, status, due_ids,
-			snapshot_items, payload_hash, expected_total_paise, expires_at
-		) VALUES (
-			$1, $2, $3, 'previewed',
-			ARRAY[(SELECT id FROM public.dues WHERE property_id = $2 LIMIT 1)],
-			'[]'::jsonb, 'ddl_seed_hash', $4, NOW() + INTERVAL '1 hour'
-		)`, seedBatchRef, propID, ownerID, int64(seedRows)*50000); err != nil {
-		t.Fatalf("seed valid batch record: %v", err)
+
+	dueRows, err := pool.Query(ctx, `
+		SELECT id FROM public.dues
+		WHERE property_id = $1 AND due_code LIKE 'S%'
+		ORDER BY due_code ASC`, propID)
+	if err != nil {
+		t.Fatalf("fetch seeded dues: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `
-		UPDATE public.payments
-		SET batch_ref = $1
-		WHERE property_id = $2`, seedBatchRef, propID); err != nil {
-		t.Fatalf("backfill batch_ref on seeded payments: %v", err)
+	var seededDueIDs []uuid.UUID
+	for dueRows.Next() {
+		var did uuid.UUID
+		if err := dueRows.Scan(&did); err != nil {
+			dueRows.Close()
+			t.Fatalf("scan seeded due: %v", err)
+		}
+		seededDueIDs = append(seededDueIDs, did)
 	}
+	if err := dueRows.Err(); err != nil {
+		dueRows.Close()
+		t.Fatalf("seeded dues rows.Err: %v", err)
+	}
+	dueRows.Close()
+	if len(seededDueIDs) != seedRows {
+		t.Fatalf("expected %d seeded dues, got %d", seedRows, len(seededDueIDs))
+	}
+
+	const duesPerBatch = 50
+	insertBatch := func(batchRef string, dueIDs []uuid.UUID) {
+		t.Helper()
+		items := make([]domain.BulkMarkPaidSnapshotItem, len(dueIDs))
+		var totalPaise int64
+		for i, did := range dueIDs {
+			items[i] = domain.BulkMarkPaidSnapshotItem{
+				DueID:          did,
+				TenantID:       tenantID,
+				AmountPaise:    50000,
+				ExpectedStatus: domain.DueStatusPending,
+			}
+			totalPaise += 50000
+		}
+		snapBytes, err := json.Marshal(items)
+		if err != nil {
+			t.Fatalf("marshal snapshot_items for %s: %v", batchRef, err)
+		}
+		sum := sha256.Sum256(snapBytes)
+		payloadHash := hex.EncodeToString(sum[:])
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO public.bulk_mark_paid_batches (
+				batch_ref, property_id, actor_user_id, status, due_ids,
+				snapshot_items, payload_hash, expected_total_paise, expires_at
+			) VALUES (
+				$1, $2, $3, 'previewed', $4::uuid[], $5::jsonb, $6, $7, NOW() + INTERVAL '1 hour'
+			)`, batchRef, propID, ownerID, dueIDs, snapBytes, payloadHash, totalPaise); err != nil {
+			t.Fatalf("insert valid batch %s: %v", batchRef, err)
+		}
+	}
+
+	batchRefs := make([]string, 0, seedRows/duesPerBatch)
+	for b := 0; b < seedRows/duesPerBatch; b++ {
+		start := b * duesPerBatch
+		chunk := seededDueIDs[start : start+duesPerBatch]
+		batchRef := fmt.Sprintf("bulk_ddl_seed_%03d", b+1)
+		insertBatch(batchRef, chunk)
+		batchRefs = append(batchRefs, batchRef)
+		if _, err := pool.Exec(ctx, `
+			UPDATE public.payments
+			SET batch_ref = $1
+			WHERE property_id = $2 AND due_id = ANY($3::uuid[])`, batchRef, propID, chunk); err != nil {
+			t.Fatalf("backfill batch_ref %s: %v", batchRef, err)
+		}
+	}
+
+	// Pre-allocate dedicated writer-only dues & valid batches (40 batches x 50 dues = 2,000 slots)
+	// so concurrent 197 & 198 writers insert legitimate qualifying payments without reusing seeded dues.
+	const writerBatchCount = 40
+	const writerDueCount = writerBatchCount * duesPerBatch
+	writerDueRows, err := pool.Query(ctx, `
+		INSERT INTO public.dues (id, property_id, tenant_id, kind, amount, original_amount, status, period_start, period_end, due_date, due_code)
+		SELECT
+			gen_random_uuid(),
+			$1::uuid,
+			$2::uuid,
+			'electricity',
+			50000,
+			50000,
+			'pending',
+			DATE '2040-01-01' + (g || ' days')::interval,
+			DATE '2040-01-01' + (g || ' days')::interval,
+			DATE '2040-01-01' + (g || ' days')::interval,
+			'Q' || LPAD(g::text, 7, '0')
+		FROM generate_series(1, $3) AS g
+		RETURNING id`, propID, tenantID, writerDueCount)
+	if err != nil {
+		t.Fatalf("seed writer-only dues: %v", err)
+	}
+	writerDueIDs := make([]uuid.UUID, 0, writerDueCount)
+	for writerDueRows.Next() {
+		var did uuid.UUID
+		if err := writerDueRows.Scan(&did); err != nil {
+			writerDueRows.Close()
+			t.Fatalf("scan writer due: %v", err)
+		}
+		writerDueIDs = append(writerDueIDs, did)
+	}
+	if err := writerDueRows.Err(); err != nil {
+		writerDueRows.Close()
+		t.Fatalf("writer due rows.Err: %v", err)
+	}
+	writerDueRows.Close()
+	for b := 0; b < writerBatchCount; b++ {
+		start := b * duesPerBatch
+		chunk := writerDueIDs[start : start+duesPerBatch]
+		batchRef := fmt.Sprintf("bulk_ddl_writer_%03d", b+1)
+		insertBatch(batchRef, chunk)
+		for _, did := range chunk {
+			writerSlots = append(writerSlots, writerSlot{dueID: did, batchRef: batchRef})
+		}
+	}
+
 	if _, err := pool.Exec(ctx, `ANALYZE public.payments;`); err != nil {
 		t.Fatalf("analyze payments after backfill: %v", err)
 	}
@@ -487,17 +647,31 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE batch_ref IS NOT NULL`).Scan(&nonNullBatchCnt); err != nil {
 		t.Fatalf("count non-null batch_ref: %v", err)
 	}
-	if nonNullBatchCnt < seedRows {
-		t.Fatalf("expected at least %d payments with batch_ref IS NOT NULL before 197, got %d", seedRows, nonNullBatchCnt)
+	if nonNullBatchCnt != seedRows {
+		t.Fatalf("expected exactly %d payments with batch_ref IS NOT NULL before 197, got %d", seedRows, nonNullBatchCnt)
 	}
-	t.Logf("[#19 pre-197 backfill] non_null_batch_ref_payments=%d (batch_ref=%s)", nonNullBatchCnt, seedBatchRef)
+	var distinctBatches int64
+	if err := pool.QueryRow(ctx, `SELECT COUNT(DISTINCT batch_ref) FROM public.payments WHERE batch_ref IS NOT NULL`).Scan(&distinctBatches); err != nil {
+		t.Fatalf("count distinct batches: %v", err)
+	}
+	if distinctBatches != int64(len(batchRefs)) {
+		t.Fatalf("expected %d distinct valid seed batches, got %d", len(batchRefs), distinctBatches)
+	}
+	t.Logf("[#19 pre-197 backfill] non_null_batch_ref_payments=%d distinct_batches=%d writer_slots=%d", nonNullBatchCnt, distinctBatches, len(writerSlots))
 
-	// 197: CREATE INDEX CONCURRENTLY (-- migrate:no-transaction) — 25k+ non-empty partial index, granted ShareUpdateExclusiveLock, <=50ms stall.
-	runStep(files196To198[1], true, 50*time.Millisecond)
-	// 198: VALIDATE CONSTRAINT (SHARE UPDATE EXCLUSIVE) — 25k+ FK rows, granted ShareUpdateExclusiveLock, <=50ms stall.
-	runStep(files196To198[2], true, 50*time.Millisecond)
+	// Enable qualifying concurrent writes (with valid batch_ref) for BOTH 197 and 198!
+	qualifyingWritesMode.Store(true)
 
-	// Verify 197 index is valid, non-empty, and indexes all qualifying rows.
+	// 197: CREATE INDEX CONCURRENTLY (-- migrate:no-transaction) — 500 valid batches + qualifying concurrent writers, granted ShareUpdateExclusiveLock, <=50ms stall.
+	qual197 := runStep(files196To198[1], true, 50*time.Millisecond)
+	var post197QualCnt int64
+	if err := migPool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE batch_ref IS NOT NULL`).Scan(&post197QualCnt); err != nil {
+		t.Fatalf("count post-197 qualifying rows: %v", err)
+	}
+	// 198: VALIDATE CONSTRAINT (SHARE UPDATE EXCLUSIVE) — 25k+ FK rows + qualifying concurrent writers, granted ShareUpdateExclusiveLock, <=50ms stall.
+	qual198 := runStep(files196To198[2], true, 50*time.Millisecond)
+
+	// Verify 197 index is valid, non-empty, and matches the actual post-migration qualifying-row count.
 	var indValid bool
 	var indSizeBytes int64
 	var indSizePretty string
@@ -513,13 +687,22 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 	if indSizeBytes <= 8192 {
 		t.Fatalf("expected non-empty partial index (> 8 kB), got %d bytes (%s)", indSizeBytes, indSizePretty)
 	}
-	var indexedRows int64
+	var finalQualCnt int64
 	if err := migPool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM public.payments
-		WHERE property_id = $1 AND batch_ref = $2`, propID, seedBatchRef).Scan(&indexedRows); err != nil || indexedRows != nonNullBatchCnt {
-		t.Fatalf("indexed qualifying rows = %d (err=%v), want %d", indexedRows, err, nonNullBatchCnt)
+		WHERE property_id = $1 AND batch_ref IS NOT NULL`, propID).Scan(&finalQualCnt); err != nil {
+		t.Fatalf("count final qualifying rows: %v", err)
 	}
-	t.Logf("[#19 post-197 index] name=idx_payments_property_batch_ref indisvalid=%v size=%s qualifying_rows=%d", indValid, indSizePretty, indexedRows)
+	var allQualCnt int64
+	if err := migPool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE batch_ref IS NOT NULL`).Scan(&allQualCnt); err != nil {
+		t.Fatalf("count all qualifying rows: %v", err)
+	}
+	if finalQualCnt != allQualCnt || finalQualCnt < nonNullBatchCnt+qual197+qual198 {
+		t.Fatalf("qualifying row mismatch: prop_qual=%d all_qual=%d pre=%d q197=%d q198=%d",
+			finalQualCnt, allQualCnt, nonNullBatchCnt, qual197, qual198)
+	}
+	t.Logf("[#19 post-197/198 index] name=idx_payments_property_batch_ref indisvalid=%v size=%s pre_197=%d post_197=%d final_qual=%d (q197=%d q198=%d)",
+		indValid, indSizePretty, nonNullBatchCnt, post197QualCnt, finalQualCnt, qual197, qual198)
 	for _, conName := range []string{"chk_payment_batch_requires_property", "fk_payments_bulk_batch", "chk_bulk_mark_paid_confirmed_fields"} {
 		var validated bool
 		if err := migPool.QueryRow(ctx, `SELECT convalidated FROM pg_constraint WHERE conname = $1`, conName).Scan(&validated); err != nil || !validated {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,11 +15,13 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pg-cashflow/pg-go/internal/apierr"
 	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/payment"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
+	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
 
 // TestBulkMarkPaid_ReplicaBRetryDurableReplay_LivePG covers Matrix #14:
@@ -68,22 +71,52 @@ func TestBulkMarkPaid_ReplicaBRetryDurableReplay_LivePG(t *testing.T) {
 		t.Fatalf("seed due: %v", err)
 	}
 
+	baseDSN := testutil.RequireValidatedDB(t, 15*time.Second)
+	openNamedPool := func(appName string) *pgxpool.Pool {
+		u, err := url.Parse(baseDSN)
+		if err != nil {
+			t.Fatalf("parse baseDSN: %v", err)
+		}
+		q := u.Query()
+		q.Set("application_name", appName)
+		u.RawQuery = q.Encode()
+		p, err := postgres.NewPool(ctx, u.String())
+		if err != nil {
+			t.Fatalf("postgres.NewPool(%s): %v", appName, err)
+		}
+		t.Cleanup(p.Close)
+		return p
+	}
+	poolA := openNamedPool("bulk-replica-a")
+	poolB := openNamedPool("bulk-replica-b")
+	var pidA, pidB int32
+	if err := poolA.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pidA); err != nil {
+		t.Fatalf("poolA pg_backend_pid: %v", err)
+	}
+	if err := poolB.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pidB); err != nil {
+		t.Fatalf("poolB pg_backend_pid: %v", err)
+	}
+	if pidA == pidB {
+		t.Fatalf("expected distinct PostgreSQL backend PIDs for Replica A and B, both got %d", pidA)
+	}
+	t.Logf("[#14 independent pools] replica_a_pid=%d replica_b_pid=%d", pidA, pidB)
+
 	jwtSecret := "t6_replica_jwt_secret"
 	otpSecret := "t6_replica_otp_secret"
-	buildReplica := func(sms *captureBulkAPISMS) *gin.Engine {
-		userRepo := postgres.NewUserRepo(pool)
+	buildReplica := func(rp *pgxpool.Pool, sms *captureBulkAPISMS) *gin.Engine {
+		userRepo := postgres.NewUserRepo(rp)
 		authSvc := auth.NewService(
-			postgres.NewOTPRepo(pool), userRepo, postgres.NewTenantRepo(pool),
-			postgres.NewPropertyRepo(pool), sms, jwtSecret, otpSecret,
+			postgres.NewOTPRepo(rp), userRepo, postgres.NewTenantRepo(rp),
+			postgres.NewPropertyRepo(rp), sms, jwtSecret, otpSecret,
 		)
 		bulkSvc := payment.NewBulkCashService(payment.BulkCashConfig{
-			Pool:       pool,
-			BulkRepo:   postgres.NewBulkMarkPaidRepo(pool),
-			DueRepo:    postgres.NewDueRepo(pool),
-			TenantRepo: postgres.NewTenantRepo(pool),
-			PayRepo:    postgres.NewPaymentRepo(pool),
-			EventRepo:  postgres.NewEventRepo(pool),
-			OutboxRepo: postgres.NewOutboxRepo(pool),
+			Pool:       rp,
+			BulkRepo:   postgres.NewBulkMarkPaidRepo(rp),
+			DueRepo:    postgres.NewDueRepo(rp),
+			TenantRepo: postgres.NewTenantRepo(rp),
+			PayRepo:    postgres.NewPaymentRepo(rp),
+			EventRepo:  postgres.NewEventRepo(rp),
+			OutboxRepo: postgres.NewOutboxRepo(rp),
 			OTP:        authSvc,
 		})
 		h := &Handlers{Deps: Deps{JWTSecret: jwtSecret, BulkCash: bulkSvc, UserStore: userRepo}}
@@ -96,8 +129,8 @@ func TestBulkMarkPaid_ReplicaBRetryDurableReplay_LivePG(t *testing.T) {
 	}
 
 	smsA := &captureBulkAPISMS{}
-	replicaA := buildReplica(smsA)
-	replicaB := buildReplica(&captureBulkAPISMS{}) // completely independent instance
+	replicaA := buildReplica(poolA, smsA)
+	replicaB := buildReplica(poolB, &captureBulkAPISMS{}) // completely independent pool & instance
 
 	tok, _ := issueTestToken(jwtSecret, &domain.User{ID: ownerID, PropertyID: &propID, Role: domain.RoleOwner, Phone: ownerPhone})
 	postTo := func(engine *gin.Engine, path, body, idemKey string) *httptest.ResponseRecorder {
@@ -118,7 +151,9 @@ func TestBulkMarkPaid_ReplicaBRetryDurableReplay_LivePG(t *testing.T) {
 		t.Fatalf("replica A preview: %d %s", wPrev.Code, wPrev.Body.String())
 	}
 	var prev payment.BulkPreviewResult
-	_ = json.Unmarshal(wPrev.Body.Bytes(), &prev)
+	if err := json.Unmarshal(wPrev.Body.Bytes(), &prev); err != nil {
+		t.Fatalf("unmarshal replica A preview: %v", err)
+	}
 
 	wStep := postTo(replicaA, "/api/owner/dues/bulk-mark-paid/step-up", fmt.Sprintf(`{"batch_ref":%q,"payload_hash":%q}`, prev.BatchRef, prev.PayloadHash), "")
 	if wStep.Code != http.StatusOK || smsA.lastCode == "" {
@@ -138,19 +173,22 @@ func TestBulkMarkPaid_ReplicaBRetryDurableReplay_LivePG(t *testing.T) {
 		t.Fatalf("replica B retry: %d %s", wB.Code, wB.Body.String())
 	}
 
-	var resA, resB payment.BulkConfirmResult
-	if err := json.Unmarshal(wA.Body.Bytes(), &resA); err != nil {
-		t.Fatalf("unmarshal replica A confirm: %v", err)
+	if !bytes.Equal(wA.Body.Bytes(), wB.Body.Bytes()) {
+		t.Fatalf("durable replay response differs:\nA=%s\nB=%s", wA.Body.String(), wB.Body.String())
 	}
-	if err := json.Unmarshal(wB.Body.Bytes(), &resB); err != nil {
-		t.Fatalf("unmarshal replica B confirm: %v", err)
+
+	var storedResp []byte
+	if err := poolB.QueryRow(ctx, `
+		SELECT committed_response_json FROM public.bulk_mark_paid_batches
+		WHERE batch_ref = $1 AND idempotency_key = $2`, prev.BatchRef, idemKey).Scan(&storedResp); err != nil {
+		t.Fatalf("query committed_response_json: %v", err)
 	}
-	if resA.BatchRef != resB.BatchRef || resA.SettledCount != resB.SettledCount || resA.TotalSettledPaise != resB.TotalSettledPaise || len(resA.PaymentIDs) != 1 || len(resB.PaymentIDs) != 1 || resA.PaymentIDs[0] != resB.PaymentIDs[0] {
-		t.Fatalf("replica B response diverged from replica A: A=%+v B=%+v", resA, resB)
+	if len(storedResp) == 0 {
+		t.Fatalf("expected persisted committed_response_json for batch %s", prev.BatchRef)
 	}
 
 	var payCnt int
-	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE property_id = $1`, propID).Scan(&payCnt); err != nil || payCnt != 1 {
+	if err := poolB.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE property_id = $1`, propID).Scan(&payCnt); err != nil || payCnt != 1 {
 		t.Fatalf("expected exactly 1 payment after cross-replica retry, got %d (err=%v)", payCnt, err)
 	}
 }
@@ -259,7 +297,9 @@ func TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG(t *testing.T) {
 		t.Fatalf("preview: %d %s", wPrev.Code, wPrev.Body.String())
 	}
 	var prev payment.BulkPreviewResult
-	_ = json.Unmarshal(wPrev.Body.Bytes(), &prev)
+	if err := json.Unmarshal(wPrev.Body.Bytes(), &prev); err != nil {
+		t.Fatalf("unmarshal lock-wait preview: %v", err)
+	}
 	previewShortTTL.Store(false) // switch back to real clock for StepUp and Confirm
 
 	// 2. Step-Up while preview is valid

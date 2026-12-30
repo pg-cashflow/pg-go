@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -256,7 +257,51 @@ func TestBulkMarkPaid_SeparatedDoubleEntryLedgerConservation_LivePG(t *testing.T
 		}
 		payAmts[pid] = amt
 	}
+	if err := pRows.Err(); err != nil {
+		pRows.Close()
+		t.Fatalf("iterate payments: %v", err)
+	}
 	pRows.Close()
+
+	// Build expected (due_kind, amount_paise) allocations per payment from persisted payment_allocations JOIN dues.
+	expectedAllocs := make(map[uuid.UUID][]domain.PaymentAllocationItemPayload)
+	aRows, err := pool.Query(ctx, `
+		SELECT pa.payment_id, d.kind, pa.amount_paise
+		FROM public.payment_allocations pa
+		JOIN public.dues d ON d.id = pa.due_id
+		JOIN public.payments p ON p.id = pa.payment_id
+		WHERE p.property_id = $1
+		ORDER BY pa.payment_id, d.kind, pa.amount_paise`, propID)
+	if err != nil {
+		t.Fatalf("query payment_allocations joined to dues: %v", err)
+	}
+	for aRows.Next() {
+		var pid uuid.UUID
+		var kind string
+		var amt int64
+		if err := aRows.Scan(&pid, &kind, &amt); err != nil {
+			aRows.Close()
+			t.Fatalf("scan payment_allocation: %v", err)
+		}
+		expectedAllocs[pid] = append(expectedAllocs[pid], domain.PaymentAllocationItemPayload{
+			DueKind:     kind,
+			AmountPaise: amt,
+		})
+	}
+	if err := aRows.Err(); err != nil {
+		aRows.Close()
+		t.Fatalf("iterate payment_allocations: %v", err)
+	}
+	aRows.Close()
+
+	sortAllocs := func(items []domain.PaymentAllocationItemPayload) {
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].DueKind != items[j].DueKind {
+				return items[i].DueKind < items[j].DueKind
+			}
+			return items[i].AmountPaise < items[j].AmountPaise
+		})
+	}
 
 	eRows, err := pool.Query(ctx, `SELECT source_id, payload FROM public.ledger_outbox_events WHERE property_id = $1`, propID)
 	if err != nil {
@@ -280,15 +325,31 @@ func TestBulkMarkPaid_SeparatedDoubleEntryLedgerConservation_LivePG(t *testing.T
 			eRows.Close()
 			t.Fatalf("ledger_outbox payload mismatch: payload=%+v wantAmt=%d srcID=%s", mp, wantAmt, srcID)
 		}
+		wantAllocs := append([]domain.PaymentAllocationItemPayload(nil), expectedAllocs[mp.PaymentID]...)
+		gotAllocs := append([]domain.PaymentAllocationItemPayload(nil), mp.Allocations...)
+		sortAllocs(wantAllocs)
+		sortAllocs(gotAllocs)
+		if len(gotAllocs) == 0 || len(gotAllocs) != len(wantAllocs) {
+			eRows.Close()
+			t.Fatalf("ledger_outbox allocation count mismatch for payment %s: got=%+v want=%+v", mp.PaymentID, gotAllocs, wantAllocs)
+		}
 		var allocSum int64
-		for _, a := range mp.Allocations {
-			allocSum += a.AmountPaise
+		for i := range wantAllocs {
+			if gotAllocs[i].DueKind != wantAllocs[i].DueKind || gotAllocs[i].AmountPaise != wantAllocs[i].AmountPaise {
+				eRows.Close()
+				t.Fatalf("ledger_outbox allocation entry mismatch for payment %s at %d: got=%+v want=%+v", mp.PaymentID, i, gotAllocs[i], wantAllocs[i])
+			}
+			allocSum += gotAllocs[i].AmountPaise
 		}
 		if allocSum != mp.AmountPaise {
 			eRows.Close()
 			t.Fatalf("ledger_outbox allocation sum mismatch: allocSum=%d amount=%d", allocSum, mp.AmountPaise)
 		}
 		payloadSum += mp.AmountPaise
+	}
+	if err := eRows.Err(); err != nil {
+		eRows.Close()
+		t.Fatalf("iterate ledger_outbox_events: %v", err)
 	}
 	eRows.Close()
 	if payloadSum != 100000 {
@@ -481,6 +542,8 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	var errB1, errB2, errClaim error
+	var claimedIntent *domain.PaymentIntent
+	var claimIsReused, claimIsInFlight bool
 
 	wg.Add(3)
 	go func() {
@@ -503,7 +566,7 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 		defer wg.Done()
 		<-start
 		scoped := requestscope.WithPropertyID(ctx, propID)
-		_, _, _, errClaim = intentRepo.ClaimInitiatingIntent(scoped, tenant1, []uuid.UUID{due1}, []int64{50000}, 50000, "cf_race_"+runSuffix, 15*time.Minute)
+		claimedIntent, claimIsReused, claimIsInFlight, errClaim = intentRepo.ClaimInitiatingIntent(scoped, tenant1, []uuid.UUID{due1}, []int64{50000}, 50000, "cf_race_"+runSuffix, 15*time.Minute)
 	}()
 	close(start)
 	wg.Wait()
@@ -530,6 +593,57 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 	for name, e := range map[string]error{"batch1": errB1, "batch2": errB2} {
 		if e != nil && !isExpectedBulkContention(e) {
 			t.Fatalf("unexpected non-contention error in %s: %v", name, e)
+		}
+	}
+	// Validate ClaimInitiatingIntent return values AND any non-nil error strictly.
+	var due1Status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM public.dues WHERE id = $1`, due1).Scan(&due1Status); err != nil {
+		t.Fatalf("query due1 status: %v", err)
+	}
+	var due1PayCnt int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE due_id = $1`, due1).Scan(&due1PayCnt); err != nil {
+		t.Fatalf("count due1 payments: %v", err)
+	}
+	var due1ActiveIntentCnt int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM public.payment_intents
+		WHERE (due_id = $1 OR id IN (SELECT payment_intent_id FROM public.payment_intent_dues WHERE due_id = $1))
+		  AND status IN ('initiating', 'created', 'dispatch_unknown', 'needs_review')`, due1).Scan(&due1ActiveIntentCnt); err != nil {
+		t.Fatalf("count due1 active intents: %v", err)
+	}
+	var batch1Status, batch2Status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM public.bulk_mark_paid_batches WHERE batch_ref = $1`, prev1.BatchRef).Scan(&batch1Status); err != nil {
+		t.Fatalf("query batch1 status: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM public.bulk_mark_paid_batches WHERE batch_ref = $1`, prev2.BatchRef).Scan(&batch2Status); err != nil {
+		t.Fatalf("query batch2 status: %v", err)
+	}
+
+	if errClaim == nil {
+		if claimedIntent == nil || claimIsReused || claimIsInFlight {
+			t.Fatalf("ClaimInitiatingIntent returned nil error but invalid new-claim tuple: intent=%v isReused=%v isInFlight=%v", claimedIntent, claimIsReused, claimIsInFlight)
+		}
+		if due1Status != "pending" || due1PayCnt != 0 || due1ActiveIntentCnt != 1 {
+			t.Fatalf("claim winner DB state invalid: due1Status=%q due1PayCnt=%d activeIntents=%d", due1Status, due1PayCnt, due1ActiveIntentCnt)
+		}
+		if batch1Status == "confirmed" || batch2Status == "confirmed" {
+			t.Fatalf("claim won but bulk batch is confirmed: b1=%q b2=%q", batch1Status, batch2Status)
+		}
+	} else {
+		// When a bulk batch won due1, ClaimInitiatingIntent MUST fail with the exact non-payable status error
+		// (never an RLS, connection, or unexpected DB error).
+		wantSubstr := fmt.Sprintf("payment intent claim due %s is not payable", due1)
+		if !strings.Contains(errClaim.Error(), wantSubstr) {
+			t.Fatalf("unexpected non-contention error in ClaimInitiatingIntent: %v (want substring %q)", errClaim, wantSubstr)
+		}
+		if errB1 != nil && errB2 != nil {
+			t.Fatalf("ClaimInitiatingIntent lost with non-payable error, yet neither bulk batch succeeded: b1=%v b2=%v claim=%v", errB1, errB2, errClaim)
+		}
+		if due1Status != "paid" || due1PayCnt != 1 || due1ActiveIntentCnt != 0 {
+			t.Fatalf("bulk winner DB state invalid: due1Status=%q due1PayCnt=%d activeIntents=%d", due1Status, due1PayCnt, due1ActiveIntentCnt)
+		}
+		if (batch1Status == "confirmed") == (batch2Status == "confirmed") {
+			t.Fatalf("expected exactly one confirmed bulk batch, got b1=%q b2=%q", batch1Status, batch2Status)
 		}
 	}
 	// Verify zero duplicate payments on due1 or due2
@@ -657,33 +771,159 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 	}
 	otpC := sms.latestOTP()
 
-	cStart := make(chan struct{})
-	var cWg sync.WaitGroup
-	var errBulkC, errCredit error
-	cWg.Add(2)
+	var preCreditBalance int64
+	if err := pool.QueryRow(ctx, `SELECT credit_balance_paise FROM public.tenants WHERE id = $1`, tenant1).Scan(&preCreditBalance); err != nil {
+		t.Fatalf("query pre-race tenant credit balance: %v", err)
+	}
+
+	// Deterministic production-path lock contention:
+	// 1. Start ResolveUnmatchedReceiptAsCredit inside an open transaction so it acquires
+	//    unmatched_gateway_receipts FOR UPDATE -> tenants FOR UPDATE (tenant1).
+	// 2. Launch BulkCashService.Confirm targeting dueCredit (same tenant1).
+	// 3. Observe via an independent observer connection that BulkConfirm's backend PID is
+	//    waiting on wait_event_type='Lock' with pg_blocking_pids containing resolverPID on tenants.
+	// 4. Commit resTx so BulkConfirm unblocks and completes.
+	resTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin resolver tx: %v", err)
+	}
+	defer func() { _ = resTx.Rollback(ctx) }()
+
+	var resolverPID int32
+	if err := resTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&resolverPID); err != nil {
+		t.Fatalf("resolver pg_backend_pid: %v", err)
+	}
+	creditPay, errCredit := payRepo.WithTx(resTx).ResolveUnmatchedReceiptAsCredit(ctx, receiptID, ownerID, "race-credit-"+runSuffix, "t6 deadlock suite")
+	if isDeadlock(errCredit) {
+		t.Fatalf("DEADLOCK (40P01) in ResolveUnmatchedReceiptAsCredit: %v", errCredit)
+	}
+	if errCredit != nil || creditPay == nil {
+		t.Fatalf("ResolveUnmatchedReceiptAsCredit failed: pay=%v err=%v", creditPay, errCredit)
+	}
+
+	bulkDone := make(chan error, 1)
 	go func() {
-		defer cWg.Done()
-		<-cStart
-		_, errBulkC = bulkSvc.Confirm(ctx, payment.BulkConfirmRequest{
+		_, errB := bulkSvc.Confirm(ctx, payment.BulkConfirmRequest{
 			PropertyID: propID, ActorUserID: ownerID, ActorPhone: ownerPhone,
 			BatchRef: prevC.BatchRef, OTP: otpC, IdempotencyKey: "race-credit-bulk-" + runSuffix,
 		})
+		bulkDone <- errB
 	}()
-	go func() {
-		defer cWg.Done()
-		<-cStart
-		_, errCredit = payRepo.ResolveUnmatchedReceiptAsCredit(ctx, receiptID, ownerID, "race-credit-"+runSuffix, "t6 deadlock suite")
-	}()
-	close(cStart)
-	cWg.Wait()
 
-	if isDeadlock(errBulkC) || isDeadlock(errCredit) {
-		t.Fatalf("DEADLOCK (40P01) in unmatched-receipt credit race: bulk=%v credit=%v", errBulkC, errCredit)
+	observedLockWait := false
+	var observedQuery string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var blockedQuery string
+		qErr := pool.QueryRow(ctx, `
+			SELECT query
+			FROM pg_stat_activity
+			WHERE pid <> $1
+			  AND wait_event_type = 'Lock'
+			  AND array_position(pg_blocking_pids(pid), $1) IS NOT NULL
+			LIMIT 1`, resolverPID).Scan(&blockedQuery)
+		if qErr == nil && strings.Contains(strings.ToLower(blockedQuery), "tenants") {
+			observedLockWait = true
+			observedQuery = blockedQuery
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !observedLockWait {
+		t.Fatalf("did not observe BulkConfirm waiting on resolverPID=%d lock on tenants (last query=%q)", resolverPID, observedQuery)
+	}
+	t.Logf("[#17(d) lock contention observed] resolver_pid=%d blocked_query=%q", resolverPID, observedQuery)
+
+	if err := resTx.Commit(ctx); err != nil {
+		t.Fatalf("commit resolver tx: %v", err)
+	}
+	var errBulkC error
+	select {
+	case errBulkC = <-bulkDone:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("BulkConfirm did not finish within 10s after releasing resolver tx")
+	}
+
+	if isDeadlock(errBulkC) {
+		t.Fatalf("DEADLOCK (40P01) in BulkConfirm during unmatched-receipt credit race: %v", errBulkC)
 	}
 	if errBulkC != nil {
 		t.Fatalf("BulkConfirm in credit race failed: %v", errBulkC)
 	}
-	if errCredit != nil {
-		t.Fatalf("ResolveUnmatchedReceiptAsCredit in credit race failed: %v", errCredit)
+
+	// Verify ALL final financial-state invariants after the race:
+	// 1. dueCredit has status='paid' and exactly 1 cash payment for 40000 paise.
+	var dueCreditStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM public.dues WHERE id = $1 AND property_id = $2 AND tenant_id = $3`, dueCredit, propID, tenant1).Scan(&dueCreditStatus); err != nil || dueCreditStatus != "paid" {
+		t.Fatalf("dueCredit state invalid: status=%q err=%v", dueCreditStatus, err)
+	}
+	var cashPayID uuid.UUID
+	var cashAmt int64
+	var cashMatchedBy string
+	var cashIsUnapplied bool
+	var cashPayCnt int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE due_id = $1`, dueCredit).Scan(&cashPayCnt); err != nil || cashPayCnt != 1 {
+		t.Fatalf("expected exactly 1 cash payment on dueCredit, got %d (err=%v)", cashPayCnt, err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT id, amount, matched_by, is_unapplied
+		FROM public.payments
+		WHERE due_id = $1 AND property_id = $2 AND tenant_id = $3`, dueCredit, propID, tenant1).Scan(&cashPayID, &cashAmt, &cashMatchedBy, &cashIsUnapplied); err != nil {
+		t.Fatalf("fetch cash payment on dueCredit: %v", err)
+	}
+	if cashAmt != 40000 || cashMatchedBy != "cash" || cashIsUnapplied {
+		t.Fatalf("cash payment mismatch: amt=%d matched_by=%q is_unapplied=%v", cashAmt, cashMatchedBy, cashIsUnapplied)
+	}
+	var cashAllocSum int64
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount_paise), 0) FROM public.payment_allocations WHERE payment_id = $1 AND due_id = $2`, cashPayID, dueCredit).Scan(&cashAllocSum); err != nil || cashAllocSum != 40000 {
+		t.Fatalf("cash payment allocation sum = %d (err=%v), want 40000", cashAllocSum, err)
+	}
+
+	// 2. Receipt is resolved with action='credit' and references the newly created unapplied credit payment.
+	var recStatus, recAction string
+	var recPayID, recPropID, recTenantID uuid.UUID
+	if err := pool.QueryRow(ctx, `
+		SELECT status, resolution_action, payment_id, property_id, tenant_id
+		FROM public.unmatched_gateway_receipts
+		WHERE id = $1`, receiptID).Scan(&recStatus, &recAction, &recPayID, &recPropID, &recTenantID); err != nil {
+		t.Fatalf("query resolved receipt: %v", err)
+	}
+	if recStatus != string(domain.ReceiptStatusResolved) || recAction != string(domain.ReceiptActionCredit) || recPayID != creditPay.ID || recPropID != propID || recTenantID != tenant1 {
+		t.Fatalf("resolved receipt mismatch: status=%q action=%q payID=%s (want %s) propID=%s tenantID=%s",
+			recStatus, recAction, recPayID, creditPay.ID, recPropID, recTenantID)
+	}
+
+	// 3. Unapplied credit payment has due_id IS NULL, is_unapplied = TRUE, amount = 25000, expected ownership.
+	var crDueID *uuid.UUID
+	var crIsUnapplied bool
+	var crAmt int64
+	var crPropID, crTenantID uuid.UUID
+	if err := pool.QueryRow(ctx, `
+		SELECT due_id, is_unapplied, amount, property_id, tenant_id
+		FROM public.payments
+		WHERE id = $1`, creditPay.ID).Scan(&crDueID, &crIsUnapplied, &crAmt, &crPropID, &crTenantID); err != nil {
+		t.Fatalf("query unapplied credit payment: %v", err)
+	}
+	if crDueID != nil || !crIsUnapplied || crAmt != 25000 || crPropID != propID || crTenantID != tenant1 {
+		t.Fatalf("credit payment mismatch: dueID=%v isUnapplied=%v amt=%d propID=%s tenantID=%s",
+			crDueID, crIsUnapplied, crAmt, crPropID, crTenantID)
+	}
+
+	// 4. Tenant credit balance increased by exact 25000 paise.
+	var postCreditBalance int64
+	if err := pool.QueryRow(ctx, `SELECT credit_balance_paise FROM public.tenants WHERE id = $1 AND property_id = $2`, tenant1, propID).Scan(&postCreditBalance); err != nil {
+		t.Fatalf("query post-race tenant credit balance: %v", err)
+	}
+	if postCreditBalance != preCreditBalance+25000 {
+		t.Fatalf("tenant credit balance delta mismatch: pre=%d post=%d (want delta=25000)", preCreditBalance, postCreditBalance)
+	}
+
+	// 5. Ledger outbox contains entries for both the cash payment and unapplied credit payment.
+	var outboxCnt int
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM public.ledger_outbox_events
+		WHERE property_id = $1 AND source_id = ANY($2::uuid[])`,
+		propID, []uuid.UUID{cashPayID, creditPay.ID}).Scan(&outboxCnt); err != nil || outboxCnt != 2 {
+		t.Fatalf("expected 2 ledger_outbox_events (cash + credit), got %d (err=%v)", outboxCnt, err)
 	}
 }
