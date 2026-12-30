@@ -31,21 +31,22 @@ func TestRunDailyCleanup_FencedLeaseCancellationAndRetentionMatrix_LivePG(t *tes
 		t.Fatalf("migrate failed: %v", err)
 	}
 
-	// Ensure pgapp_maint role exists for WithinMaintTx verification (idempotent)
-	if _, err := pool.Exec(ctx, `
-		DO $$
-		BEGIN
-			IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pgapp_maint') THEN
-				CREATE ROLE pgapp_maint NOLOGIN NOSUPERUSER NOBYPASSRLS;
-			END IF;
-		END $$;
-		GRANT pgapp_maint TO CURRENT_USER;
-		GRANT USAGE ON SCHEMA public TO pgapp_maint;
-		GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO pgapp_maint;
-		GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO pgapp_maint;
-	`); err != nil {
+	// Verify migrated pgapp_maint role exists with least-privilege attributes and is settable (strictly read-only; never grant privileges or memberships here).
+	var rolSuper, rolBypassRLS, canSet bool
+	if err := pool.QueryRow(ctx, `
+		SELECT rolsuper, rolbypassrls, pg_has_role(current_user, 'pgapp_maint', 'SET')
+		FROM pg_roles WHERE rolname = 'pgapp_maint'
+	`).Scan(&rolSuper, &rolBypassRLS, &canSet); err != nil {
 		pool.Close()
-		t.Fatalf("setup pgapp_maint role: %v", err)
+		t.Fatalf("required migrated role pgapp_maint missing or unreadable (run migrations first): %v", err)
+	}
+	if rolSuper || rolBypassRLS {
+		pool.Close()
+		t.Fatalf("role pgapp_maint must be NOSUPERUSER NOBYPASSRLS (rolsuper=%v, rolbypassrls=%v)", rolSuper, rolBypassRLS)
+	}
+	if !canSet {
+		pool.Close()
+		t.Fatalf("current_user cannot SET ROLE pgapp_maint; check test connection privileges")
 	}
 
 	runID := uuid.NewString()[:8]
