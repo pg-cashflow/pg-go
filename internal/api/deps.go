@@ -126,6 +126,13 @@ type PaymentService interface {
 	CorrectPayment(ctx context.Context, in payment.CorrectPaymentInput) (*domain.FinancialCorrection, error)
 }
 
+// BulkCashService executes the hardened Preview -> StepUp -> Confirm workflow (ADR-038).
+type BulkCashService interface {
+	Preview(ctx context.Context, req payment.BulkPreviewRequest) (*payment.BulkPreviewResult, error)
+	StepUp(ctx context.Context, req payment.BulkStepUpRequest) (*payment.BulkStepUpResult, error)
+	Confirm(ctx context.Context, req payment.BulkConfirmRequest) (*payment.BulkConfirmResult, error)
+}
+
 // PropertyStore reads properties and verifies owner membership.
 type PropertyStore interface {
 	GetByID(ctx context.Context, id uuid.UUID) (*domain.Property, error)

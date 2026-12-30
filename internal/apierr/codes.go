@@ -72,6 +72,19 @@ const (
 	CodePaymentCheckoutPending       Code = "payment.checkoutPending"
 	CodePaymentCheckoutExpired       Code = "payment.checkoutExpired"
 
+	// Bulk Mark-Paid (ADR-038)
+	CodePaymentBulkInvalidRequest        Code = "payment.bulkInvalidRequest"
+	CodePaymentBulkInvalidDueCount       Code = "payment.bulkInvalidDueCount"
+	CodePaymentBulkInvalidDueID          Code = "payment.bulkInvalidDueID"
+	CodePaymentBulkDuplicateDue          Code = "payment.bulkDuplicateDue"
+	CodePaymentBulkInvalidDueSelection   Code = "payment.bulkInvalidDueSelection"
+	CodePaymentBulkBatchNotFound         Code = "payment.bulkBatchNotFound"
+	CodePaymentBulkStalePreview          Code = "payment.bulkStalePreview"
+	CodePaymentBulkGatewayIntentInFlight Code = "payment.bulkGatewayIntentInFlight"
+	CodePaymentBulkIdempotencyConflict   Code = "payment.bulkIdempotencyConflict"
+	CodePaymentBulkBatchAlreadyConfirmed Code = "payment.bulkBatchAlreadyConfirmed"
+	CodePaymentBulkPreviewExpired        Code = "payment.bulkPreviewExpired"
+
 	// Finance
 	CodeFinanceDuplicateRequest    Code = "finance.duplicateRequest"
 	CodeFinanceIdempotencyRequired Code = "finance.idempotencyRequired"
@@ -189,6 +202,17 @@ var AllCodes = []Code{
 	CodePaymentRefundNotEligible,
 	CodePaymentCheckoutPending,
 	CodePaymentCheckoutExpired,
+	CodePaymentBulkInvalidRequest,
+	CodePaymentBulkInvalidDueCount,
+	CodePaymentBulkInvalidDueID,
+	CodePaymentBulkDuplicateDue,
+	CodePaymentBulkInvalidDueSelection,
+	CodePaymentBulkBatchNotFound,
+	CodePaymentBulkStalePreview,
+	CodePaymentBulkGatewayIntentInFlight,
+	CodePaymentBulkIdempotencyConflict,
+	CodePaymentBulkBatchAlreadyConfirmed,
+	CodePaymentBulkPreviewExpired,
 
 	CodeFinanceDuplicateRequest,
 	CodeFinanceIdempotencyRequired,

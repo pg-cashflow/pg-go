@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/apierr"
 	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/payment"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
@@ -649,114 +651,166 @@ func aggregateFloor(fl *FloorOccupancy) {
 }
 
 type BulkMarkPaidPreviewRequest struct {
-	DueIDs []uuid.UUID `json:"due_ids" binding:"required"`
+	DueIDs []string `json:"due_ids"`
 }
 
-type EligibleDueItem struct {
-	DueID       uuid.UUID `json:"due_id"`
-	DueCode     string    `json:"due_code"`
-	TenantID    uuid.UUID `json:"tenant_id"`
-	TenantName  string    `json:"tenant_name,omitempty"`
-	AmountPaise int64     `json:"amount_paise"`
-	DueDate     string    `json:"due_date"`
+type BulkMarkPaidStepUpRequest struct {
+	BatchRef    string `json:"batch_ref"`
+	PayloadHash string `json:"payload_hash"`
 }
 
-type SkippedDueItem struct {
-	DueID  uuid.UUID `json:"due_id"`
-	Reason string    `json:"reason"`
+type BulkMarkPaidConfirmRequest struct {
+	BatchRef string `json:"batch_ref"`
+	OTP      string `json:"otp"`
+	Note     string `json:"note"`
 }
 
-// BulkMarkCashPaidPreview handles POST /owner/dues/bulk-mark-paid/preview.
-// Computes eligible pending dues and total amount, filtering out already paid or external dues.
+// respondBulkCashErr maps every known BulkCashService and auth OTP sentinel
+// independently to its exact registered HTTP status and apierr.Code.
+// Only unknown errors and unexpected database failures fall through to respondErr (sanitized 500).
+func respondBulkCashErr(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, payment.ErrBulkInvalidDueCount):
+		respondErr(c, clientErrWithCode(http.StatusUnprocessableEntity, "due_ids must contain between 1 and 50 items", apierr.CodePaymentBulkInvalidDueCount))
+	case errors.Is(err, payment.ErrBulkInvalidDueID):
+		respondErr(c, clientErrWithCode(http.StatusUnprocessableEntity, "one or more due_ids are not valid UUIDs", apierr.CodePaymentBulkInvalidDueID))
+	case errors.Is(err, payment.ErrBulkDuplicateDue):
+		respondErr(c, clientErrWithCode(http.StatusUnprocessableEntity, "due_ids must not contain duplicates", apierr.CodePaymentBulkDuplicateDue))
+	case errors.Is(err, payment.ErrBulkInvalidDueSelection):
+		// Exact non-leaking 404 contract for missing or cross-property dues.
+		c.JSON(http.StatusNotFound, gin.H{
+			"error":   "invalid_due_selection",
+			"message": "One or more selected dues are unavailable.",
+			"code":    apierr.CodePaymentBulkInvalidDueSelection,
+		})
+	case errors.Is(err, payment.ErrBulkBatchNotFound):
+		respondErr(c, clientErrWithCode(http.StatusNotFound, "bulk mark-paid batch not found", apierr.CodePaymentBulkBatchNotFound))
+	case errors.Is(err, payment.ErrBulkBatchForbidden):
+		respondErr(c, clientErrWithCode(http.StatusForbidden, "forbidden", apierr.CodeAuthForbidden))
+	case errors.Is(err, payment.ErrBulkStalePreview):
+		respondErr(c, clientErrWithCode(http.StatusConflict, "preview is stale; please preview again", apierr.CodePaymentBulkStalePreview))
+	case errors.Is(err, payment.ErrBulkGatewayIntentInFlight):
+		respondErr(c, clientErrWithCode(http.StatusConflict, "one or more selected dues have an active online payment or unresolved quarantine", apierr.CodePaymentBulkGatewayIntentInFlight))
+	case errors.Is(err, payment.ErrBulkIdempotencyConflict):
+		respondErr(c, clientErrWithCode(http.StatusConflict, "idempotency key already used with a different request payload", apierr.CodePaymentBulkIdempotencyConflict))
+	case errors.Is(err, payment.ErrBulkBatchAlreadyConfirmed):
+		respondErr(c, clientErrWithCode(http.StatusConflict, "bulk mark-paid batch has already been confirmed", apierr.CodePaymentBulkBatchAlreadyConfirmed))
+	case errors.Is(err, payment.ErrBulkPreviewExpired):
+		respondErr(c, clientErrWithCode(http.StatusGone, "bulk mark-paid preview has expired; please preview again", apierr.CodePaymentBulkPreviewExpired))
+	case errors.Is(err, auth.ErrInvalidOTP):
+		respondErr(c, clientErrWithCode(http.StatusUnauthorized, "invalid OTP", apierr.CodeAuthInvalidOtp))
+	case errors.Is(err, auth.ErrOTPExpired):
+		respondErr(c, clientErrWithCode(http.StatusUnauthorized, "OTP expired", apierr.CodeAuthOtpExpired))
+	case errors.Is(err, auth.ErrOTPLocked):
+		respondErr(c, clientErrWithCode(http.StatusUnauthorized, "OTP locked after too many failed attempts", apierr.CodeAuthOtpLocked))
+	case errors.Is(err, auth.ErrRateLimited):
+		respondErr(c, clientErrWithCode(http.StatusTooManyRequests, "please wait before requesting another code", apierr.CodeAuthRateLimited))
+	case errors.Is(err, auth.ErrNoDeliveryChannel):
+		respondErr(c, clientErrWithCode(http.StatusUnprocessableEntity, "no delivery channel available", apierr.CodeAuthNoDeliveryChannel))
+	default:
+		respondErr(c, err)
+	}
+}
+
+func (h *Handlers) resolveOwnerActorPhone(c *gin.Context, uid uuid.UUID) (string, bool) {
+	if h.UserStore == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "bulk mark-paid unavailable"})
+		return "", false
+	}
+	user, err := h.UserStore.GetByID(c.Request.Context(), uid)
+	if err != nil {
+		respondErr(c, err)
+		return "", false
+	}
+	if user == nil || strings.TrimSpace(user.Phone) == "" {
+		respondErr(c, clientErrWithCode(http.StatusUnprocessableEntity, "registered phone required for step-up authorization", apierr.CodeAuthNoDeliveryChannel))
+		return "", false
+	}
+	return strings.TrimSpace(user.Phone), true
+}
+
+// BulkMarkCashPaidPreview handles POST /api/owner/dues/bulk-mark-paid/preview.
+// Validates due_ids pre-DB (1..50, valid UUIDs, no duplicates), enforces property ownership,
+// fences active Cashfree intents/quarantine, and persists a durable 10-minute batch snapshot.
 func (h *Handlers) BulkMarkCashPaidPreview(c *gin.Context) {
 	pid, ok := propertyIDFromClaims(c)
 	if !ok {
 		return
 	}
+	uid, ok := userIDFromClaims(c)
+	if !ok {
+		return
+	}
+	if h.BulkCash == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "bulk mark-paid unavailable"})
+		return
+	}
 
 	var req BulkMarkPaidPreviewRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "due_ids required"})
-		return
-	}
-	if len(req.DueIDs) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "due_ids cannot be empty"})
-		return
-	}
-	const maxBulkMarkPaidDues = 200
-	if len(req.DueIDs) > maxBulkMarkPaidDues {
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("due_ids cannot exceed %d items", maxBulkMarkPaidDues)})
+	if err := c.ShouldBindJSON(&req); err != nil || req.DueIDs == nil {
+		respondErr(c, clientErrWithCode(http.StatusBadRequest, "due_ids array is required", apierr.CodePaymentBulkInvalidRequest))
 		return
 	}
 
-	ctx := c.Request.Context()
-	duesByID, err := loadDuesByID(ctx, h.DueStore, req.DueIDs)
-	if err != nil {
-		respondErr(c, err)
-		return
-	}
-
-	var tenantIDs []uuid.UUID
-	seenTenants := make(map[uuid.UUID]struct{})
-	for _, id := range req.DueIDs {
-		if due, ok := duesByID[id]; ok && due.PropertyID == pid && (due.Status == domain.DueStatusPending || due.Status == domain.DueStatusPartial) {
-			if _, seen := seenTenants[due.TenantID]; !seen {
-				seenTenants[due.TenantID] = struct{}{}
-				tenantIDs = append(tenantIDs, due.TenantID)
-			}
-		}
-	}
-	tenantsByID := loadTenantsByID(ctx, h.TenantStore, tenantIDs)
-
-	var eligible []EligibleDueItem
-	var skipped []SkippedDueItem
-	var totalPaise int64
-
-	for _, id := range req.DueIDs {
-		due, ok := duesByID[id]
-		if !ok || due.PropertyID != pid {
-			skipped = append(skipped, SkippedDueItem{DueID: id, Reason: "not_found"})
-			continue
-		}
-		if due.Status != domain.DueStatusPending && due.Status != domain.DueStatusPartial {
-			skipped = append(skipped, SkippedDueItem{DueID: id, Reason: string(due.Status)})
-			continue
-		}
-
-		tenantName := ""
-		if t, ok := tenantsByID[due.TenantID]; ok && t != nil {
-			tenantName = t.Name
-		}
-
-		eligible = append(eligible, EligibleDueItem{
-			DueID:       due.ID,
-			DueCode:     due.DueCode,
-			TenantID:    due.TenantID,
-			TenantName:  tenantName,
-			AmountPaise: due.Amount,
-			DueDate:     due.DueDate.Format("2006-01-02"),
-		})
-		totalPaise += int64(due.Amount)
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"eligible_count":      len(eligible),
-		"total_amount_paise":  totalPaise,
-		"total_amount_rupees": float64(totalPaise) / 100.0,
-		"eligible_dues":       eligible,
-		"skipped_dues":        skipped,
+	res, err := h.BulkCash.Preview(c.Request.Context(), payment.BulkPreviewRequest{
+		PropertyID:  pid,
+		ActorUserID: uid,
+		DueIDs:      req.DueIDs,
 	})
+	if err != nil {
+		respondBulkCashErr(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, res)
 }
 
-type BulkMarkPaidConfirmRequest struct {
-	DueIDs              []uuid.UUID `json:"due_ids" binding:"required"`
-	ConfirmedTotalPaise int64       `json:"confirmed_total_paise" binding:"required"`
-	Note                string      `json:"note"`
+// BulkMarkCashPaidStepUp handles POST /api/owner/dues/bulk-mark-paid/step-up.
+// Issues an explicit, batch-bound step-up OTP (purpose=bulk_mark_paid) to the authenticated owner's registered phone.
+func (h *Handlers) BulkMarkCashPaidStepUp(c *gin.Context) {
+	pid, ok := propertyIDFromClaims(c)
+	if !ok {
+		return
+	}
+	uid, ok := userIDFromClaims(c)
+	if !ok {
+		return
+	}
+	if h.BulkCash == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "bulk mark-paid unavailable"})
+		return
+	}
+
+	var req BulkMarkPaidStepUpRequest
+	if err := c.ShouldBindJSON(&req); err != nil ||
+		strings.TrimSpace(req.BatchRef) == "" ||
+		strings.TrimSpace(req.PayloadHash) == "" {
+		respondErr(c, clientErrWithCode(http.StatusBadRequest, "batch_ref and payload_hash are required", apierr.CodePaymentBulkInvalidRequest))
+		return
+	}
+
+	actorPhone, ok := h.resolveOwnerActorPhone(c, uid)
+	if !ok {
+		return
+	}
+
+	res, err := h.BulkCash.StepUp(c.Request.Context(), payment.BulkStepUpRequest{
+		PropertyID:  pid,
+		ActorUserID: uid,
+		ActorPhone:  actorPhone,
+		BatchRef:    strings.TrimSpace(req.BatchRef),
+		PayloadHash: strings.TrimSpace(req.PayloadHash),
+	})
+	if err != nil {
+		respondBulkCashErr(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, res)
 }
 
-// BulkMarkCashPaidConfirm handles POST /owner/dues/bulk-mark-paid/confirm.
-// Enforces that confirmed_total_paise matches the eligible dues total exactly,
-// then applies cash payments atomically under a shared batch_ref.
+// BulkMarkCashPaidConfirm handles POST /api/owner/dues/bulk-mark-paid/confirm.
+// Requires Idempotency-Key header plus batch_ref and step-up OTP; executes atomic settlement via BulkCashService.
 func (h *Handlers) BulkMarkCashPaidConfirm(c *gin.Context) {
 	pid, ok := propertyIDFromClaims(c)
 	if !ok {
@@ -766,78 +820,45 @@ func (h *Handlers) BulkMarkCashPaidConfirm(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if h.BulkCash == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "bulk mark-paid unavailable"})
+		return
+	}
+
+	idemKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if idemKey == "" || len(idemKey) > 128 {
+		respondErr(c, clientErrWithCode(http.StatusBadRequest, "Idempotency-Key header is required (max 128 characters)", apierr.CodePaymentBulkInvalidRequest))
+		return
+	}
 
 	var req BulkMarkPaidConfirmRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "due_ids and confirmed_total_paise required"})
-		return
-	}
-	if len(req.DueIDs) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "due_ids cannot be empty"})
-		return
-	}
-	const maxBulkMarkPaidDues = 200
-	if len(req.DueIDs) > maxBulkMarkPaidDues {
-		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("due_ids cannot exceed %d items", maxBulkMarkPaidDues)})
+	if err := c.ShouldBindJSON(&req); err != nil ||
+		strings.TrimSpace(req.BatchRef) == "" ||
+		strings.TrimSpace(req.OTP) == "" {
+		respondErr(c, clientErrWithCode(http.StatusBadRequest, "batch_ref and otp are required", apierr.CodePaymentBulkInvalidRequest))
 		return
 	}
 
-	ctx := c.Request.Context()
-	duesByID, err := loadDuesByID(ctx, h.DueStore, req.DueIDs)
-	if err != nil {
-		respondErr(c, err)
-		return
-	}
-	var eligibleDues []*domain.Due
-	var computedTotal int64
-
-	for _, id := range req.DueIDs {
-		due, ok := duesByID[id]
-		if !ok || due.PropertyID != pid {
-			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("due %s not found or property mismatch", id)})
-			return
-		}
-		if due.Status != domain.DueStatusPending && due.Status != domain.DueStatusPartial {
-			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("due %s is already settled (%s)", id, due.Status)})
-			return
-		}
-		eligibleDues = append(eligibleDues, due)
-		computedTotal += int64(due.Amount)
-	}
-
-	// Re-entered total check: strict protection against accidental click or data inflation
-	if computedTotal != req.ConfirmedTotalPaise {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": fmt.Sprintf("total amount mismatch: computed %d paise, confirmed %d paise", computedTotal, req.ConfirmedTotalPaise),
-		})
+	actorPhone, ok := h.resolveOwnerActorPhone(c, uid)
+	if !ok {
 		return
 	}
 
-	batchRef := fmt.Sprintf("bulk_cash_%s_%s", time.Now().UTC().Format("20060102150405"), uuid.New().String()[:8])
-	var settledPayments []*domain.Payment
-
-	for _, due := range eligibleDues {
-		note := req.Note
-		if note == "" {
-			note = fmt.Sprintf("Bulk cash collection (batch: %s)", batchRef)
-		} else {
-			note = fmt.Sprintf("%s (batch: %s)", note, batchRef)
-		}
-
-		p, err := h.Payments.MarkCashPaid(ctx, due.ID, due.Amount, uid, note)
-		if err != nil {
-			respondErr(c, paymentClientErr(err))
-			return
-		}
-		settledPayments = append(settledPayments, p)
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"batch_ref":           batchRef,
-		"settled_count":       len(settledPayments),
-		"total_settled_paise": computedTotal,
-		"payments":            settledPayments,
+	res, err := h.BulkCash.Confirm(c.Request.Context(), payment.BulkConfirmRequest{
+		PropertyID:     pid,
+		ActorUserID:    uid,
+		ActorPhone:     actorPhone,
+		BatchRef:       strings.TrimSpace(req.BatchRef),
+		OTP:            strings.TrimSpace(req.OTP),
+		Note:           req.Note,
+		IdempotencyKey: idemKey,
 	})
+	if err != nil {
+		respondBulkCashErr(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, res)
 }
 
 // escapeICalText escapes special characters according to RFC 5545 text rules

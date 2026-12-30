@@ -34,6 +34,7 @@ func registerOwnerRoutes(owner, ownerAuth *gin.RouterGroup, h *Handlers) {
 	ownerAuth.POST("/dues/:id/match", h.ManualMatch)
 	ownerAuth.POST("/dues/:id/mark-cash-paid", h.MarkCashPaid)
 	ownerAuth.POST("/dues/bulk-mark-paid/preview", h.BulkMarkCashPaidPreview)
+	ownerAuth.POST("/dues/bulk-mark-paid/step-up", h.UserOrIPRateLimit(3.0/60, 3), h.BulkMarkCashPaidStepUp)
 	ownerAuth.POST("/dues/bulk-mark-paid/confirm", h.BulkMarkCashPaidConfirm)
 	owner.GET("/dues/:id/qr", h.DueQR)
 	ownerAuth.POST("/dues/:id/qr", h.CreateDueQR)

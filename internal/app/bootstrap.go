@@ -512,6 +512,24 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 
 	outboxRepo := postgres.NewOutboxRepo(maintPool)
+	appBulkMarkPaidRepo := postgres.NewBulkMarkPaidRepo(appPool)
+	bulkCashSvc := payment.NewBulkCashService(payment.BulkCashConfig{
+		Pool:       appPool,
+		BulkRepo:   appBulkMarkPaidRepo,
+		DueRepo:    dueRepo,
+		TenantRepo: tenantRepo,
+		PayRepo:    paymentRepo,
+		EventRepo:  eventRepo,
+		OutboxRepo: outboxRepo,
+		OTP:        authSvc,
+	})
+	if cfg.FinanceEnabled {
+		bulkCashSvc.SetSettlementHook(func(ctx context.Context, p *domain.Payment, due *domain.Due) {
+			if err := financeSvc.MirrorPayment(ctx, p, due); err != nil {
+				logger.Error("LEDGER GAP: bulk settlement hook MirrorPayment failed", "payment_id", p.ID, "due_id", due.ID, "err", err)
+			}
+		})
+	}
 	notifRepo := postgres.NewNotificationRepo(maintPool)
 	notifSvc := notificationsvc.NewService(notifRepo)
 	resolver := notificationsvc.NewResolver(userRepo.WithPlatformOpsPool(platformOpsPool))
@@ -682,6 +700,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		Tenants:                         tenantSvc,
 		Billing:                         billingSvc,
 		Payments:                        paySvc,
+		BulkCash:                        bulkCashSvc,
 		Gamification:                    gamificationSvc,
 		GamificationStore:               gamificationRepo,
 		UserStore:                       userRepo,

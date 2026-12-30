@@ -39,6 +39,7 @@ type Deps struct {
 	Tenants   TenantService
 	Billing   BillingService
 	Payments  PaymentService
+	BulkCash  BulkCashService
 
 	PropertyStore    PropertyStore
 	TenantStore      TenantStore

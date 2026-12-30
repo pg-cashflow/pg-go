@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/pg-cashflow/pg-go/internal/apierr"
 	"github.com/pg-cashflow/pg-go/internal/auth"
 	"github.com/pg-cashflow/pg-go/internal/cashfree"
 	"github.com/pg-cashflow/pg-go/internal/collector"
@@ -460,25 +461,42 @@ func TestBulkMarkCashPaid_PreviewFiltersEligible(t *testing.T) {
 	propID := uuid.New()
 	userID := uuid.New()
 
-	ownerUser := &domain.User{ID: userID, PropertyID: &propID, Role: domain.RoleOwner}
+	ownerUser := &domain.User{ID: userID, PropertyID: &propID, Role: domain.RoleOwner, Phone: "+919800001234"}
 	token, _ := issueTestToken(jwtSecret, ownerUser)
 
 	due1 := uuid.New()
 	due2 := uuid.New()
 	due3 := uuid.New()
 	tenant1 := uuid.New()
+	exp := time.Now().UTC().Add(10 * time.Minute)
 
-	dues := map[uuid.UUID]*domain.Due{
-		due1: {ID: due1, PropertyID: propID, TenantID: tenant1, Amount: 100000, Status: domain.DueStatusPending, DueDate: time.Now()},
-		due2: {ID: due2, PropertyID: propID, TenantID: tenant1, Amount: 50000, Status: domain.DueStatusPartial, DueDate: time.Now()},
-		due3: {ID: due3, PropertyID: propID, TenantID: tenant1, Amount: 75000, Status: domain.DueStatusPaid, DueDate: time.Now()}, // Already paid
+	stub := &stubBulkCashService{
+		previewFn: func(_ context.Context, req payment.BulkPreviewRequest) (*payment.BulkPreviewResult, error) {
+			if req.PropertyID != propID || req.ActorUserID != userID {
+				t.Fatalf("unexpected identity: %+v", req)
+			}
+			return &payment.BulkPreviewResult{
+				BatchRef:           "bulk_cash_preview_1",
+				PayloadHash:        "hash_preview_1",
+				ExpiresAt:          &exp,
+				EligibleCount:      2,
+				ExpectedTotalPaise: 150000,
+				EligibleDues: []domain.BulkMarkPaidSnapshotItem{
+					{DueID: due1, TenantID: tenant1, AmountPaise: 100000, ExpectedStatus: domain.DueStatusPending},
+					{DueID: due2, TenantID: tenant1, AmountPaise: 50000, ExpectedStatus: domain.DueStatusPartial},
+				},
+				SkippedDues: []payment.BulkSkippedDue{
+					{DueID: due3, Reason: "paid"},
+				},
+			}, nil
+		},
 	}
 
 	h := &Handlers{
 		Deps: Deps{
-			JWTSecret:   jwtSecret,
-			DueStore:    &dashboardDueStore{dues: dues},
-			TenantStore: &dashboardTenantStore{tenants: map[uuid.UUID]*domain.Tenant{tenant1: {ID: tenant1, Name: "Test Tenant"}}},
+			JWTSecret: jwtSecret,
+			BulkCash:  stub,
+			UserStore: &stubBulkUserStore{users: map[uuid.UUID]*domain.User{userID: ownerUser}},
 		},
 	}
 
@@ -497,52 +515,36 @@ func TestBulkMarkCashPaid_PreviewFiltersEligible(t *testing.T) {
 		t.Fatalf("expected 200 OK, got %d: %s", w.Code, w.Body.String())
 	}
 
-	var res struct {
-		EligibleCount     int     `json:"eligible_count"`
-		TotalAmountPaise  int64   `json:"total_amount_paise"`
-		TotalAmountRupees float64 `json:"total_amount_rupees"`
-		SkippedDues       []struct {
-			DueID  string `json:"due_id"`
-			Reason string `json:"reason"`
-		} `json:"skipped_dues"`
-	}
+	var res payment.BulkPreviewResult
 	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 
-	if res.EligibleCount != 2 {
-		t.Errorf("expected 2 eligible dues, got %d", res.EligibleCount)
+	if res.BatchRef != "bulk_cash_preview_1" || res.PayloadHash != "hash_preview_1" {
+		t.Errorf("unexpected batch metadata: %+v", res)
 	}
-	if res.TotalAmountPaise != 150000 {
-		t.Errorf("expected 150000 paise (100000+50000), got %d", res.TotalAmountPaise)
-	}
-	expectedRupees := float64(res.TotalAmountPaise) / 100.0
-	if res.TotalAmountRupees != expectedRupees || res.TotalAmountRupees != 1500.0 {
-		t.Errorf("expected %.2f rupees, got %.2f (paise: %d)", expectedRupees, res.TotalAmountRupees, res.TotalAmountPaise)
+	if res.EligibleCount != 2 || res.ExpectedTotalPaise != 150000 {
+		t.Errorf("expected 2 eligible / 150000 paise, got %d / %d", res.EligibleCount, res.ExpectedTotalPaise)
 	}
 	if len(res.SkippedDues) != 1 || res.SkippedDues[0].Reason != "paid" {
 		t.Errorf("expected 1 skipped paid due, got %+v", res.SkippedDues)
 	}
 }
 
-func TestBulkMarkCashPaid_ConfirmRejectsMismatchedTotal(t *testing.T) {
+func TestBulkMarkCashPaid_ConfirmRejectsMissingIdempotencyKey(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	jwtSecret := "test_secret_bulk_confirm_err"
 	propID := uuid.New()
 	userID := uuid.New()
 
-	ownerUser := &domain.User{ID: userID, PropertyID: &propID, Role: domain.RoleOwner}
+	ownerUser := &domain.User{ID: userID, PropertyID: &propID, Role: domain.RoleOwner, Phone: "+919800001235"}
 	token, _ := issueTestToken(jwtSecret, ownerUser)
-
-	dueID := uuid.New()
-	dues := map[uuid.UUID]*domain.Due{
-		dueID: {ID: dueID, PropertyID: propID, Amount: 100000, Status: domain.DueStatusPending},
-	}
 
 	h := &Handlers{
 		Deps: Deps{
 			JWTSecret: jwtSecret,
-			DueStore:  &dashboardDueStore{dues: dues},
+			BulkCash:  &stubBulkCashService{},
+			UserStore: &stubBulkUserStore{users: map[uuid.UUID]*domain.User{userID: ownerUser}},
 		},
 	}
 
@@ -550,8 +552,7 @@ func TestBulkMarkCashPaid_ConfirmRejectsMismatchedTotal(t *testing.T) {
 	ownerGroup := r.Group("/owner", auth.RequireOwner(jwtSecret, nil))
 	ownerGroup.POST("/dues/bulk-mark-paid/confirm", h.BulkMarkCashPaidConfirm)
 
-	// User types 90,000 instead of 100,000 -> mismatch protection must trigger
-	body := fmt.Sprintf(`{"due_ids":["%s"], "confirmed_total_paise": 90000}`, dueID)
+	body := `{"batch_ref":"bulk_cash_1","otp":"123456"}`
 	req := httptest.NewRequest(http.MethodPost, "/owner/dues/bulk-mark-paid/confirm", bytes.NewBufferString(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
@@ -559,10 +560,10 @@ func TestBulkMarkCashPaid_ConfirmRejectsMismatchedTotal(t *testing.T) {
 	r.ServeHTTP(w, req)
 
 	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 Bad Request for mismatched total, got %d: %s", w.Code, w.Body.String())
+		t.Fatalf("expected 400 Bad Request for missing Idempotency-Key, got %d: %s", w.Code, w.Body.String())
 	}
-	if !strings.Contains(w.Body.String(), "total amount mismatch") {
-		t.Errorf("expected mismatch error message, got %s", w.Body.String())
+	if !strings.Contains(w.Body.String(), string(apierr.CodePaymentBulkInvalidRequest)) {
+		t.Errorf("expected %s code, got %s", apierr.CodePaymentBulkInvalidRequest, w.Body.String())
 	}
 }
 
@@ -572,30 +573,31 @@ func TestBulkMarkCashPaid_ConfirmAppliesPayments(t *testing.T) {
 	propID := uuid.New()
 	userID := uuid.New()
 
-	ownerUser := &domain.User{ID: userID, PropertyID: &propID, Role: domain.RoleOwner}
+	ownerUser := &domain.User{ID: userID, PropertyID: &propID, Role: domain.RoleOwner, Phone: "+919800001236"}
 	token, _ := issueTestToken(jwtSecret, ownerUser)
 
-	due1 := uuid.New()
-	due2 := uuid.New()
-	dues := map[uuid.UUID]*domain.Due{
-		due1: {ID: due1, PropertyID: propID, Amount: 50000, Status: domain.DueStatusPending},
-		due2: {ID: due2, PropertyID: propID, Amount: 75000, Status: domain.DueStatusPending},
-	}
-
-	var paidCount int
-	// Override MarkCashPaid
-	payStub := &testMarkCashPaidService{
-		onMarkPaid: func(dueID uuid.UUID, amt int64, uid uuid.UUID, note string) (*domain.Payment, error) {
-			paidCount++
-			return &domain.Payment{ID: uuid.New(), DueID: dueID, Amount: amt, MatchedBy: domain.MatchedByCash}, nil
+	p1, p2 := uuid.New(), uuid.New()
+	now := time.Now().UTC()
+	stub := &stubBulkCashService{
+		confirmFn: func(_ context.Context, req payment.BulkConfirmRequest) (*payment.BulkConfirmResult, error) {
+			if req.BatchRef != "bulk_cash_ok_1" || req.OTP != "654321" || req.IdempotencyKey != "idem-confirm-ok" {
+				t.Fatalf("unexpected confirm request: %+v", req)
+			}
+			return &payment.BulkConfirmResult{
+				BatchRef:          req.BatchRef,
+				SettledCount:      2,
+				TotalSettledPaise: 125000,
+				PaymentIDs:        []uuid.UUID{p1, p2},
+				ConfirmedAt:       now,
+			}, nil
 		},
 	}
 
 	h := &Handlers{
 		Deps: Deps{
 			JWTSecret: jwtSecret,
-			DueStore:  &dashboardDueStore{dues: dues},
-			Payments:  payStub,
+			BulkCash:  stub,
+			UserStore: &stubBulkUserStore{users: map[uuid.UUID]*domain.User{userID: ownerUser}},
 		},
 	}
 
@@ -603,10 +605,11 @@ func TestBulkMarkCashPaid_ConfirmAppliesPayments(t *testing.T) {
 	ownerGroup := r.Group("/owner", auth.RequireOwner(jwtSecret, nil))
 	ownerGroup.POST("/dues/bulk-mark-paid/confirm", h.BulkMarkCashPaidConfirm)
 
-	body := fmt.Sprintf(`{"due_ids":["%s", "%s"], "confirmed_total_paise": 125000, "note": "Cash handover"}`, due1, due2)
+	body := `{"batch_ref":"bulk_cash_ok_1","otp":"654321","note":"Cash handover"}`
 	req := httptest.NewRequest(http.MethodPost, "/owner/dues/bulk-mark-paid/confirm", bytes.NewBufferString(body))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "idem-confirm-ok")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 
@@ -614,17 +617,13 @@ func TestBulkMarkCashPaid_ConfirmAppliesPayments(t *testing.T) {
 		t.Fatalf("expected 200 OK, got %d: %s", w.Code, w.Body.String())
 	}
 
-	var res struct {
-		BatchRef          string `json:"batch_ref"`
-		SettledCount      int    `json:"settled_count"`
-		TotalSettledPaise int64  `json:"total_settled_paise"`
-	}
+	var res payment.BulkConfirmResult
 	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
 
-	if res.SettledCount != 2 || paidCount != 2 {
-		t.Errorf("expected 2 settled dues, got %d (paidCount: %d)", res.SettledCount, paidCount)
+	if res.SettledCount != 2 || len(res.PaymentIDs) != 2 {
+		t.Errorf("expected 2 settled dues, got %+v", res)
 	}
 	if res.TotalSettledPaise != 125000 {
 		t.Errorf("expected total 125000 paise, got %d", res.TotalSettledPaise)
