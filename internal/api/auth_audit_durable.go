@@ -62,8 +62,20 @@ func (o *AuthAuditDurableOutbox) SetOrphanGrace(d time.Duration) {
 // events from spoolPath if it exists on disk. Passing an empty spoolPath creates
 // an in-memory-only buffer (useful for unit tests that do not test crash recovery).
 func NewAuthAuditDurableOutbox(spoolPath string) (*AuthAuditDurableOutbox, error) {
+	trimmed := strings.TrimSpace(spoolPath)
+	if trimmed != "" {
+		absPath, err := filepath.Abs(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("auth audit outbox resolve path: %w", err)
+		}
+		trimmed = filepath.Clean(absPath)
+		base := filepath.Base(trimmed)
+		if base == "." || base == ".." || base == string(filepath.Separator) || base == "" {
+			return nil, fmt.Errorf("auth audit outbox invalid spool path %q", spoolPath)
+		}
+	}
 	o := &AuthAuditDurableOutbox{
-		spoolPath:   strings.TrimSpace(spoolPath),
+		spoolPath:   trimmed,
 		orphanGrace: 60 * time.Second,
 	}
 	if o.spoolPath != "" {
@@ -348,14 +360,25 @@ func (o *AuthAuditDurableOutbox) Flush(ctx context.Context, store AuthAuditStore
 }
 
 func (o *AuthAuditDurableOutbox) rewriteSpoolLocked() error {
+	dir := filepath.Dir(o.spoolPath)
+	base := filepath.Base(o.spoolPath)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
 	if len(o.pending) == 0 {
-		if err := os.Remove(o.spoolPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := root.Remove(base); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return syncParentDir(o.spoolPath)
 	}
 	tmpPath := o.spoolPath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err := validateExistingSpoolFile(tmpPath); err != nil {
+		return err
+	}
+	f, err := root.OpenFile(base+".tmp", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}

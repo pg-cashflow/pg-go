@@ -282,6 +282,58 @@ func TestAuthAuditDurableOutbox_FlushPropagatesRewriteError(t *testing.T) {
 	}
 }
 
+func TestAuthAuditDurableOutbox_FlushRejectsSymlinkTmpPath(t *testing.T) {
+	tmp := t.TempDir()
+	spoolPath := filepath.Join(tmp, "audit.jsonl")
+	outbox, err := NewAuthAuditDurableOutbox(spoolPath)
+	if err != nil {
+		t.Fatalf("NewAuthAuditDurableOutbox error: %v", err)
+	}
+	if err := outbox.Enqueue(postgres.AuthAuditEvent{ID: uuid.New(), EventType: "auth.login", Outcome: "success"}); err != nil {
+		t.Fatalf("Enqueue 1 error: %v", err)
+	}
+	if err := outbox.Enqueue(postgres.AuthAuditEvent{ID: uuid.New(), EventType: "auth.logout", Outcome: "success"}); err != nil {
+		t.Fatalf("Enqueue 2 error: %v", err)
+	}
+
+	target := filepath.Join(tmp, "victim.txt")
+	if err := os.WriteFile(target, []byte("untouched"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	if err := os.Symlink(target, spoolPath+".tmp"); err != nil {
+		t.Skipf("symlink creation unavailable in this environment: %v", err)
+	}
+
+	store := &failingAuthAuditStore{failOnCall: 2, failErr: errors.New("db interrupted")}
+	recovered, flushErr := outbox.Flush(context.Background(), store)
+	if recovered != 1 {
+		t.Fatalf("expected 1 recovered event before DB error, got %d", recovered)
+	}
+	if flushErr == nil || !strings.Contains(flushErr.Error(), "rewrite spool") {
+		t.Fatalf("expected flush error to reject symlink tmpPath, got: %v", flushErr)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read victim target: %v", err)
+	}
+	if string(got) != "untouched" {
+		t.Fatalf("victim symlink target was modified: %q", string(got))
+	}
+}
+
+func TestAuthAuditDurableOutbox_InitNormalizesSpoolPath(t *testing.T) {
+	tmp := t.TempDir()
+	unclean := filepath.Join(tmp, "sub", "..", "audit.jsonl")
+	outbox, err := NewAuthAuditDurableOutbox(unclean)
+	if err != nil {
+		t.Fatalf("NewAuthAuditDurableOutbox error: %v", err)
+	}
+	want := filepath.Clean(filepath.Join(tmp, "audit.jsonl"))
+	if outbox.spoolPath != want {
+		t.Fatalf("spoolPath = %q, want %q", outbox.spoolPath, want)
+	}
+}
+
 func TestNewRouter_RequiresAuthAuditOutboxInStagingAndProd(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, env := range []string{"staging", "production"} {
