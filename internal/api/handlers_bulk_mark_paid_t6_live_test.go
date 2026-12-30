@@ -255,14 +255,37 @@ func TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG(t *testing.T) {
 		postgres.NewOTPRepo(pool), userRepo, postgres.NewTenantRepo(pool),
 		postgres.NewPropertyRepo(pool), sms, jwtSecret, otpSecret,
 	)
+	baseDSN410 := testutil.RequireValidatedDB(t, 15*time.Second)
+	u410, err := url.Parse(baseDSN410)
+	if err != nil {
+		t.Fatalf("parse baseDSN410: %v", err)
+	}
+	q410 := u410.Query()
+	q410.Set("application_name", "t6-bulk-confirm-410")
+	u410.RawQuery = q410.Encode()
+	cfg410, err := pgxpool.ParseConfig(u410.String())
+	if err != nil {
+		t.Fatalf("parse confirmPool410 config: %v", err)
+	}
+	cfg410.ConnConfig.RuntimeParams["application_name"] = "t6-bulk-confirm-410"
+	confirmPool410, err := pgxpool.NewWithConfig(ctx, cfg410)
+	if err != nil {
+		t.Fatalf("open confirmPool410: %v", err)
+	}
+	t.Cleanup(confirmPool410.Close)
+	var appName410 string
+	if err := confirmPool410.QueryRow(ctx, `SELECT current_setting('application_name')`).Scan(&appName410); err != nil || appName410 != "t6-bulk-confirm-410" {
+		t.Fatalf("confirmPool410 application_name=%q (err=%v), want %q", appName410, err, "t6-bulk-confirm-410")
+	}
+
 	bulkSvc := payment.NewBulkCashService(payment.BulkCashConfig{
-		Pool:       pool,
-		BulkRepo:   postgres.NewBulkMarkPaidRepo(pool),
-		DueRepo:    postgres.NewDueRepo(pool),
-		TenantRepo: postgres.NewTenantRepo(pool),
-		PayRepo:    postgres.NewPaymentRepo(pool),
-		EventRepo:  postgres.NewEventRepo(pool),
-		OutboxRepo: postgres.NewOutboxRepo(pool),
+		Pool:       confirmPool410,
+		BulkRepo:   postgres.NewBulkMarkPaidRepo(confirmPool410),
+		DueRepo:    postgres.NewDueRepo(confirmPool410),
+		TenantRepo: postgres.NewTenantRepo(confirmPool410),
+		PayRepo:    postgres.NewPaymentRepo(confirmPool410),
+		EventRepo:  postgres.NewEventRepo(confirmPool410),
+		OutboxRepo: postgres.NewOutboxRepo(confirmPool410),
 		OTP:        authSvc,
 		Now: func() time.Time {
 			if previewShortTTL.Load() {
@@ -331,21 +354,24 @@ func TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG(t *testing.T) {
 		done <- doPost("/api/owner/dues/bulk-mark-paid/confirm", confBody, "t6-race410-"+runSuffix)
 	}()
 
-	// 5. Deterministically observe Confirm backend blocked by holderPID in pg_stat_activity
+	// 5. Deterministically observe the exact t6-bulk-confirm-410 backend blocked by holderPID in pg_stat_activity
 	observedWait := false
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		var blockedCnt int
 		if err := pool.QueryRow(ctx, `
 			SELECT COUNT(*) FROM pg_stat_activity
-			WHERE pid <> $1 AND array_position(pg_blocking_pids(pid), $1) IS NOT NULL`, holderPID).Scan(&blockedCnt); err == nil && blockedCnt > 0 {
+			WHERE pid <> $1
+			  AND application_name = 't6-bulk-confirm-410'
+			  AND wait_event_type = 'Lock'
+			  AND array_position(pg_blocking_pids(pid), $1) IS NOT NULL`, holderPID).Scan(&blockedCnt); err == nil && blockedCnt > 0 {
 			observedWait = true
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	if !observedWait {
-		t.Fatalf("did not observe Confirm backend waiting on holderPID=%d in pg_stat_activity", holderPID)
+		t.Fatalf("did not observe t6-bulk-confirm-410 backend waiting on holderPID=%d in pg_stat_activity", holderPID)
 	}
 
 	// 6. Wait until PostgreSQL clock_timestamp() passes prev.ExpiresAt, then release holdTx

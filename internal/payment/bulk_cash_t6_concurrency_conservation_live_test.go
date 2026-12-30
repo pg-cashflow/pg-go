@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -584,11 +585,11 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 	if errClaim == nil && (errB1 == nil || errB2 == nil) {
 		t.Fatalf("mutual exclusion violated: ClaimInitiatingIntent AND bulk batch both succeeded on due1 (claim=%v b1=%v b2=%v)", errClaim, errB1, errB2)
 	}
-	// Any non-nil bulk error must be a recognized contention/fencing error, never an unexpected DB failure.
+	// Any non-nil bulk error must be a recognized race outcome (stale preview or in-flight gateway intent),
+	// never ErrBulkBatchAlreadyConfirmed (neither batch was previously confirmed) or an unexpected DB failure.
 	isExpectedBulkContention := func(err error) bool {
 		return errors.Is(err, payment.ErrBulkStalePreview) ||
-			errors.Is(err, payment.ErrBulkGatewayIntentInFlight) ||
-			errors.Is(err, payment.ErrBulkBatchAlreadyConfirmed)
+			errors.Is(err, payment.ErrBulkGatewayIntentInFlight)
 	}
 	for name, e := range map[string]error{"batch1": errB1, "batch2": errB2} {
 		if e != nil && !isExpectedBulkContention(e) {
@@ -596,13 +597,19 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 		}
 	}
 	// Validate ClaimInitiatingIntent return values AND any non-nil error strictly.
-	var due1Status string
+	var due1Status, due2Status string
 	if err := pool.QueryRow(ctx, `SELECT status FROM public.dues WHERE id = $1`, due1).Scan(&due1Status); err != nil {
 		t.Fatalf("query due1 status: %v", err)
 	}
-	var due1PayCnt int
+	if err := pool.QueryRow(ctx, `SELECT status FROM public.dues WHERE id = $1`, due2).Scan(&due2Status); err != nil {
+		t.Fatalf("query due2 status: %v", err)
+	}
+	var due1PayCnt, due2PayCnt int
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE due_id = $1`, due1).Scan(&due1PayCnt); err != nil {
 		t.Fatalf("count due1 payments: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE due_id = $1`, due2).Scan(&due2PayCnt); err != nil {
+		t.Fatalf("count due2 payments: %v", err)
 	}
 	var due1ActiveIntentCnt int
 	if err := pool.QueryRow(ctx, `
@@ -623,13 +630,16 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 		if claimedIntent == nil || claimIsReused || claimIsInFlight {
 			t.Fatalf("ClaimInitiatingIntent returned nil error but invalid new-claim tuple: intent=%v isReused=%v isInFlight=%v", claimedIntent, claimIsReused, claimIsInFlight)
 		}
-		if due1Status != "pending" || due1PayCnt != 0 || due1ActiveIntentCnt != 1 {
-			t.Fatalf("claim winner DB state invalid: due1Status=%q due1PayCnt=%d activeIntents=%d", due1Status, due1PayCnt, due1ActiveIntentCnt)
+		if due1Status != "pending" || due1PayCnt != 0 || due1ActiveIntentCnt != 1 || due2Status != "pending" || due2PayCnt != 0 {
+			t.Fatalf("claim winner DB state invalid: due1=%q(pay=%d,activeIntents=%d) due2=%q(pay=%d)", due1Status, due1PayCnt, due1ActiveIntentCnt, due2Status, due2PayCnt)
 		}
 		if batch1Status == "confirmed" || batch2Status == "confirmed" {
 			t.Fatalf("claim won but bulk batch is confirmed: b1=%q b2=%q", batch1Status, batch2Status)
 		}
 	} else {
+		if claimedIntent != nil || claimIsReused || claimIsInFlight {
+			t.Fatalf("unexpected failed claim result: intent=%v reused=%v inFlight=%v", claimedIntent, claimIsReused, claimIsInFlight)
+		}
 		// When a bulk batch won due1, ClaimInitiatingIntent MUST fail with ErrPaymentIntentDueNotPayable
 		// (never an RLS, connection, or unexpected DB error).
 		if !errors.Is(errClaim, postgres.ErrPaymentIntentDueNotPayable) {
@@ -638,8 +648,28 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 		if errB1 != nil && errB2 != nil {
 			t.Fatalf("ClaimInitiatingIntent lost with ErrPaymentIntentDueNotPayable, yet neither bulk batch succeeded: b1=%v b2=%v claim=%v", errB1, errB2, errClaim)
 		}
-		if due1Status != "paid" || due1PayCnt != 1 || due1ActiveIntentCnt != 0 {
-			t.Fatalf("bulk winner DB state invalid: due1Status=%q due1PayCnt=%d activeIntents=%d", due1Status, due1PayCnt, due1ActiveIntentCnt)
+		// Atomic winning batch contains BOTH due1 (50000) and due2 (60000): verify both are paid with matching payments and allocations.
+		if due1Status != "paid" || due1PayCnt != 1 || due1ActiveIntentCnt != 0 || due2Status != "paid" || due2PayCnt != 1 {
+			t.Fatalf("bulk winner DB state invalid: due1=%q(pay=%d,activeIntents=%d) due2=%q(pay=%d)", due1Status, due1PayCnt, due1ActiveIntentCnt, due2Status, due2PayCnt)
+		}
+		for _, want := range []struct {
+			dueID uuid.UUID
+			amt   int64
+		}{
+			{due1, 50000},
+			{due2, 60000},
+		} {
+			var payID uuid.UUID
+			var payAmt, allocSum int64
+			if err := pool.QueryRow(ctx, `SELECT id, amount FROM public.payments WHERE due_id = $1 AND property_id = $2`, want.dueID, propID).Scan(&payID, &payAmt); err != nil {
+				t.Fatalf("fetch bulk winner payment for due %s: %v", want.dueID, err)
+			}
+			if payAmt != want.amt {
+				t.Fatalf("bulk winner payment amount for due %s = %d, want %d", want.dueID, payAmt, want.amt)
+			}
+			if err := pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount_paise), 0) FROM public.payment_allocations WHERE payment_id = $1 AND due_id = $2`, payID, want.dueID).Scan(&allocSum); err != nil || allocSum != want.amt {
+				t.Fatalf("bulk winner allocation sum for due %s = %d (err=%v), want %d", want.dueID, allocSum, err, want.amt)
+			}
 		}
 		if (batch1Status == "confirmed") == (batch2Status == "confirmed") {
 			t.Fatalf("expected exactly one confirmed bulk batch, got b1=%q b2=%q", batch1Status, batch2Status)
@@ -800,9 +830,45 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 		t.Fatalf("ResolveUnmatchedReceiptAsCredit failed: pay=%v err=%v", creditPay, errCredit)
 	}
 
+	// Dedicated BulkConfirm pool tagged with application_name='t6-bulk-confirm' via pgxpool.ParseConfig
+	// (bypassing NewPool's default application_name override) so pg_stat_activity unambiguously
+	// identifies the BulkCashService.Confirm backend waiting on resolverPID.
+	baseDSNC := testutil.RequireValidatedDB(t, 15*time.Second)
+	uC, err := url.Parse(baseDSNC)
+	if err != nil {
+		t.Fatalf("parse baseDSNC: %v", err)
+	}
+	qC := uC.Query()
+	qC.Set("application_name", "t6-bulk-confirm")
+	uC.RawQuery = qC.Encode()
+	cfgC, err := pgxpool.ParseConfig(uC.String())
+	if err != nil {
+		t.Fatalf("parse confirmPoolC config: %v", err)
+	}
+	cfgC.ConnConfig.RuntimeParams["application_name"] = "t6-bulk-confirm"
+	confirmPoolC, err := pgxpool.NewWithConfig(ctx, cfgC)
+	if err != nil {
+		t.Fatalf("open confirmPoolC: %v", err)
+	}
+	t.Cleanup(confirmPoolC.Close)
+	var appNameC string
+	if err := confirmPoolC.QueryRow(ctx, `SELECT current_setting('application_name')`).Scan(&appNameC); err != nil || appNameC != "t6-bulk-confirm" {
+		t.Fatalf("confirmPoolC application_name=%q (err=%v), want %q", appNameC, err, "t6-bulk-confirm")
+	}
+	bulkSvcC := payment.NewBulkCashService(payment.BulkCashConfig{
+		Pool:       confirmPoolC,
+		BulkRepo:   postgres.NewBulkMarkPaidRepo(confirmPoolC),
+		DueRepo:    postgres.NewDueRepo(confirmPoolC),
+		TenantRepo: postgres.NewTenantRepo(confirmPoolC),
+		PayRepo:    postgres.NewPaymentRepo(confirmPoolC),
+		EventRepo:  postgres.NewEventRepo(confirmPoolC),
+		OutboxRepo: postgres.NewOutboxRepo(confirmPoolC),
+		OTP:        authSvc,
+	})
+
 	bulkDone := make(chan error, 1)
 	go func() {
-		_, errB := bulkSvc.Confirm(ctx, payment.BulkConfirmRequest{
+		_, errB := bulkSvcC.Confirm(ctx, payment.BulkConfirmRequest{
 			PropertyID: propID, ActorUserID: ownerID, ActorPhone: ownerPhone,
 			BatchRef: prevC.BatchRef, OTP: otpC, IdempotencyKey: "race-credit-bulk-" + runSuffix,
 		})
@@ -818,6 +884,7 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 			SELECT query
 			FROM pg_stat_activity
 			WHERE pid <> $1
+			  AND application_name = 't6-bulk-confirm'
 			  AND wait_event_type = 'Lock'
 			  AND array_position(pg_blocking_pids(pid), $1) IS NOT NULL
 			LIMIT 1`, resolverPID).Scan(&blockedQuery)
@@ -829,9 +896,9 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	if !observedLockWait {
-		t.Fatalf("did not observe BulkConfirm waiting on resolverPID=%d lock on tenants (last query=%q)", resolverPID, observedQuery)
+		t.Fatalf("did not observe t6-bulk-confirm waiting on resolverPID=%d lock on tenants (last query=%q)", resolverPID, observedQuery)
 	}
-	t.Logf("[#17(d) lock contention observed] resolver_pid=%d blocked_query=%q", resolverPID, observedQuery)
+	t.Logf("[#17(d) lock contention observed] app=t6-bulk-confirm resolver_pid=%d blocked_query=%q", resolverPID, observedQuery)
 
 	if err := resTx.Commit(ctx); err != nil {
 		t.Fatalf("commit resolver tx: %v", err)

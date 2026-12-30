@@ -185,12 +185,12 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 	t.Logf("[#19 baseline] payments_rows=%d heap_size=%s total_size=%s mig_pid=%d", payRowCount, payRelSize, payTotalSize, migPID)
 
 	var writeSeq atomic.Int64
-	type writerSlot struct {
-		dueID    uuid.UUID
+	type writerBatchSlot struct {
 		batchRef string
+		dueIDs   []uuid.UUID
 	}
-	var writerSlots []writerSlot
-	var writerSlotIdx atomic.Int64
+	var writerBatches []writerBatchSlot
+	var writerBatchIdx atomic.Int64
 	var qualifyingWritesMode atomic.Bool
 
 	runStep := func(migFile string, expectShareUpdateExcl bool, maxStallBound time.Duration) int64 {
@@ -204,6 +204,7 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		}
 
 		stop := make(chan struct{})
+		writersStart := make(chan struct{})
 		var reads, writes, qualWrites, errs, obsErrs, blockedByMig atomic.Int64
 		var maxReadNs, maxWriteNs atomic.Int64
 		var lockMu sync.Mutex
@@ -244,11 +245,16 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 				}
 			}()
 		}
-		// 2 OLTP writers
+		// 2 OLTP writers (gated by writersStart so zero qualifying writes leak before counter reset)
 		for w := 0; w < 2; w++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				select {
+				case <-writersStart:
+				case <-stop:
+					return
+				}
 				for {
 					select {
 					case <-stop:
@@ -256,21 +262,65 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 					default:
 						start := time.Now()
 						if qualifyingWritesMode.Load() {
-							idx := int(writerSlotIdx.Add(1) - 1)
-							if idx >= len(writerSlots) {
+							idx := int(writerBatchIdx.Add(1) - 1)
+							if idx >= len(writerBatches) {
 								errs.Add(1)
 								return
 							}
-							slot := writerSlots[idx]
-							payID := uuid.New()
-							if _, err := pool.Exec(ctx, `
-								INSERT INTO public.payments (id, property_id, tenant_id, due_id, amount, matched_by, provider, batch_ref, matched_at, created_at)
-								VALUES ($1, $2, $3, $4, 50000, 'cash', 'manual', $5, NOW(), NOW())`,
-								payID, propID, tenantID, slot.dueID, slot.batchRef); err != nil {
+							wb := writerBatches[idx]
+							tx, txErr := pool.Begin(ctx)
+							if txErr != nil {
+								errs.Add(1)
+								continue
+							}
+							var commitErr error
+							// Atomic completed bulk batch settlement: 50 payments + allocations + 50 paid dues + batch confirmed.
+							_, commitErr = tx.Exec(ctx, `
+								WITH ins_pay AS (
+									INSERT INTO public.payments (id, property_id, tenant_id, due_id, amount, matched_by, provider, batch_ref, matched_at, created_at)
+									SELECT gen_random_uuid(), $1::uuid, $2::uuid, d_id, 50000, 'cash', 'manual', $3, NOW(), NOW()
+									FROM unnest($4::uuid[]) AS d_id
+									RETURNING id, due_id, amount
+								)
+								INSERT INTO public.payment_allocations (payment_id, due_id, amount_paise)
+								SELECT id, due_id, amount FROM ins_pay
+								ON CONFLICT (payment_id, due_id) DO NOTHING`,
+								propID, tenantID, wb.batchRef, wb.dueIDs)
+							if commitErr == nil {
+								_, commitErr = tx.Exec(ctx, `
+									UPDATE public.dues
+									SET amount = 0, status = 'paid', paid_at = NOW(), updated_at = NOW()
+									WHERE property_id = $1 AND id = ANY($2::uuid[])`,
+									propID, wb.dueIDs)
+							}
+							if commitErr == nil {
+								_, commitErr = tx.Exec(ctx, `
+									UPDATE public.bulk_mark_paid_batches
+									SET status = 'confirmed',
+									    idempotency_key = $2,
+									    request_fingerprint = $3,
+									    settled_count = $4,
+									    total_settled_paise = $5,
+									    committed_response_json = jsonb_build_object('batch_ref', $1::text, 'settled_count', $4::int, 'total_settled_paise', $5::bigint),
+									    confirmed_at = NOW()
+									WHERE batch_ref = $1 AND property_id = $6`,
+									wb.batchRef,
+									"idem-"+wb.batchRef,
+									"fp-"+wb.batchRef,
+									len(wb.dueIDs),
+									int64(len(wb.dueIDs))*50000,
+									propID)
+							}
+							if commitErr == nil {
+								commitErr = tx.Commit(ctx)
+							} else {
+								_ = tx.Rollback(ctx)
+							}
+							if commitErr != nil {
 								errs.Add(1)
 							} else {
 								writes.Add(1)
-								qualWrites.Add(1)
+								qualWrites.Add(int64(len(wb.dueIDs)))
 								updateMax(&maxWriteNs, time.Since(start))
 							}
 						} else {
@@ -357,15 +407,16 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 			}
 		}()
 
-		// Ensure OLTP readers and writers are active BEFORE starting the migration.
+		// Ensure OLTP readers are active BEFORE starting the migration.
 		for waitStart := time.Now(); time.Since(waitStart) < 500*time.Millisecond; {
-			if reads.Load() > 0 && writes.Load() > 0 {
+			if reads.Load() > 0 {
 				break
 			}
 			time.Sleep(2 * time.Millisecond)
 		}
 
-		// Reset per-migration window counters right as migration executes.
+		// Reset per-migration window counters right as writers and migration start together
+		// so every qualifying batch committed during 197/198 is counted with exact equality.
 		reads.Store(0)
 		writes.Store(0)
 		qualWrites.Store(0)
@@ -375,6 +426,7 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		lockMu.Lock()
 		observedMigLocks = make(map[string]int)
 		lockMu.Unlock()
+		close(writersStart)
 
 		// For 197 & 198, deterministically prove PostgreSQL acquires ShareUpdateExclusiveLock
 		// by holding a self-conflicting SHARE UPDATE EXCLUSIVE lock in holdTx while OLTP
@@ -438,6 +490,11 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 			<-holdDone
 		}
 
+		// Wait for all in-flight OLTP readers/writers to finish BEFORE snapshotting counters
+		// so exact qualifying-row equality (finalQualCnt == nonNullBatchCnt + qual197 + qual198) holds.
+		close(stop)
+		wg.Wait()
+
 		stepReads := reads.Load()
 		stepWrites := writes.Load()
 		stepQualWrites := qualWrites.Load()
@@ -454,9 +511,6 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		waitMode := observedWaitingLockMode
 		waitOnHolder := observedWaitingOnHolder
 		lockMu.Unlock()
-
-		close(stop)
-		wg.Wait()
 
 		t.Logf("[#19 %s] dur=%v mig_pid=%d reads=%d (max=%v) writes=%d (qualifying=%d, max=%v) errs=%d obs_errs=%d blocked_by_mig=%d requested_lock=%q blocked_on_holder=%v mig_pay_locks=%v",
 			migFile, migDur.Round(time.Millisecond), migPID,
@@ -502,8 +556,14 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 			if stepMaxRead > maxStallBound {
 				t.Fatalf("%s: max OLTP read latency %v exceeded %v bound", migFile, stepMaxRead, maxStallBound)
 			}
-			if stepMaxWrite > maxStallBound {
-				t.Fatalf("%s: max OLTP write latency %v exceeded %v bound", migFile, stepMaxWrite, maxStallBound)
+			// 50-due atomic batch commits perform ~201 row writes + WAL fsync (vs single-row OLTP),
+			// while remaining unblocked by DDL (blocked_by_mig=0). Bound batch tx at 250ms (<= 5ms/due).
+			writeBound := maxStallBound
+			if qualifyingWritesMode.Load() && writeBound < 250*time.Millisecond {
+				writeBound = 250 * time.Millisecond
+			}
+			if stepMaxWrite > writeBound {
+				t.Fatalf("%s: max OLTP write latency %v exceeded %v bound", migFile, stepMaxWrite, writeBound)
 			}
 		}
 		return stepQualWrites
@@ -585,16 +645,54 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		batchRef := fmt.Sprintf("bulk_ddl_seed_%03d", b+1)
 		insertBatch(batchRef, chunk)
 		batchRefs = append(batchRefs, batchRef)
-		if _, err := pool.Exec(ctx, `
+		// Link existing paid-due payments, insert matching allocations, and confirm batch atomically
+		// (respecting trg_bulk_mark_paid_batches_lifecycle & chk_bulk_mark_paid_confirmed_fields).
+		tx, txErr := pool.Begin(ctx)
+		if txErr != nil {
+			t.Fatalf("begin seed batch confirm tx %s: %v", batchRef, txErr)
+		}
+		if _, err := tx.Exec(ctx, `
 			UPDATE public.payments
 			SET batch_ref = $1
 			WHERE property_id = $2 AND due_id = ANY($3::uuid[])`, batchRef, propID, chunk); err != nil {
+			_ = tx.Rollback(ctx)
 			t.Fatalf("backfill batch_ref %s: %v", batchRef, err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO public.payment_allocations (payment_id, due_id, amount_paise)
+			SELECT id, due_id, amount
+			FROM public.payments
+			WHERE property_id = $1 AND batch_ref = $2
+			ON CONFLICT (payment_id, due_id) DO NOTHING`, propID, batchRef); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("insert payment_allocations for %s: %v", batchRef, err)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE public.bulk_mark_paid_batches
+			SET status = 'confirmed',
+			    idempotency_key = $2,
+			    request_fingerprint = $3,
+			    settled_count = $4,
+			    total_settled_paise = $5,
+			    committed_response_json = jsonb_build_object('batch_ref', $1::text, 'settled_count', $4::int, 'total_settled_paise', $5::bigint),
+			    confirmed_at = NOW()
+			WHERE batch_ref = $1 AND property_id = $6`,
+			batchRef,
+			"idem-"+batchRef,
+			"fp-"+batchRef,
+			duesPerBatch,
+			int64(duesPerBatch)*50000,
+			propID); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("confirm seed batch %s: %v", batchRef, err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatalf("commit seed batch %s: %v", batchRef, err)
 		}
 	}
 
-	// Pre-allocate dedicated writer-only dues & valid batches (40 batches x 50 dues = 2,000 slots)
-	// so concurrent 197 & 198 writers insert legitimate qualifying payments without reusing seeded dues.
+	// Pre-allocate dedicated writer-only pending dues & previewed batches (40 batches x 50 dues = 2,000 dues)
+	// so concurrent 197 & 198 writers execute complete atomic 50-due batch settlements.
 	const writerBatchCount = 40
 	const writerDueCount = writerBatchCount * duesPerBatch
 	writerDueRows, err := pool.Query(ctx, `
@@ -635,13 +733,11 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		chunk := writerDueIDs[start : start+duesPerBatch]
 		batchRef := fmt.Sprintf("bulk_ddl_writer_%03d", b+1)
 		insertBatch(batchRef, chunk)
-		for _, did := range chunk {
-			writerSlots = append(writerSlots, writerSlot{dueID: did, batchRef: batchRef})
-		}
+		writerBatches = append(writerBatches, writerBatchSlot{batchRef: batchRef, dueIDs: chunk})
 	}
 
-	if _, err := pool.Exec(ctx, `ANALYZE public.payments;`); err != nil {
-		t.Fatalf("analyze payments after backfill: %v", err)
+	if _, err := pool.Exec(ctx, `ANALYZE public.payments; ANALYZE public.payment_allocations; ANALYZE public.bulk_mark_paid_batches;`); err != nil {
+		t.Fatalf("analyze tables after backfill: %v", err)
 	}
 	var nonNullBatchCnt int64
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE batch_ref IS NOT NULL`).Scan(&nonNullBatchCnt); err != nil {
@@ -650,14 +746,24 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 	if nonNullBatchCnt != seedRows {
 		t.Fatalf("expected exactly %d payments with batch_ref IS NOT NULL before 197, got %d", seedRows, nonNullBatchCnt)
 	}
-	var distinctBatches int64
-	if err := pool.QueryRow(ctx, `SELECT COUNT(DISTINCT batch_ref) FROM public.payments WHERE batch_ref IS NOT NULL`).Scan(&distinctBatches); err != nil {
-		t.Fatalf("count distinct batches: %v", err)
+	var confirmedSeedBatches int64
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.bulk_mark_paid_batches WHERE status = 'confirmed'`).Scan(&confirmedSeedBatches); err != nil {
+		t.Fatalf("count confirmed seed batches: %v", err)
 	}
-	if distinctBatches != int64(len(batchRefs)) {
-		t.Fatalf("expected %d distinct valid seed batches, got %d", len(batchRefs), distinctBatches)
+	if confirmedSeedBatches != int64(len(batchRefs)) {
+		t.Fatalf("expected %d confirmed seed batches before 197, got %d", len(batchRefs), confirmedSeedBatches)
 	}
-	t.Logf("[#19 pre-197 backfill] non_null_batch_ref_payments=%d distinct_batches=%d writer_slots=%d", nonNullBatchCnt, distinctBatches, len(writerSlots))
+	var seedAllocCnt int64
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM public.payment_allocations pa
+		JOIN public.payments p ON p.id = pa.payment_id
+		WHERE p.batch_ref IS NOT NULL`).Scan(&seedAllocCnt); err != nil {
+		t.Fatalf("count seed payment_allocations: %v", err)
+	}
+	if seedAllocCnt != seedRows {
+		t.Fatalf("expected %d payment_allocations for batch payments before 197, got %d", seedRows, seedAllocCnt)
+	}
+	t.Logf("[#19 pre-197 backfill] non_null_batch_ref_payments=%d confirmed_batches=%d seed_allocs=%d writer_batches=%d", nonNullBatchCnt, confirmedSeedBatches, seedAllocCnt, len(writerBatches))
 
 	// Enable qualifying concurrent writes (with valid batch_ref) for BOTH 197 and 198!
 	qualifyingWritesMode.Store(true)
@@ -697,9 +803,9 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 	if err := migPool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE batch_ref IS NOT NULL`).Scan(&allQualCnt); err != nil {
 		t.Fatalf("count all qualifying rows: %v", err)
 	}
-	if finalQualCnt != allQualCnt || finalQualCnt < nonNullBatchCnt+qual197+qual198 {
-		t.Fatalf("qualifying row mismatch: prop_qual=%d all_qual=%d pre=%d q197=%d q198=%d",
-			finalQualCnt, allQualCnt, nonNullBatchCnt, qual197, qual198)
+	if finalQualCnt != allQualCnt || finalQualCnt != nonNullBatchCnt+qual197+qual198 {
+		t.Fatalf("qualifying row mismatch: prop_qual=%d all_qual=%d want_exact=%d (pre=%d q197=%d q198=%d)",
+			finalQualCnt, allQualCnt, nonNullBatchCnt+qual197+qual198, nonNullBatchCnt, qual197, qual198)
 	}
 	t.Logf("[#19 post-197/198 index] name=idx_payments_property_batch_ref indisvalid=%v size=%s pre_197=%d post_197=%d final_qual=%d (q197=%d q198=%d)",
 		indValid, indSizePretty, nonNullBatchCnt, post197QualCnt, finalQualCnt, qual197, qual198)
