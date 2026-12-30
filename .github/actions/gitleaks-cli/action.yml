@@ -1,0 +1,84 @@
+name: Gitleaks CLI Scanner
+description: Runs pinned, SHA-256-verified official Gitleaks CLI against Git history and always uploads JSON and SARIF reports.
+
+inputs:
+  working-directory:
+    description: Directory containing the Git repository to scan
+    required: false
+    default: '.'
+  log-opts:
+    description: Optional git log revision range passed to --log-opts (empty scans full history)
+    required: false
+    default: ''
+  report-dir:
+    description: Directory where JSON and SARIF reports are written and uploaded from
+    required: false
+    default: 'gitleaks-reports'
+  artifact-name:
+    description: Artifact name for uploaded Gitleaks reports
+    required: false
+    default: 'gitleaks-reports'
+
+runs:
+  using: composite
+  steps:
+    - name: Install Pinned Gitleaks CLI (v8.30.1)
+      shell: bash
+      run: |
+        set -euo pipefail
+        VERSION="8.30.1"
+        ARCHIVE="gitleaks_${VERSION}_linux_x64.tar.gz"
+        EXPECTED_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        INSTALL_DIR="${RUNNER_TEMP}/gitleaks-bin"
+        TMP_ARCHIVE="${RUNNER_TEMP}/${ARCHIVE}"
+
+        curl -fsSL --retry 3 \
+          "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/${ARCHIVE}" \
+          -o "${TMP_ARCHIVE}"
+
+        echo "${EXPECTED_SHA256}  ${TMP_ARCHIVE}" | sha256sum -c -
+
+        mkdir -p "${INSTALL_DIR}"
+        tar -xzf "${TMP_ARCHIVE}" -C "${INSTALL_DIR}" gitleaks
+        rm -f "${TMP_ARCHIVE}"
+        "${INSTALL_DIR}/gitleaks" version
+        echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+
+    - name: Run Gitleaks Git Scan (JSON + SARIF)
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GITLEAKS_LOG_OPTS: ${{ inputs.log-opts }}
+        GITLEAKS_REPORT_DIR: ${{ inputs.report-dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p "${GITLEAKS_REPORT_DIR}"
+
+        ARGS=(git --redact --no-banner)
+        if [ -n "${GITLEAKS_LOG_OPTS}" ]; then
+          ARGS+=(--log-opts "${GITLEAKS_LOG_OPTS}")
+        fi
+
+        set +e
+        gitleaks "${ARGS[@]}" --report-format json --report-path "${GITLEAKS_REPORT_DIR}/gitleaks-report.json" --exit-code 1
+        SCAN_RC=$?
+        set -e
+
+        # Always emit SARIF companion report for security tooling without masking the primary exit code.
+        gitleaks "${ARGS[@]}" --report-format sarif --report-path "${GITLEAKS_REPORT_DIR}/gitleaks-report.sarif" --exit-code 0 || true
+
+        if [ "${SCAN_RC}" -ne 0 ]; then
+          echo "FAIL: Gitleaks detected potential secret(s) (exit code ${SCAN_RC}). See uploaded reports."
+          exit "${SCAN_RC}"
+        fi
+        echo "PASS: Gitleaks scan clean."
+
+    - name: Upload Gitleaks Reports
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        if-no-files-found: warn
+        path: |
+          ${{ inputs.working-directory }}/${{ inputs.report-dir }}/gitleaks-report.json
+          ${{ inputs.working-directory }}/${{ inputs.report-dir }}/gitleaks-report.sarif

@@ -144,10 +144,12 @@ jobs:
           fi
           echo "PASS: No raw err.Error() responses in internal/api"
 
-      - name: Gitleaks Secret Scanner
-        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Gitleaks Secret Scanner (Pinned Official CLI)
+        uses: ./pg-go/.github/actions/gitleaks-cli
+        with:
+          working-directory: pg-go
+          report-dir: gitleaks-reports
+          artifact-name: deploy-gitleaks-reports
 
       - name: Gosec Security Scanner
         uses: securego/gosec@43fee884f668c23601e0bec7a8c095fba226f889 # v2.22.1
