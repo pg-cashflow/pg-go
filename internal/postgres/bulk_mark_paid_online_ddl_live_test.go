@@ -426,6 +426,10 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 				t.Fatalf("%s: expected mig_pid=%d to deterministically request ShareUpdateExclusiveLock (got mode=%q blocked_on_holder=%v)",
 					migFile, migPID, waitMode, waitOnHolder)
 			}
+			if locksCopy["ShareUpdateExclusiveLock"] == 0 {
+				t.Fatalf("%s: migration PID %d never acquired ShareUpdateExclusiveLock: %v",
+					migFile, migPID, locksCopy)
+			}
 			if locksCopy["ShareLock"] > 0 {
 				t.Fatalf("%s: unexpected ShareLock on public.payments: %v", migFile, locksCopy)
 			}
@@ -446,22 +450,76 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		}
 	}
 
-	// 196: brief metadata lock (new table + nullable column + NOT VALID constraints); logged without flaky OS checkpoint ceiling.
-	runStep(files196To198[0], false, 0)
-	// 197: CREATE INDEX CONCURRENTLY (-- migrate:no-transaction) — must observe granted ShareUpdateExclusiveLock, <=50ms stall.
+	// 196: brief metadata lock (new table + nullable column + NOT VALID constraints); explicit bounded stall gate restored.
+	runStep(files196To198[0], false, 500*time.Millisecond)
+
+	// Populate batch_ref on all 25,000 seeded payments using a REAL valid batch record
+	// (respecting trg_bulk_mark_paid_batches_lifecycle: INSERT as 'previewed', zero trigger bypass)
+	// so migration 197 builds a real 25,000-entry partial index and 198 validates 25,000 real FK rows.
+	ownerID := uuid.New()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.users (id, phone, role, property_id)
+		VALUES ($1, '+917700000009', 'owner', $2)`, ownerID, propID); err != nil {
+		t.Fatalf("seed owner for batch: %v", err)
+	}
+	const seedBatchRef = "bulk_ddl_seed_batch"
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.bulk_mark_paid_batches (
+			batch_ref, property_id, actor_user_id, status, due_ids,
+			snapshot_items, payload_hash, expected_total_paise, expires_at
+		) VALUES (
+			$1, $2, $3, 'previewed',
+			ARRAY[(SELECT id FROM public.dues WHERE property_id = $2 LIMIT 1)],
+			'[]'::jsonb, 'ddl_seed_hash', $4, NOW() + INTERVAL '1 hour'
+		)`, seedBatchRef, propID, ownerID, int64(seedRows)*50000); err != nil {
+		t.Fatalf("seed valid batch record: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		UPDATE public.payments
+		SET batch_ref = $1
+		WHERE property_id = $2`, seedBatchRef, propID); err != nil {
+		t.Fatalf("backfill batch_ref on seeded payments: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `ANALYZE public.payments;`); err != nil {
+		t.Fatalf("analyze payments after backfill: %v", err)
+	}
+	var nonNullBatchCnt int64
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE batch_ref IS NOT NULL`).Scan(&nonNullBatchCnt); err != nil {
+		t.Fatalf("count non-null batch_ref: %v", err)
+	}
+	if nonNullBatchCnt < seedRows {
+		t.Fatalf("expected at least %d payments with batch_ref IS NOT NULL before 197, got %d", seedRows, nonNullBatchCnt)
+	}
+	t.Logf("[#19 pre-197 backfill] non_null_batch_ref_payments=%d (batch_ref=%s)", nonNullBatchCnt, seedBatchRef)
+
+	// 197: CREATE INDEX CONCURRENTLY (-- migrate:no-transaction) — 25k+ non-empty partial index, granted ShareUpdateExclusiveLock, <=50ms stall.
 	runStep(files196To198[1], true, 50*time.Millisecond)
-	// 198: VALIDATE CONSTRAINT (SHARE UPDATE EXCLUSIVE) — must observe granted ShareUpdateExclusiveLock, <=50ms stall.
+	// 198: VALIDATE CONSTRAINT (SHARE UPDATE EXCLUSIVE) — 25k+ FK rows, granted ShareUpdateExclusiveLock, <=50ms stall.
 	runStep(files196To198[2], true, 50*time.Millisecond)
 
-	// Verify 197 index is valid and 198 constraints are validated.
+	// Verify 197 index is valid, non-empty, and indexes all qualifying rows.
 	var indValid bool
+	var indSizeBytes int64
+	var indSizePretty string
 	if err := migPool.QueryRow(ctx, `
-		SELECT i.indisvalid
+		SELECT i.indisvalid,
+		       pg_relation_size(c.oid),
+		       pg_size_pretty(pg_relation_size(c.oid))
 		FROM pg_index i
 		JOIN pg_class c ON c.oid = i.indexrelid
-		WHERE c.relname = 'idx_payments_property_batch_ref'`).Scan(&indValid); err != nil || !indValid {
+		WHERE c.relname = 'idx_payments_property_batch_ref'`).Scan(&indValid, &indSizeBytes, &indSizePretty); err != nil || !indValid {
 		t.Fatalf("idx_payments_property_batch_ref indisvalid=%v err=%v", indValid, err)
 	}
+	if indSizeBytes <= 8192 {
+		t.Fatalf("expected non-empty partial index (> 8 kB), got %d bytes (%s)", indSizeBytes, indSizePretty)
+	}
+	var indexedRows int64
+	if err := migPool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM public.payments
+		WHERE property_id = $1 AND batch_ref = $2`, propID, seedBatchRef).Scan(&indexedRows); err != nil || indexedRows != nonNullBatchCnt {
+		t.Fatalf("indexed qualifying rows = %d (err=%v), want %d", indexedRows, err, nonNullBatchCnt)
+	}
+	t.Logf("[#19 post-197 index] name=idx_payments_property_batch_ref indisvalid=%v size=%s qualifying_rows=%d", indValid, indSizePretty, indexedRows)
 	for _, conName := range []string{"chk_payment_batch_requires_property", "fk_payments_bulk_batch", "chk_bulk_mark_paid_confirmed_fields"} {
 		var validated bool
 		if err := migPool.QueryRow(ctx, `SELECT convalidated FROM pg_constraint WHERE conname = $1`, conName).Scan(&validated); err != nil || !validated {
