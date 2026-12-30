@@ -4,14 +4,14 @@ type: security
 wave: 0
 wave_slot: null
 category: ci-cd
-status: ready
+status: in_progress
 priority: P1
 blocked_by: []
 claimed_by: null
 mode: HITL
 parent: null
 created_at: "2026-12-30T06:58:00Z"
-updated_at: "2026-12-30T06:58:00Z"
+updated_at: "2026-12-30T16:05:00Z"
 ---
 
 # Migrate Gitleaks to pinned official CLI and isolate security scanner jobs
@@ -28,11 +28,11 @@ An unvalidated remediation commit `11a7385` exists on `origin/ci-maintenance` (p
 - Triage candidate: `TRIAGE-20261230-003` (direct owner-authorized capture).
 
 ## Acceptance criteria
-- [ ] AC-01: All workflows use pinned official Gitleaks CLI (`v8.30.1`) with SHA-256 checksum verification (`551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb`) and zero `gitleaks/gitleaks-action` references.
-- [ ] AC-02: Both JSON and SARIF reports are generated via separate invocations and uploaded even when secrets are detected (`if: always()`).
-- [ ] AC-03: `security-adr2-err-check`, `security-gitleaks`, `security-gosec`, and `security-govulncheck` execute as independent parallel jobs; aggregate `security` job fails unless every job result equals `success`.
-- [ ] AC-04: `actionlint` passes cleanly on all modified workflow/action files.
-- [ ] AC-05: A separate CI-only PR executes all four scanners and uploads all reports on a real GitHub Actions run (including scheduled full-history scan decision recorded).
+- [x] AC-01: All workflows use pinned official Gitleaks CLI (`v8.30.1`) with SHA-256 checksum verification (`551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb`) and zero `gitleaks/gitleaks-action` references (verified locally in `.github/actions/gitleaks-cli/action.yml` and `git grep gitleaks/gitleaks-action -- .github/` on `goal/local-ci-tracker-verification`).
+- [x] AC-02: Both JSON and SARIF reports are generated via separate invocations and uploaded even when secrets are detected (`if: always()`) (verified locally in `.github/actions/gitleaks-cli/action.yml:62-84`).
+- [x] AC-03: `security-adr2-err-check`, `security-gitleaks`, `security-gosec`, and `security-govulncheck` execute as independent parallel jobs; aggregate `security` job fails unless every job result equals `success` (verified locally in `.github/workflows/ci.yml:280-299`).
+- [ ] AC-04: `actionlint` passes cleanly on all modified workflow/action files (`actionlint` not installed in local Windows environment).
+- [ ] AC-05: A separate CI-only PR executes all four scanners and uploads all reports on a real GitHub Actions run (including scheduled full-history scan decision recorded; requires live CI run after `goal/local-ci-tracker-verification` gosec fix).
 
 ## Test plan
 - `AC-01`..`AC-03` → `git diff ad7a401..11a7385` + real GitHub Actions execution on CI-only PR.
@@ -47,3 +47,4 @@ An unvalidated remediation commit `11a7385` exists on `origin/ci-maintenance` (p
 
 ## Decision history
 - `2026-12-30`: Recorded as `ready` for source review, `actionlint`, and separate CI-only PR validation (remote ref `origin/ci-maintenance` confirmed at `11a7385`).
+- `2026-12-30`: **Tracker reconciliation (`goal/local-ci-tracker-verification`):** Moved back from `t6-integration-blockers/_done/` to active `t6-integration-blockers/` (`status: in_progress`) because AC-04 (`actionlint`) and AC-05 (live CI run URL with all 4 scanners uploading artifacts) remain unchecked and unverified locally. AC-01..AC-03 verified directly against current repo files. Also replaced container `securego/gosec@v2.22.1` with pinned `github.com/securego/gosec/v2/cmd/gosec@v2.31.0` under `go.mod` toolchain in `ci.yml`, `deploy.yml`, and `static-analysis.yml`. Production remains **HOLD**.
