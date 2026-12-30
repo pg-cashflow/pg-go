@@ -11,7 +11,7 @@ claimed_by: null
 mode: HITL
 parent: null
 created_at: "2026-12-30T08:30:00Z"
-updated_at: "2026-12-30T08:30:00Z"
+updated_at: "2026-12-30T16:05:00Z"
 ---
 
 # Fix financial_journal_entries and outbox_events privilege-ratchet and RLS failures
@@ -47,3 +47,5 @@ These represent financial-ledger security-boundary failures and must be triaged 
 
 ## Decision history
 - `2026-12-30`: Recorded as `P1` security issue (`ready`, `blocked_by: []`) from PR #4 CI run `52709499648`. No code or migration change authorized yet.
+- `2026-12-30`: Prior commits `631d247` (`test(api): scope MirrorPayment and MirrorDepartureSettlement E2E callers`) and `40069c6` updated test-file RLS scoping (`e2e_money_lifecycle_test.go`, `e2e_feature_journey_test.go`).
+- `2026-12-30`: **Tracker reconciliation (`goal/local-ci-tracker-verification`):** Moved from global `.sixth-sense/issues/_done/` to active `.sixth-sense/issues/t6-integration-blockers/` (`status: ready`) because all 4 ACs remain unchecked and live PG17 verification (`TEST_DATABASE_URL` unset) could not be run in this session. Must NOT be closed until AC-01..AC-04 are checked with reproducible evidence. Production remains **HOLD**.

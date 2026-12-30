@@ -99,6 +99,17 @@ The full canonical registry of domain-qualified error codes is documented below:
 | `payment.bankNameMismatch`       | 422         | Payment     | Bank account holder name does not match tenant registered legal name             |
 | `payment.bankVerifierUnavailable`| 503         | Payment     | Bank verification service temporarily unavailable                                |
 | `payment.refundCancellationUnsupported` | 501  | Payment     | Refund cancellation is not supported; refund reservation remains held            |
+| `payment.bulkInvalidRequest`     | 400         | Payment     | Bulk mark-paid request payload or Idempotency-Key header is invalid              |
+| `payment.bulkInvalidDueCount`    | 422         | Payment     | due_ids must contain between 1 and 50 items                                      |
+| `payment.bulkInvalidDueID`       | 422         | Payment     | One or more due_ids are not valid UUIDs                                          |
+| `payment.bulkDuplicateDue`       | 422         | Payment     | due_ids must not contain duplicates                                              |
+| `payment.bulkInvalidDueSelection`| 404         | Payment     | One or more selected dues are unavailable                                        |
+| `payment.bulkBatchNotFound`      | 404         | Payment     | Bulk mark-paid batch not found                                                   |
+| `payment.bulkStalePreview`       | 409         | Payment     | Bulk mark-paid preview is stale; please preview again                            |
+| `payment.bulkGatewayIntentInFlight` | 409      | Payment     | One or more selected dues have an active online payment in progress              |
+| `payment.bulkIdempotencyConflict`| 409         | Payment     | Idempotency-Key already used with a different request                            |
+| `payment.bulkBatchAlreadyConfirmed` | 409      | Payment     | Bulk mark-paid batch has already been confirmed                                  |
+| `payment.bulkPreviewExpired`     | 410         | Payment     | Bulk mark-paid preview has expired; please preview again                         |
 | `finance.duplicateRequest`      | 409         | Finance     | Duplicate idempotency key                                                        |
 | `finance.idempotencyRequired`   | 400         | Finance     | Idempotency-Key header is required                                               |
 | `finance.invalidAmount`         | 400         | Finance     | Invalid expense or payment amount                                                |
@@ -1046,6 +1057,17 @@ Validation & error responses:
 | **Payment**     | `payment.bankNameMismatch`       | 422         | Bank account holder name does not match tenant registered legal name                         |
 | **Payment**     | `payment.bankVerifierUnavailable`| 503         | Bank verification service temporarily unavailable                                            |
 | **Payment**     | `payment.refundCancellationUnsupported` | 501  | Refund cancellation is not supported; refund reservation remains held                        |
+| **Payment**     | `payment.bulkInvalidRequest`     | 400         | Bulk mark-paid request payload or Idempotency-Key header is invalid                          |
+| **Payment**     | `payment.bulkInvalidDueCount`    | 422         | due_ids must contain between 1 and 50 items                                                  |
+| **Payment**     | `payment.bulkInvalidDueID`       | 422         | One or more due_ids are not valid UUIDs                                                      |
+| **Payment**     | `payment.bulkDuplicateDue`       | 422         | due_ids must not contain duplicates                                                          |
+| **Payment**     | `payment.bulkInvalidDueSelection`| 404         | One or more selected dues are unavailable                                                    |
+| **Payment**     | `payment.bulkBatchNotFound`      | 404         | Bulk mark-paid batch not found                                                               |
+| **Payment**     | `payment.bulkStalePreview`       | 409         | Bulk mark-paid preview is stale; please preview again                                        |
+| **Payment**     | `payment.bulkGatewayIntentInFlight` | 409      | One or more selected dues have an active online payment in progress                          |
+| **Payment**     | `payment.bulkIdempotencyConflict`| 409         | Idempotency-Key already used with a different request                                        |
+| **Payment**     | `payment.bulkBatchAlreadyConfirmed` | 409      | Bulk mark-paid batch has already been confirmed                                              |
+| **Payment**     | `payment.bulkPreviewExpired`     | 410         | Bulk mark-paid preview has expired; please preview again                                     |
 | **Finance**     | `finance.duplicateRequest`      | 409         | Mutating financial request with duplicate Idempotency-Key                                     |
 | **Finance**     | `finance.idempotencyRequired`   | 400         | Idempotency-Key header is missing on mutating financial endpoint                              |
 | **Finance**     | `finance.invalidAmount`         | 400         | Financial amount in paise must be positive integer                                            |
