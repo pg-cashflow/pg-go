@@ -73,22 +73,22 @@ func setupT4LiveEnv(t *testing.T) (context.Context, *pgxpool.Pool, *BulkCashServ
 		t.Fatalf("migrate: %v", err)
 	}
 
-	// Ensure pgapp_app role exists for WithinPropertyTx
-	if _, err := pool.Exec(ctx, `
-		DO $$
-		BEGIN
-			IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pgapp_app') THEN
-				CREATE ROLE pgapp_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
-			END IF;
-		END $$;
-		GRANT pgapp_app TO CURRENT_USER;
-		GRANT USAGE ON SCHEMA public TO pgapp_app;
-		GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO pgapp_app;
-		GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO pgapp_app;
-		REVOKE DELETE ON public.bulk_mark_paid_batches FROM pgapp_app;
-	`); err != nil {
+	// Verify migrated pgapp_app role exists with least-privilege attributes and is settable (strictly read-only; never grant privileges or memberships here).
+	var rolSuper, rolBypassRLS, canSet bool
+	if err := pool.QueryRow(ctx, `
+		SELECT rolsuper, rolbypassrls, pg_has_role(current_user, 'pgapp_app', 'SET')
+		FROM pg_roles WHERE rolname = 'pgapp_app'
+	`).Scan(&rolSuper, &rolBypassRLS, &canSet); err != nil {
 		pool.Close()
-		t.Fatalf("setup pgapp_app role: %v", err)
+		t.Fatalf("required migrated role pgapp_app missing or unreadable (run migrations first): %v", err)
+	}
+	if rolSuper || rolBypassRLS {
+		pool.Close()
+		t.Fatalf("role pgapp_app must be NOSUPERUSER NOBYPASSRLS (rolsuper=%v, rolbypassrls=%v)", rolSuper, rolBypassRLS)
+	}
+	if !canSet {
+		pool.Close()
+		t.Fatalf("current_user cannot SET ROLE pgapp_app; check test connection privileges")
 	}
 
 	var createdProps []uuid.UUID
