@@ -205,15 +205,19 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 
 	runStep := func(migFile string, expectShareUpdateExcl bool, maxStallBound time.Duration) int64 {
 		t.Helper()
+		const mig198HandshakeKey int64 = 198198198198
+		isMig198 := migFile == "198_validate_payments_bulk_batch_fk.sql"
 		data, err := os.ReadFile(filepath.Join(migDir, migFile))
 		if err != nil {
 			t.Fatalf("read %s: %v", migFile, err)
 		}
-		if migFile == "198_validate_payments_bulk_batch_fk.sql" {
-			// Extend the test-only copy's migration transaction AFTER VALIDATE CONSTRAINT acquires
-			// ShareUpdateExclusiveLock so writer transactions deterministically complete both pre-write
-			// and post-write pg_locks checks without modifying production migration SQL.
-			data = append(data, []byte("\nSELECT pg_sleep(0.3);\n")...)
+		if isMig198 {
+			// Deterministic advisory-lock handshake ONLY on the temporary stepDir copy:
+			// after both VALIDATE CONSTRAINT statements acquire ShareUpdateExclusiveLock,
+			// migration 198 waits on pg_advisory_xact_lock(K) held by a separate controller
+			// connection until at least one qualifying writer batch passes pre-write check,
+			// DML, post-write check, and commit. Production migration SQL is untouched.
+			data = append(data, []byte(fmt.Sprintf("\nSELECT pg_advisory_xact_lock(%d);\n", mig198HandshakeKey))...)
 		}
 		if err := os.WriteFile(filepath.Join(stepDir, migFile), data, 0o600); err != nil {
 			t.Fatalf("write %s: %v", migFile, err)
@@ -573,11 +577,104 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 			}()
 		}
 
+		// For migration 198, acquire a session-level advisory lock on a dedicated controller
+		// connection BEFORE starting Migrate so migration 198 deterministically retains its
+		// granted ShareUpdateExclusiveLock until at least one qualifying writer batch commits.
+		var ctrlDone chan struct{}
+		var observedAdvisoryWait bool
+		var advisoryErr atomic.Value
+		if isMig198 {
+			ctrlConn, cErr := pool.Acquire(ctx)
+			if cErr != nil {
+				t.Fatalf("%s acquire controller conn: %v", migFile, cErr)
+			}
+			var ctrlPID int32
+			if cErr := ctrlConn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&ctrlPID); cErr != nil {
+				ctrlConn.Release()
+				t.Fatalf("%s controller pg_backend_pid: %v", migFile, cErr)
+			}
+			if ctrlPID == migPID {
+				ctrlConn.Release()
+				t.Fatalf("%s controller PID %d must differ from migration PID %d", migFile, ctrlPID, migPID)
+			}
+			if _, cErr := ctrlConn.Exec(ctx, `SELECT pg_advisory_lock($1)`, mig198HandshakeKey); cErr != nil {
+				ctrlConn.Release()
+				t.Fatalf("%s controller pg_advisory_lock: %v", migFile, cErr)
+			}
+			ctrlDone = make(chan struct{})
+			go func() {
+				defer close(ctrlDone)
+				defer func() {
+					unlockCtx, unlockCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer unlockCancel()
+					_, _ = ctrlConn.Exec(unlockCtx, `SELECT pg_advisory_unlock($1)`, mig198HandshakeKey)
+					ctrlConn.Release()
+				}()
+
+				waitDeadline := time.Now().Add(10 * time.Second)
+				for time.Now().Before(waitDeadline) {
+					var ready bool
+					qErr := pool.QueryRow(ctx, `
+						SELECT EXISTS (
+							SELECT 1
+							FROM pg_locks sue
+							JOIN pg_class c ON c.oid = sue.relation
+							JOIN pg_database d ON d.oid = sue.database
+							WHERE d.datname = $1
+							  AND c.relname = 'payments'
+							  AND sue.locktype = 'relation'
+							  AND sue.pid = $2
+							  AND sue.mode = 'ShareUpdateExclusiveLock'
+							  AND sue.granted = true
+						) AND EXISTS (
+							SELECT 1
+							FROM pg_locks adv
+							JOIN pg_database d ON d.oid = adv.database
+							WHERE d.datname = $1
+							  AND adv.locktype = 'advisory'
+							  AND adv.pid = $2
+							  AND adv.granted = false
+							  AND ((adv.classid::bigint << 32) | (adv.objid::bigint & 4294967295)) = $3
+							  AND COALESCE(array_position(pg_blocking_pids(adv.pid), $4) IS NOT NULL, false)
+						)`, tmpDB, migPID, mig198HandshakeKey, ctrlPID).Scan(&ready)
+					if qErr != nil {
+						advisoryErr.Store(fmt.Sprintf("observe advisory handshake: %v", qErr))
+						return
+					}
+					if ready {
+						lockMu.Lock()
+						observedAdvisoryWait = true
+						lockMu.Unlock()
+						break
+					}
+					time.Sleep(2 * time.Millisecond)
+				}
+				lockMu.Lock()
+				gotWait := observedAdvisoryWait
+				lockMu.Unlock()
+				if !gotWait {
+					advisoryErr.Store(fmt.Sprintf("timed out waiting for mig_pid=%d to hold granted SUE and wait on advisory key %d blocked by ctrl_pid=%d", migPID, mig198HandshakeKey, ctrlPID))
+					return
+				}
+				writerDeadline := time.Now().Add(10 * time.Second)
+				for time.Now().Before(writerDeadline) {
+					if writesDuringGrantedLock.Load() >= 1 {
+						return
+					}
+					time.Sleep(2 * time.Millisecond)
+				}
+				advisoryErr.Store(fmt.Sprintf("timed out waiting for >=1 qualifying writer batch while mig_pid=%d held SUE on advisory key %d", migPID, mig198HandshakeKey))
+			}()
+		}
+
 		migStart := time.Now()
 		migErr := Migrate(ctx, migPool, stepDir)
 		migDur := time.Since(migStart)
 		if holdDone != nil {
 			<-holdDone
+		}
+		if ctrlDone != nil {
+			<-ctrlDone
 		}
 
 		// Wait for all in-flight OLTP readers/writers to finish BEFORE snapshotting counters
@@ -611,6 +708,17 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 
 		if migErr != nil {
 			t.Fatalf("%s failed: %v", migFile, migErr)
+		}
+		if isMig198 {
+			if msg, ok := advisoryErr.Load().(string); ok && msg != "" {
+				t.Fatalf("%s advisory handshake failed: %s", migFile, msg)
+			}
+			lockMu.Lock()
+			gotAdv := observedAdvisoryWait
+			lockMu.Unlock()
+			if !gotAdv {
+				t.Fatalf("%s: expected observed advisory-lock wait on key %d", migFile, mig198HandshakeKey)
+			}
 		}
 		if stepObsErrs != 0 {
 			t.Fatalf("%s: observed %d observer query errors (first: %v)", migFile, stepObsErrs, firstObsErr.Load())
