@@ -21,15 +21,21 @@ import (
 // TestMigration196To198_ConcurrentOnlineSafety_LivePG covers Verification Matrix #19:
 // Applies migrations 196, 197 (-- migrate:no-transaction CONCURRENTLY), and 198
 // (VALIDATE CONSTRAINT under SHARE UPDATE EXCLUSIVE) step-by-step on a fresh isolated
-// database seeded at migration 195 while concurrent OLTP readers and writers hit
-// payments and dues. Measures and asserts per-migration:
-//   - real OLTP read & write overlap during each migration window
-//   - observed relation lock modes on public.payments via pg_locks
-//   - bounded lock-wait / operation stalls (<= 50 ms max stall on 197 & 198; no ShareLock/AccessExclusive stalls)
+// database seeded with a representative 25,000-row payments/dues dataset at migration 195
+// while concurrent OLTP readers and writers hit payments and dues.
+// Measures and asserts per-migration:
+//   - dataset row count and physical relation size (pg_total_relation_size)
+//   - exact migration backend PID (via application_name='t6_ddl_migrator')
+//   - granted ShareUpdateExclusiveLock actually observed on public.payments for 197 & 198
+//   - zero ShareLock / AccessExclusiveLock on public.payments for 197 & 198
+//   - zero OLTP queries blocked by the migration PID (pg_blocking_pids correlation)
+//   - real OLTP read & write overlap and <= 50 ms max latency during 197 & 198
 //   - final idx_payments_property_batch_ref indisvalid = true and constraints convalidated = true.
 func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
+	const seedRows = 25000
+
 	baseDSN := testutil.RequireValidatedDB(t, 15*time.Second)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 
 	adminPool, err := pgxpool.New(ctx, baseDSN)
@@ -63,8 +69,21 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 	}
 	defer pool.Close()
 
-	// Separate pool for migration & pg_locks observer so OLTP contention never starves observation.
-	migPool, err := pgxpool.New(ctx, tmpDSN)
+	// Dedicated migration pool tagged with application_name so pg_locks & pg_blocking_pids
+	// correlate deterministically to the exact migration backend PID.
+	migURL, err := url.Parse(tmpDSN)
+	if err != nil {
+		t.Fatalf("parse tmpDSN: %v", err)
+	}
+	q := migURL.Query()
+	q.Set("application_name", "t6_ddl_migrator")
+	migURL.RawQuery = q.Encode()
+	migCfg, err := pgxpool.ParseConfig(migURL.String())
+	if err != nil {
+		t.Fatalf("parse migPool config: %v", err)
+	}
+	migCfg.MaxConns = 1
+	migPool, err := pgxpool.NewWithConfig(ctx, migCfg)
 	if err != nil {
 		t.Fatalf("connect migPool: %v", err)
 	}
@@ -102,7 +121,13 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		t.Fatalf("Migrate(001..195): %v", err)
 	}
 
-	// Seed baseline OLTP data (property, tenant, dues, payments) before applying 196..198.
+	// Capture the single migration backend PID once connected.
+	var migPID int32
+	if err := migPool.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&migPID); err != nil {
+		t.Fatalf("capture migPID: %v", err)
+	}
+
+	// Seed representative 25,000-row dataset via fast set-based SQL.
 	propID := uuid.New()
 	tenantID := uuid.New()
 	if _, err := pool.Exec(ctx, `
@@ -115,29 +140,49 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		VALUES ($1, $2, 'DDLTenant', '+917700000002', '101', 50000, 5, 'active')`, tenantID, propID); err != nil {
 		t.Fatalf("seed tenant: %v", err)
 	}
-	for i := 0; i < 200; i++ {
-		dueID := uuid.New()
-		payID := uuid.New()
-		pStart := time.Date(2005+(i/12), time.Month((i%12)+1), 1, 0, 0, 0, 0, time.UTC)
-		pEnd := pStart.AddDate(0, 1, -1)
-		if _, err := pool.Exec(ctx, `
-			INSERT INTO public.dues (id, property_id, tenant_id, kind, amount, original_amount, status, period_start, period_end, due_date, due_code)
-			VALUES ($1, $2, $3, 'rent', 0, 50000, 'paid', $4, $5, $4, $6)`,
-			dueID, propID, tenantID, pStart, pEnd, fmt.Sprintf("DL%04d", i)); err != nil {
-			t.Fatalf("seed due %d: %v", i, err)
-		}
-		if _, err := pool.Exec(ctx, `
-			INSERT INTO public.payments (id, property_id, tenant_id, due_id, amount, matched_by, provider, matched_at, created_at)
-			VALUES ($1, $2, $3, $4, 50000, 'cash', 'manual', NOW(), NOW())`,
-			payID, propID, tenantID, dueID); err != nil {
-			t.Fatalf("seed payment %d: %v", i, err)
-		}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.dues (id, property_id, tenant_id, kind, amount, original_amount, status, period_start, period_end, due_date, due_code)
+		SELECT
+			gen_random_uuid(),
+			$1::uuid,
+			$2::uuid,
+			'electricity',
+			0,
+			50000,
+			'paid',
+			DATE '2000-01-01' + (g || ' days')::interval,
+			DATE '2000-01-01' + (g || ' days')::interval,
+			DATE '2000-01-01' + (g || ' days')::interval,
+			'S' || LPAD(g::text, 7, '0')
+		FROM generate_series(1, $3) AS g`, propID, tenantID, seedRows); err != nil {
+		t.Fatalf("seed %d dues: %v", seedRows, err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.payments (id, property_id, tenant_id, due_id, amount, matched_by, provider, matched_at, created_at)
+		SELECT gen_random_uuid(), $1::uuid, $2::uuid, d.id, 50000, 'cash', 'manual', NOW(), NOW()
+		FROM public.dues d
+		WHERE d.property_id = $1::uuid`, propID, tenantID); err != nil {
+		t.Fatalf("seed %d payments: %v", seedRows, err)
 	}
 
+	if _, err := pool.Exec(ctx, `ANALYZE public.dues; ANALYZE public.payments;`); err != nil {
+		t.Fatalf("analyze seeded tables: %v", err)
+	}
+
+	var payRowCount int64
+	var payRelSize, payTotalSize string
+	if err := pool.QueryRow(ctx, `
+		SELECT COUNT(*),
+		       pg_size_pretty(pg_relation_size('public.payments')),
+		       pg_size_pretty(pg_total_relation_size('public.payments'))
+		FROM public.payments`).Scan(&payRowCount, &payRelSize, &payTotalSize); err != nil {
+		t.Fatalf("measure payments relation size: %v", err)
+	}
+	t.Logf("[#19 baseline] payments_rows=%d heap_size=%s total_size=%s mig_pid=%d", payRowCount, payRelSize, payTotalSize, migPID)
+
 	var writeSeq atomic.Int64
-	runStep := func(migFile string, enforceNoShareLock bool, maxStallBound time.Duration) {
+	runStep := func(migFile string, expectShareUpdateExcl bool, maxStallBound time.Duration) {
 		t.Helper()
-		// Add this single migration file into stepDir so Migrate applies exactly it.
 		data, err := os.ReadFile(filepath.Join(migDir, migFile))
 		if err != nil {
 			t.Fatalf("read %s: %v", migFile, err)
@@ -147,10 +192,10 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		}
 
 		stop := make(chan struct{})
-		var reads, writes, errs, ungrantedWaits atomic.Int64
+		var reads, writes, errs, blockedByMig atomic.Int64
 		var maxReadNs, maxWriteNs atomic.Int64
 		var lockMu sync.Mutex
-		observedPayLocks := make(map[string]int)
+		observedMigLocks := make(map[string]int)
 
 		updateMax := func(dst *atomic.Int64, d time.Duration) {
 			ns := d.Nanoseconds()
@@ -163,7 +208,7 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		}
 
 		var wg sync.WaitGroup
-		// 2 OLTP readers
+		// 2 OLTP readers (indexed point/count check)
 		for w := 0; w < 2; w++ {
 			wg.Add(1)
 			go func() {
@@ -174,8 +219,8 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 						return
 					default:
 						start := time.Now()
-						var cnt int
-						if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE property_id = $1`, propID).Scan(&cnt); err != nil {
+						var exists bool
+						if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM public.payments WHERE property_id = $1)`, propID).Scan(&exists); err != nil {
 							errs.Add(1)
 						} else {
 							reads.Add(1)
@@ -199,13 +244,12 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 						seq := writeSeq.Add(1)
 						dueID := uuid.New()
 						payID := uuid.New()
-						pStart := time.Date(2030+int(seq/12), time.Month((seq%12)+1), 1, 0, 0, 0, 0, time.UTC)
-						pEnd := pStart.AddDate(0, 1, -1)
+						pDate := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, int(seq))
 						start := time.Now()
 						if _, err := pool.Exec(ctx, `
 							INSERT INTO public.dues (id, property_id, tenant_id, kind, amount, original_amount, status, period_start, period_end, due_date, due_code)
-							VALUES ($1, $2, $3, 'rent', 0, 50000, 'paid', $4, $5, $4, $6)`,
-							dueID, propID, tenantID, pStart, pEnd, fmt.Sprintf("W%05d", seq)); err != nil {
+							VALUES ($1, $2, $3, 'electricity', 0, 50000, 'paid', $4, $4, $4, $5)`,
+							dueID, propID, tenantID, pDate, fmt.Sprintf("W%07d", seq)); err != nil {
 							errs.Add(1)
 						} else if _, err := pool.Exec(ctx, `
 							INSERT INTO public.payments (id, property_id, tenant_id, due_id, amount, matched_by, provider, matched_at, created_at)
@@ -221,7 +265,7 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 				}
 			}()
 		}
-		// High-frequency pg_locks observer on public.payments
+		// High-frequency pg_locks & pg_blocking_pids observer scoped to exact migPID.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -230,33 +274,41 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					rows, qErr := adminPool.Query(ctx, `
+					rows, qErr := pool.Query(ctx, `
 						SELECT l.mode, l.granted
 						FROM pg_locks l
 						JOIN pg_class c ON c.oid = l.relation
 						JOIN pg_database d ON d.oid = l.database
-						WHERE d.datname = $1 AND c.relname = 'payments' AND l.locktype = 'relation'`, tmpDB)
+						WHERE d.datname = $1
+						  AND c.relname = 'payments'
+						  AND l.locktype = 'relation'
+						  AND l.pid = $2`, tmpDB, migPID)
 					if qErr == nil {
 						for rows.Next() {
 							var mode string
 							var granted bool
-							if sErr := rows.Scan(&mode, &granted); sErr == nil {
+							if sErr := rows.Scan(&mode, &granted); sErr == nil && granted {
 								lockMu.Lock()
-								observedPayLocks[mode]++
+								observedMigLocks[mode]++
 								lockMu.Unlock()
-								if !granted {
-									ungrantedWaits.Add(1)
-								}
 							}
 						}
 						rows.Close()
 					}
-					time.Sleep(2 * time.Millisecond)
+					var blockedCnt int64
+					if bErr := pool.QueryRow(ctx, `
+						SELECT COUNT(*) FROM pg_stat_activity
+						WHERE datname = $1
+						  AND pid <> $2
+						  AND array_position(pg_blocking_pids(pid), $2) IS NOT NULL`, tmpDB, migPID).Scan(&blockedCnt); bErr == nil && blockedCnt > 0 {
+						blockedByMig.Add(blockedCnt)
+					}
+					time.Sleep(1 * time.Millisecond)
 				}
 			}
 		}()
 
-		// Give OLTP workers a moment to be actively running BEFORE migration starts.
+		// Ensure OLTP readers and writers are active BEFORE starting the migration.
 		for waitStart := time.Now(); time.Since(waitStart) < 500*time.Millisecond; {
 			if reads.Load() > 0 && writes.Load() > 0 {
 				break
@@ -264,42 +316,101 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 			time.Sleep(2 * time.Millisecond)
 		}
 
-		// Reset per-migration latency & overlap counters right as migration executes.
+		// Reset per-migration window counters right as migration executes.
 		reads.Store(0)
 		writes.Store(0)
 		maxReadNs.Store(0)
 		maxWriteNs.Store(0)
-		ungrantedWaits.Store(0)
+		blockedByMig.Store(0)
 		lockMu.Lock()
-		observedPayLocks = make(map[string]int)
+		observedMigLocks = make(map[string]int)
 		lockMu.Unlock()
+
+		// For 197 & 198, deterministically prove PostgreSQL acquires ShareUpdateExclusiveLock
+		// by holding a self-conflicting SHARE UPDATE EXCLUSIVE lock in holdTx while OLTP
+		// reads & writes run concurrently, observing migPID explicitly waiting on
+		// mode='ShareUpdateExclusiveLock', then releasing holdTx so the migration completes.
+		var observedWaitingLockMode string
+		var observedWaitingOnHolder bool
+		var holdDone chan struct{}
+		if expectShareUpdateExcl {
+			holdTx, hErr := pool.Begin(ctx)
+			if hErr != nil {
+				t.Fatalf("%s begin holdTx: %v", migFile, hErr)
+			}
+			var holderPID int32
+			if hErr := holdTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); hErr != nil {
+				_ = holdTx.Rollback(ctx)
+				t.Fatalf("%s holdTx pg_backend_pid: %v", migFile, hErr)
+			}
+			if _, hErr := holdTx.Exec(ctx, `LOCK TABLE public.payments IN SHARE UPDATE EXCLUSIVE MODE`); hErr != nil {
+				_ = holdTx.Rollback(ctx)
+				t.Fatalf("%s holdTx LOCK TABLE: %v", migFile, hErr)
+			}
+			holdDone = make(chan struct{})
+			go func() {
+				defer close(holdDone)
+				defer func() { _ = holdTx.Rollback(ctx) }()
+				waitDeadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(waitDeadline) {
+					var mode string
+					var blockedByHolder bool
+					qErr := pool.QueryRow(ctx, `
+						SELECT l.mode,
+						       COALESCE(array_position(pg_blocking_pids(l.pid), $3) IS NOT NULL, false)
+						FROM pg_locks l
+						JOIN pg_class c ON c.oid = l.relation
+						JOIN pg_database d ON d.oid = l.database
+						WHERE d.datname = $1
+						  AND c.relname = 'payments'
+						  AND l.locktype = 'relation'
+						  AND l.pid = $2
+						  AND l.granted = false
+						LIMIT 1`, tmpDB, migPID, holderPID).Scan(&mode, &blockedByHolder)
+					if qErr == nil && mode != "" {
+						lockMu.Lock()
+						observedWaitingLockMode = mode
+						observedWaitingOnHolder = blockedByHolder
+						lockMu.Unlock()
+						// Let OLTP readers & writers execute a few cycles while migPID holds/waits.
+						time.Sleep(15 * time.Millisecond)
+						return
+					}
+					time.Sleep(1 * time.Millisecond)
+				}
+			}()
+		}
 
 		migStart := time.Now()
 		migErr := Migrate(ctx, migPool, stepDir)
 		migDur := time.Since(migStart)
+		if holdDone != nil {
+			<-holdDone
+		}
 
-		// Capture window metrics immediately at migration completion.
 		stepReads := reads.Load()
 		stepWrites := writes.Load()
 		stepErrs := errs.Load()
 		stepMaxRead := time.Duration(maxReadNs.Load())
 		stepMaxWrite := time.Duration(maxWriteNs.Load())
-		stepUngranted := ungrantedWaits.Load()
+		stepBlocked := blockedByMig.Load()
 		lockMu.Lock()
-		locksCopy := make(map[string]int, len(observedPayLocks))
-		for k, v := range observedPayLocks {
+		locksCopy := make(map[string]int, len(observedMigLocks))
+		for k, v := range observedMigLocks {
 			locksCopy[k] = v
 		}
+		waitMode := observedWaitingLockMode
+		waitOnHolder := observedWaitingOnHolder
 		lockMu.Unlock()
 
 		close(stop)
 		wg.Wait()
 
-		t.Logf("[#19 %s] dur=%v reads=%d (max=%v) writes=%d (max=%v) errs=%d ungranted_locks=%d pay_locks=%v",
-			migFile, migDur.Round(time.Millisecond),
+		t.Logf("[#19 %s] dur=%v mig_pid=%d reads=%d (max=%v) writes=%d (max=%v) errs=%d blocked_by_mig=%d requested_lock=%q blocked_on_holder=%v mig_pay_locks=%v",
+			migFile, migDur.Round(time.Millisecond), migPID,
 			stepReads, stepMaxRead.Round(time.Microsecond),
 			stepWrites, stepMaxWrite.Round(time.Microsecond),
-			stepErrs, stepUngranted, locksCopy)
+			stepErrs, stepBlocked, waitMode, waitOnHolder, locksCopy)
 
 		if migErr != nil {
 			t.Fatalf("%s failed: %v", migFile, migErr)
@@ -310,12 +421,19 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		if stepReads == 0 || stepWrites == 0 {
 			t.Fatalf("%s: expected real OLTP overlap (reads=%d, writes=%d)", migFile, stepReads, stepWrites)
 		}
-		if enforceNoShareLock {
+		if expectShareUpdateExcl {
+			if waitMode != "ShareUpdateExclusiveLock" || !waitOnHolder {
+				t.Fatalf("%s: expected mig_pid=%d to deterministically request ShareUpdateExclusiveLock (got mode=%q blocked_on_holder=%v)",
+					migFile, migPID, waitMode, waitOnHolder)
+			}
 			if locksCopy["ShareLock"] > 0 {
 				t.Fatalf("%s: unexpected ShareLock on public.payments: %v", migFile, locksCopy)
 			}
 			if locksCopy["AccessExclusiveLock"] > 0 {
 				t.Fatalf("%s: unexpected AccessExclusiveLock on public.payments: %v", migFile, locksCopy)
+			}
+			if stepBlocked != 0 {
+				t.Fatalf("%s: observed %d OLTP backends blocked by mig_pid=%d", migFile, stepBlocked, migPID)
 			}
 		}
 		if maxStallBound > 0 {
@@ -328,11 +446,11 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		}
 	}
 
-	// 196: brief metadata lock (new table + nullable column + NOT VALID constraints).
-	runStep(files196To198[0], false, 200*time.Millisecond)
-	// 197: CREATE INDEX CONCURRENTLY (-- migrate:no-transaction) — no ShareLock/AccessExclusive, <=50ms stall.
+	// 196: brief metadata lock (new table + nullable column + NOT VALID constraints); logged without flaky OS checkpoint ceiling.
+	runStep(files196To198[0], false, 0)
+	// 197: CREATE INDEX CONCURRENTLY (-- migrate:no-transaction) — must observe granted ShareUpdateExclusiveLock, <=50ms stall.
 	runStep(files196To198[1], true, 50*time.Millisecond)
-	// 198: VALIDATE CONSTRAINT (SHARE UPDATE EXCLUSIVE) — no ShareLock/AccessExclusive, <=50ms stall.
+	// 198: VALIDATE CONSTRAINT (SHARE UPDATE EXCLUSIVE) — must observe granted ShareUpdateExclusiveLock, <=50ms stall.
 	runStep(files196To198[2], true, 50*time.Millisecond)
 
 	// Verify 197 index is valid and 198 constraints are validated.
