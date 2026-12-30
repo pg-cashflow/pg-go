@@ -220,7 +220,10 @@ func (r *PaymentIntentRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.
 	return scanIntent(r.db.QueryRow(ctx, `SELECT `+intentCols+` FROM payment_intents WHERE id=$1`, id))
 }
 
-var ErrPaymentIntentQuarantinePending = errors.New("payment checkout blocked: an earlier Cashfree order is still being reconciled")
+var (
+	ErrPaymentIntentQuarantinePending = errors.New("payment checkout blocked: an earlier Cashfree order is still being reconciled")
+	ErrPaymentIntentDueNotPayable      = errors.New("payment intent due is not payable")
+)
 
 func (r *PaymentIntentRepo) ClaimInitiatingIntent(
 	ctx context.Context,
@@ -308,7 +311,7 @@ func (r *PaymentIntentRepo) ClaimInitiatingIntent(
 			}
 			if dueStatus != domain.DueStatusPending && dueStatus != domain.DueStatusPartial {
 				rows.Close()
-				return nil, false, false, fmt.Errorf("payment intent claim due %s is not payable (status %q)", lockedDueID, dueStatus)
+				return nil, false, false, fmt.Errorf("payment intent claim due %s is not payable (status %q): %w", lockedDueID, dueStatus, ErrPaymentIntentDueNotPayable)
 			}
 			lockedDueAmounts[lockedDueID] = dueAmount
 		}
