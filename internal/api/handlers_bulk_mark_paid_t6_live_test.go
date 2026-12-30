@@ -1,0 +1,369 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/pg-cashflow/pg-go/internal/apierr"
+	"github.com/pg-cashflow/pg-go/internal/auth"
+	"github.com/pg-cashflow/pg-go/internal/domain"
+	"github.com/pg-cashflow/pg-go/internal/payment"
+	"github.com/pg-cashflow/pg-go/internal/postgres"
+)
+
+// TestBulkMarkPaid_ReplicaBRetryDurableReplay_LivePG covers Matrix #14:
+// Replica A commits POST /api/owner/dues/bulk-mark-paid/confirm; a completely fresh
+// Replica B (independent BulkCashService, Handlers, and Gin engine sharing only PostgreSQL)
+// receives the retried Confirm with the same Idempotency-Key and returns the exact durable
+// 200 OK response with zero duplicate financial execution.
+func TestBulkMarkPaid_ReplicaBRetryDurableReplay_LivePG(t *testing.T) {
+	pool := openBulkAPILivePool(t)
+	ctx := context.Background()
+	gin.SetMode(gin.TestMode)
+
+	runSuffix := strings.ReplaceAll(uuid.New().String()[:8], "-", "")
+	propID := uuid.New()
+	ownerID := uuid.New()
+	tenantID := uuid.New()
+	dueID := uuid.New()
+	n := time.Now().UnixNano() % 1000000
+	ownerPhone := fmt.Sprintf("+9168%08d", n%100000000)
+	tenantPhone := fmt.Sprintf("+9169%08d", (n+1)%100000000)
+
+	t.Cleanup(func() {
+		cleanupBulkAPILiveFixtures(t, pool, []uuid.UUID{propID}, []uuid.UUID{ownerID})
+	})
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.properties (id, name, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+		VALUES ($1, $2, $3, 'rep@upi', 'RepOwner', $4, $5)`,
+		propID, "RepProp "+runSuffix, ownerPhone, "rep_"+runSuffix+"@example.com", "RP"+runSuffix[:6]); err != nil {
+		t.Fatalf("seed property: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO public.users (id, phone, role, property_id) VALUES ($1, $2, 'owner', $3)`, ownerID, ownerPhone, propID); err != nil {
+		t.Fatalf("seed owner: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.tenants (id, property_id, name, phone, room_number, rent_amount, due_day, status)
+		VALUES ($1, $2, 'RepTenant', $3, '401', 90000, 5, 'active')`,
+		tenantID, propID, tenantPhone); err != nil {
+		t.Fatalf("seed tenant: %v", err)
+	}
+	pStart := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	pEnd := pStart.AddDate(0, 1, -1)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.dues (id, property_id, tenant_id, kind, amount, original_amount, status, period_start, period_end, due_date, due_code)
+		VALUES ($1, $2, $3, 'rent', 90000, 90000, 'pending', $4, $5, $4, $6)`,
+		dueID, propID, tenantID, pStart, pEnd, "RP"+runSuffix[:6]); err != nil {
+		t.Fatalf("seed due: %v", err)
+	}
+
+	jwtSecret := "t6_replica_jwt_secret"
+	otpSecret := "t6_replica_otp_secret"
+	buildReplica := func(sms *captureBulkAPISMS) *gin.Engine {
+		userRepo := postgres.NewUserRepo(pool)
+		authSvc := auth.NewService(
+			postgres.NewOTPRepo(pool), userRepo, postgres.NewTenantRepo(pool),
+			postgres.NewPropertyRepo(pool), sms, jwtSecret, otpSecret,
+		)
+		bulkSvc := payment.NewBulkCashService(payment.BulkCashConfig{
+			Pool:       pool,
+			BulkRepo:   postgres.NewBulkMarkPaidRepo(pool),
+			DueRepo:    postgres.NewDueRepo(pool),
+			TenantRepo: postgres.NewTenantRepo(pool),
+			PayRepo:    postgres.NewPaymentRepo(pool),
+			EventRepo:  postgres.NewEventRepo(pool),
+			OutboxRepo: postgres.NewOutboxRepo(pool),
+			OTP:        authSvc,
+		})
+		h := &Handlers{Deps: Deps{JWTSecret: jwtSecret, BulkCash: bulkSvc, UserStore: userRepo}}
+		r := gin.New()
+		g := r.Group("/api/owner", auth.RequireOwner(jwtSecret, nil))
+		g.POST("/dues/bulk-mark-paid/preview", h.BulkMarkCashPaidPreview)
+		g.POST("/dues/bulk-mark-paid/step-up", h.BulkMarkCashPaidStepUp)
+		g.POST("/dues/bulk-mark-paid/confirm", h.BulkMarkCashPaidConfirm)
+		return r
+	}
+
+	smsA := &captureBulkAPISMS{}
+	replicaA := buildReplica(smsA)
+	replicaB := buildReplica(&captureBulkAPISMS{}) // completely independent instance
+
+	tok, _ := issueTestToken(jwtSecret, &domain.User{ID: ownerID, PropertyID: &propID, Role: domain.RoleOwner, Phone: ownerPhone})
+	postTo := func(engine *gin.Engine, path, body, idemKey string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		if idemKey != "" {
+			req.Header.Set("Idempotency-Key", idemKey)
+		}
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		return w
+	}
+
+	// Replica A: Preview -> StepUp -> Confirm
+	wPrev := postTo(replicaA, "/api/owner/dues/bulk-mark-paid/preview", fmt.Sprintf(`{"due_ids":["%s"]}`, dueID), "")
+	if wPrev.Code != http.StatusOK {
+		t.Fatalf("replica A preview: %d %s", wPrev.Code, wPrev.Body.String())
+	}
+	var prev payment.BulkPreviewResult
+	_ = json.Unmarshal(wPrev.Body.Bytes(), &prev)
+
+	wStep := postTo(replicaA, "/api/owner/dues/bulk-mark-paid/step-up", fmt.Sprintf(`{"batch_ref":%q,"payload_hash":%q}`, prev.BatchRef, prev.PayloadHash), "")
+	if wStep.Code != http.StatusOK || smsA.lastCode == "" {
+		t.Fatalf("replica A step-up: %d %s", wStep.Code, wStep.Body.String())
+	}
+
+	idemKey := "t6-replica-idem-" + runSuffix
+	confBody := fmt.Sprintf(`{"batch_ref":%q,"otp":%q,"note":"replica settlement"}`, prev.BatchRef, smsA.lastCode)
+	wA := postTo(replicaA, "/api/owner/dues/bulk-mark-paid/confirm", confBody, idemKey)
+	if wA.Code != http.StatusOK {
+		t.Fatalf("replica A confirm: %d %s", wA.Code, wA.Body.String())
+	}
+
+	// Replica B receives retried Confirm (simulating load-balancer retry after lost response)
+	wB := postTo(replicaB, "/api/owner/dues/bulk-mark-paid/confirm", confBody, idemKey)
+	if wB.Code != http.StatusOK {
+		t.Fatalf("replica B retry: %d %s", wB.Code, wB.Body.String())
+	}
+
+	var resA, resB payment.BulkConfirmResult
+	if err := json.Unmarshal(wA.Body.Bytes(), &resA); err != nil {
+		t.Fatalf("unmarshal replica A confirm: %v", err)
+	}
+	if err := json.Unmarshal(wB.Body.Bytes(), &resB); err != nil {
+		t.Fatalf("unmarshal replica B confirm: %v", err)
+	}
+	if resA.BatchRef != resB.BatchRef || resA.SettledCount != resB.SettledCount || resA.TotalSettledPaise != resB.TotalSettledPaise || len(resA.PaymentIDs) != 1 || len(resB.PaymentIDs) != 1 || resA.PaymentIDs[0] != resB.PaymentIDs[0] {
+		t.Fatalf("replica B response diverged from replica A: A=%+v B=%+v", resA, resB)
+	}
+
+	var payCnt int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE property_id = $1`, propID).Scan(&payCnt); err != nil || payCnt != 1 {
+		t.Fatalf("expected exactly 1 payment after cross-replica retry, got %d (err=%v)", payCnt, err)
+	}
+}
+
+// TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG covers Matrix #32:
+// Confirm enters while preview is valid, blocks on a DB row lock held by a concurrent
+// transaction (deterministically observed via pg_stat_activity + pg_blocking_pids),
+// and the preview expires during the lock wait. When released, trg_bulk_mark_paid_batches_lifecycle
+// raises SQLSTATE 23514 (chk_bulk_mark_paid_preview_not_expired), which translates to
+// HTTP 410 (payment.bulkPreviewExpired, NOT 500), with zero financial writes and otp_requests.used = FALSE.
+func TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG(t *testing.T) {
+	pool := openBulkAPILivePool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	gin.SetMode(gin.TestMode)
+
+	runSuffix := strings.ReplaceAll(uuid.New().String()[:8], "-", "")
+	propID := uuid.New()
+	ownerID := uuid.New()
+	tenantID := uuid.New()
+	dueID := uuid.New()
+	n := time.Now().UnixNano() % 1000000
+	ownerPhone := fmt.Sprintf("+9170%08d", n%100000000)
+	tenantPhone := fmt.Sprintf("+9176%08d", (n+1)%100000000)
+
+	t.Cleanup(func() {
+		cleanupBulkAPILiveFixtures(t, pool, []uuid.UUID{propID}, []uuid.UUID{ownerID})
+	})
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.properties (id, name, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+		VALUES ($1, $2, $3, 'race410@upi', 'Race410', $4, $5)`,
+		propID, "Race410 "+runSuffix, ownerPhone, "r410_"+runSuffix+"@example.com", "E4"+runSuffix[:6]); err != nil {
+		t.Fatalf("seed property: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO public.users (id, phone, role, property_id) VALUES ($1, $2, 'owner', $3)`, ownerID, ownerPhone, propID); err != nil {
+		t.Fatalf("seed owner: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.tenants (id, property_id, name, phone, room_number, rent_amount, due_day, status)
+		VALUES ($1, $2, 'Race410Tenant', $3, '501', 40000, 5, 'active')`,
+		tenantID, propID, tenantPhone); err != nil {
+		t.Fatalf("seed tenant: %v", err)
+	}
+	pStart := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	pEnd := pStart.AddDate(0, 1, -1)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.dues (id, property_id, tenant_id, kind, amount, original_amount, status, period_start, period_end, due_date, due_code)
+		VALUES ($1, $2, $3, 'rent', 40000, 40000, 'pending', $4, $5, $4, $6)`,
+		dueID, propID, tenantID, pStart, pEnd, "E4"+runSuffix[:6]); err != nil {
+		t.Fatalf("seed due: %v", err)
+	}
+
+	// Clock injection: Preview runs with shifted Now so expires_at is real_now + 1.8s
+	// (no trigger bypass required!); StepUp and Confirm run on real UTC clock.
+	var previewShortTTL atomic.Bool
+	previewShortTTL.Store(true)
+
+	sms := &captureBulkAPISMS{}
+	jwtSecret := "t6_race410_jwt_secret"
+	otpSecret := "t6_race410_otp_secret"
+	userRepo := postgres.NewUserRepo(pool)
+	authSvc := auth.NewService(
+		postgres.NewOTPRepo(pool), userRepo, postgres.NewTenantRepo(pool),
+		postgres.NewPropertyRepo(pool), sms, jwtSecret, otpSecret,
+	)
+	bulkSvc := payment.NewBulkCashService(payment.BulkCashConfig{
+		Pool:       pool,
+		BulkRepo:   postgres.NewBulkMarkPaidRepo(pool),
+		DueRepo:    postgres.NewDueRepo(pool),
+		TenantRepo: postgres.NewTenantRepo(pool),
+		PayRepo:    postgres.NewPaymentRepo(pool),
+		EventRepo:  postgres.NewEventRepo(pool),
+		OutboxRepo: postgres.NewOutboxRepo(pool),
+		OTP:        authSvc,
+		Now: func() time.Time {
+			if previewShortTTL.Load() {
+				return time.Now().UTC().Add(-payment.BulkPreviewTTL + 1800*time.Millisecond)
+			}
+			return time.Now().UTC()
+		},
+	})
+	h := &Handlers{Deps: Deps{JWTSecret: jwtSecret, BulkCash: bulkSvc, UserStore: userRepo}}
+	r := gin.New()
+	g := r.Group("/api/owner", auth.RequireOwner(jwtSecret, nil))
+	g.POST("/dues/bulk-mark-paid/preview", h.BulkMarkCashPaidPreview)
+	g.POST("/dues/bulk-mark-paid/step-up", h.BulkMarkCashPaidStepUp)
+	g.POST("/dues/bulk-mark-paid/confirm", h.BulkMarkCashPaidConfirm)
+
+	tok, _ := issueTestToken(jwtSecret, &domain.User{ID: ownerID, PropertyID: &propID, Role: domain.RoleOwner, Phone: ownerPhone})
+	doPost := func(path, body, idemKey string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		if idemKey != "" {
+			req.Header.Set("Idempotency-Key", idemKey)
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Preview creates valid batch expiring ~1.8s from now
+	wPrev := doPost("/api/owner/dues/bulk-mark-paid/preview", fmt.Sprintf(`{"due_ids":["%s"]}`, dueID), "")
+	if wPrev.Code != http.StatusOK {
+		t.Fatalf("preview: %d %s", wPrev.Code, wPrev.Body.String())
+	}
+	var prev payment.BulkPreviewResult
+	_ = json.Unmarshal(wPrev.Body.Bytes(), &prev)
+	previewShortTTL.Store(false) // switch back to real clock for StepUp and Confirm
+
+	// 2. Step-Up while preview is valid
+	wStep := doPost("/api/owner/dues/bulk-mark-paid/step-up", fmt.Sprintf(`{"batch_ref":%q,"payload_hash":%q}`, prev.BatchRef, prev.PayloadHash), "")
+	if wStep.Code != http.StatusOK || sms.lastCode == "" {
+		t.Fatalf("step-up: %d %s", wStep.Code, wStep.Body.String())
+	}
+
+	// 3. Acquire a FOR UPDATE row lock on the target due in a separate transaction
+	holdTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("holdTx begin: %v", err)
+	}
+	defer func() { _ = holdTx.Rollback(ctx) }()
+
+	var holderPID int32
+	if err := holdTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+		t.Fatalf("holder pg_backend_pid: %v", err)
+	}
+	var lockedID uuid.UUID
+	if err := holdTx.QueryRow(ctx, `SELECT id FROM public.dues WHERE id = $1 FOR UPDATE`, dueID).Scan(&lockedID); err != nil {
+		t.Fatalf("lock due in holdTx: %v", err)
+	}
+
+	// 4. Launch Confirm API while preview is STILL valid
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		confBody := fmt.Sprintf(`{"batch_ref":%q,"otp":%q,"note":"lock-wait expiry race"}`, prev.BatchRef, sms.lastCode)
+		done <- doPost("/api/owner/dues/bulk-mark-paid/confirm", confBody, "t6-race410-"+runSuffix)
+	}()
+
+	// 5. Deterministically observe Confirm backend blocked by holderPID in pg_stat_activity
+	observedWait := false
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		var blockedCnt int
+		if err := pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM pg_stat_activity
+			WHERE pid <> $1 AND array_position(pg_blocking_pids(pid), $1) IS NOT NULL`, holderPID).Scan(&blockedCnt); err == nil && blockedCnt > 0 {
+			observedWait = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !observedWait {
+		t.Fatalf("did not observe Confirm backend waiting on holderPID=%d in pg_stat_activity", holderPID)
+	}
+
+	// 6. Wait until PostgreSQL clock_timestamp() passes prev.ExpiresAt, then release holdTx
+	for {
+		var expired bool
+		if err := pool.QueryRow(ctx, `SELECT clock_timestamp() >= expires_at + INTERVAL '100 milliseconds' FROM public.bulk_mark_paid_batches WHERE batch_ref = $1`, prev.BatchRef).Scan(&expired); err != nil {
+			t.Fatalf("poll expiry: %v", err)
+		}
+		if expired {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := holdTx.Rollback(ctx); err != nil {
+		t.Fatalf("release holdTx: %v", err)
+	}
+
+	// 7. Assert Confirm API returned HTTP 410 (payment.bulkPreviewExpired), NOT 500
+	wConf := <-done
+	if wConf.Code != http.StatusGone {
+		t.Fatalf("expected HTTP 410 Gone on lock-wait expiry race, got %d: %s", wConf.Code, wConf.Body.String())
+	}
+	var env apierr.ErrorEnvelope
+	if err := json.Unmarshal(wConf.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal 410 response: %v", err)
+	}
+	if env.Code != apierr.CodePaymentBulkPreviewExpired {
+		t.Fatalf("code = %q, want %q (body=%s)", env.Code, apierr.CodePaymentBulkPreviewExpired, wConf.Body.String())
+	}
+
+	// 8. Assert ZERO financial writes and OTP remains unused
+	var payCnt, evCnt, outboxCnt int
+	var dueStatus, batchStatus string
+	var otpUsed bool
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE property_id = $1`, propID).Scan(&payCnt); err != nil {
+		t.Fatalf("count payments: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.events WHERE property_id = $1`, propID).Scan(&evCnt); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.outbox_events WHERE property_id = $1`, propID).Scan(&outboxCnt); err != nil {
+		t.Fatalf("count outbox_events: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM public.dues WHERE id = $1`, dueID).Scan(&dueStatus); err != nil {
+		t.Fatalf("query due status: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM public.bulk_mark_paid_batches WHERE batch_ref = $1`, prev.BatchRef).Scan(&batchStatus); err != nil {
+		t.Fatalf("query batch status: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT o.used FROM public.otp_requests o
+		JOIN public.bulk_mark_paid_batches b ON b.id = o.batch_id
+		WHERE b.batch_ref = $1`, prev.BatchRef).Scan(&otpUsed); err != nil {
+		t.Fatalf("query otp used: %v", err)
+	}
+
+	if payCnt != 0 || evCnt != 0 || outboxCnt != 0 || dueStatus != "pending" || batchStatus != "previewed" || otpUsed {
+		t.Fatalf("side effects leaked on 410 race: payments=%d events=%d outbox=%d dueStatus=%q batchStatus=%q otpUsed=%v",
+			payCnt, evCnt, outboxCnt, dueStatus, batchStatus, otpUsed)
+	}
+}

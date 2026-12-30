@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
 
@@ -625,4 +626,50 @@ func TestLedgerWorker_Dispatch_PayoutSettlementAndReversal(t *testing.T) {
 			t.Fatalf("unexpected call data: %+v", call)
 		}
 	})
+}
+
+type scopeCapturingMirrorer struct {
+	mockMirrorer
+	gotPropertyID uuid.UUID
+	gotHasScope   bool
+}
+
+func (m *scopeCapturingMirrorer) MirrorPaymentAllocations(
+	ctx context.Context,
+	propertyID uuid.UUID,
+	p *domain.Payment,
+	allocations []PaymentAllocationItem,
+	unappliedPaise int64,
+) error {
+	m.gotPropertyID, m.gotHasScope = requestscope.PropertyIDFromContext(ctx)
+	return m.mockMirrorer.MirrorPaymentAllocations(ctx, propertyID, p, allocations, unappliedPaise)
+}
+
+func TestLedgerOutboxWorker_DispatchSetsPropertyScope(t *testing.T) {
+	propID := uuid.New()
+	payID := uuid.New()
+	payloadBytes, err := json.Marshal(domain.PaymentMirrorPayload{
+		PropertyID:  propID,
+		PaymentID:   payID,
+		AmountPaise: 50000,
+		MatchedBy:   domain.MatchedByCash,
+		MatchedAt:   time.Now().UTC(),
+		Allocations: []domain.PaymentAllocationItemPayload{{AmountPaise: 50000, DueKind: "rent"}},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	mock := &scopeCapturingMirrorer{}
+	w := NewLedgerOutboxWorker(nil, nil, mock)
+	evt := &domain.LedgerOutboxEvent{
+		EventType:  "payment_mirror",
+		PropertyID: propID,
+		Payload:    payloadBytes,
+	}
+	if err := w.dispatch(context.Background(), evt); err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	if !mock.gotHasScope || mock.gotPropertyID != propID {
+		t.Fatalf("expected requestscope property ID %s (hasScope=true), got %s (hasScope=%v)", propID, mock.gotPropertyID, mock.gotHasScope)
+	}
 }

@@ -220,6 +220,12 @@ func (w *LedgerOutboxWorker) ProcessSingleEvent(ctx context.Context, id int64) e
 }
 
 func (w *LedgerOutboxWorker) dispatch(ctx context.Context, evt *domain.LedgerOutboxEvent) error {
+	// Scope downstream pgapp_app repository transactions (e.g., FinanceRepo.InsertJournal)
+	// to the event's owning property so FORCE ROW LEVEL SECURITY does not reject mirror writes
+	// with SQLSTATE 42501 when invoked from background workers.
+	if evt.PropertyID != uuid.Nil {
+		ctx = requestscope.WithPropertyID(ctx, evt.PropertyID)
+	}
 	switch evt.EventType {
 	case "departure_settlement_mirror":
 		var p domain.DepartureSettlementMirrorPayload

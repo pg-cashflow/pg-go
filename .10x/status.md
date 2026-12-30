@@ -1,10 +1,10 @@
 # 10x-Team Project Status — pg-go
 
 **As of:** 2026-12-30
-**Phase:** Phase 4 Slice T5 Complete — Paused Awaiting Authorization for T6 (`bulk-mark-paid`)
+**Phase:** Phase 4 Slice T6 Complete — Paused Awaiting Authorization for T7 (`bulk-mark-paid`)
 **Active Feature:** `bulk-mark-paid` ([spec](specs/2026-12-29-bulk-mark-paid-design.md) · [ADR-038](../docs/adr/038-bulk-mark-paid-atomic-batch.md))
 **Release status:** HOLD
-**Execution status:** Phase 4 Slices **T1** (`2395661`), **T2** (`4c7e08c`, `933db47`), **T3** (`6e25436`, `c641600`, `6e85682`, `f636b12`), **T4** (`651b724`, `af91fdc`, `9ad4631`), and **T5** (API integration, 11 `payment.bulk*` error codes, `CONTRACT.md`, bootstrap wiring, adversarial API/IDOR + live PG 17.4 `-count=2` E2E tests, Security + Integration read-only reviews with 128-char `Idempotency-Key` finding closed) complete and verified. **PAUSED — T6 and T7 remain unauthorized pending user acceptance of T5.**
+**Execution status:** Phase 4 Slices **T1** (`2395661`), **T2** (`4c7e08c`, `933db47`), **T3** (`6e25436`, `c641600`, `6e85682`, `f636b12`), **T4** (`651b724`, `af91fdc`, `9ad4631`), **T5** (`443edd2`), and **T6** (live PG 17.4 `REQUIRE_DB=1` `-count=2` verification for `#1`, `#8`, `#9`, `#12`, `#14`, `#16`, `#17`, `#19`, `#32`, plus `LedgerOutboxWorker.dispatch` RLS property-scope fix `SQLSTATE 42501` and Security + Integration reviews) complete and verified. **PAUSED — T7 remains unauthorized pending user acceptance of T6.**
 
 ## Scope completed
 
