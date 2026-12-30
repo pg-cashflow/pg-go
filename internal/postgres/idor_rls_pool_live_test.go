@@ -54,23 +54,19 @@ func TestLivePhase5_RLSPoolReuseAndConcurrency(t *testing.T) {
 		}
 	}
 
-	// Ensure pgapp_app exists (non-superuser, NOBYPASSRLS).
-	if _, err := pool.Exec(ctx, `
-		DO $$
-		BEGIN
-			IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'pgapp_app') THEN
-				CREATE ROLE pgapp_app;
-				GRANT USAGE ON SCHEMA public TO pgapp_app;
-				GRANT ALL ON ALL TABLES IN SCHEMA public TO pgapp_app;
-			END IF;
-			BEGIN
-				EXECUTE format('GRANT pgapp_app TO %I', CURRENT_USER);
-			EXCEPTION WHEN OTHERS THEN NULL;
-			END;
-		END
-		$$;
-	`); err != nil {
-		t.Fatalf("ensure pgapp_app role: %v", err)
+	// Fail fast if migrated pgapp_app role is missing or unsettable; strictly read-only on pg_roles.
+	var rolSuper, rolBypassRLS, canSet bool
+	if err := pool.QueryRow(ctx, `
+		SELECT rolsuper, rolbypassrls, pg_has_role(current_user, 'pgapp_app', 'SET')
+		FROM pg_roles WHERE rolname = 'pgapp_app'
+	`).Scan(&rolSuper, &rolBypassRLS, &canSet); err != nil {
+		t.Fatalf("required migrated role pgapp_app missing (run migrations first): %v", err)
+	}
+	if rolSuper || rolBypassRLS {
+		t.Fatalf("role pgapp_app must be NOSUPERUSER NOBYPASSRLS (rolsuper=%v, rolbypassrls=%v)", rolSuper, rolBypassRLS)
+	}
+	if !canSet {
+		t.Fatalf("current_user cannot SET ROLE pgapp_app; check test connection privileges")
 	}
 
 	// Seed Property A & Property B with distinct tenants, dues, and payments.

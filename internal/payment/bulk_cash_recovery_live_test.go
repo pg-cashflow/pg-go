@@ -122,25 +122,24 @@ func TestBulkCashService_PostCommitCrashDispatcherRecoveryAndReplicaReplay_LiveP
 		t.Fatalf("migrate: %v", err)
 	}
 
-	// Ensure pgapp_app and pgapp_maint roles exist for WithinPropertyTx / workers
-	if _, err := pool.Exec(ctx, `
-		DO $$
-		BEGIN
-			IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pgapp_app') THEN
-				CREATE ROLE pgapp_app NOLOGIN NOSUPERUSER NOBYPASSRLS;
-			END IF;
-			IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pgapp_maint') THEN
-				CREATE ROLE pgapp_maint NOLOGIN NOSUPERUSER NOBYPASSRLS;
-			END IF;
-		END $$;
-		GRANT pgapp_app, pgapp_maint TO CURRENT_USER;
-		GRANT USAGE ON SCHEMA public TO pgapp_app, pgapp_maint;
-		GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO pgapp_app, pgapp_maint;
-		GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO pgapp_app, pgapp_maint;
-		REVOKE DELETE ON public.bulk_mark_paid_batches FROM pgapp_app;
-	`); err != nil {
-		pool.Close()
-		t.Fatalf("setup roles: %v", err)
+	// Verify migrated pgapp_app and pgapp_maint roles exist with least-privilege attributes and are settable (strictly read-only; never grant privileges or memberships here).
+	for _, roleName := range []string{"pgapp_app", "pgapp_maint"} {
+		var rolSuper, rolBypassRLS, canSet bool
+		if err := pool.QueryRow(ctx, `
+			SELECT rolsuper, rolbypassrls, pg_has_role(current_user, $1, 'SET')
+			FROM pg_roles WHERE rolname = $1
+		`, roleName).Scan(&rolSuper, &rolBypassRLS, &canSet); err != nil {
+			pool.Close()
+			t.Fatalf("required migrated role %s missing or unreadable (run migrations first): %v", roleName, err)
+		}
+		if rolSuper || rolBypassRLS {
+			pool.Close()
+			t.Fatalf("role %s must be NOSUPERUSER NOBYPASSRLS (rolsuper=%v, rolbypassrls=%v)", roleName, rolSuper, rolBypassRLS)
+		}
+		if !canSet {
+			pool.Close()
+			t.Fatalf("current_user cannot SET ROLE %s; check test connection privileges", roleName)
+		}
 	}
 
 	propID := uuid.New()

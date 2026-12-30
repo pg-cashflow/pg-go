@@ -15,10 +15,14 @@ jobs:
     name: Frontend Quality & Build Gate
     runs-on: ubuntu-latest
     steps:
-      - name: Assert PAT Configured
+      # Prefer a short-lived GitHub App installation token (Contents: read on pg-react only).
+      # Fine-grained PAT stored in GH_PAT is an interim fallback; never interpolate secrets into shell source.
+      - name: Assert Frontend Repo Token Configured
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
         run: |
-          if [ -z "${{ secrets.GH_PAT }}" ]; then
-            echo "ERROR: GH_PAT secret is required to run the frontend quality and release gate."
+          if [ -z "$GH_PAT" ]; then
+            echo "ERROR: GH_PAT secret is required to check out pg-cashflow/pg-react for the frontend quality gate."
             exit 1
           fi
 
@@ -161,22 +165,14 @@ jobs:
             test_output.log
             coverage.out
 
-  security:
-    name: Security & Vulnerability Analysis
+  security-adr2-err-check:
+    name: Security — ADR-2 H2 Raw Error Check
     permissions:
       contents: read
-      pull-requests: read
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: 'go.mod'
 
       - name: No raw err.Error() in HTTP responses (ADR-2 H2)
         run: |
@@ -186,15 +182,86 @@ jobs:
           fi
           echo "PASS: No raw err.Error() responses in internal/api"
 
-      - name: Gitleaks Secret Scanner
-        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+  security-gitleaks:
+    name: Security — Gitleaks Secret Scanner
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code (Full History)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute Commit Range
+        id: range
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          LOG_OPTS=""
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ] && [ -n "${PR_HEAD_SHA}" ]; then
+            LOG_OPTS="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+            LOG_OPTS="${PUSH_BEFORE}..${PUSH_AFTER}"
+          fi
+          echo "log_opts=${LOG_OPTS}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run Pinned Gitleaks CLI
+        uses: ./.github/actions/gitleaks-cli
+        with:
+          log-opts: ${{ steps.range.outputs.log_opts }}
+          artifact-name: gitleaks-reports
+
+  security-gosec:
+    name: Security — Gosec AST Scanner
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: 'go.mod'
 
       - name: Gosec Security Scanner
         uses: securego/gosec@43fee884f668c23601e0bec7a8c095fba226f889 # v2.22.1
         with:
-          args: '-conf .gosec.json ./...'
+          args: '-conf .gosec.json -fmt json -out gosec-report.json ./...'
+
+      - name: Upload Gosec Report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gosec-report
+          if-no-files-found: warn
+          path: gosec-report.json
+
+  security-govulncheck:
+    name: Security — Govulncheck
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: 'go.mod'
 
       - name: Govulncheck
         run: |
@@ -202,10 +269,31 @@ jobs:
           govulncheck -json ./... > govulncheck-report.json || true
           govulncheck ./...
 
-      - name: Upload Security Reports
+      - name: Upload Govulncheck Report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: security-reports
-          path: |
-            govulncheck-report.json
+          name: govulncheck-report
+          if-no-files-found: warn
+          path: govulncheck-report.json
+
+  security:
+    name: Security & Vulnerability Analysis
+    permissions: {}
+    needs: [security-adr2-err-check, security-gitleaks, security-gosec, security-govulncheck]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Assert All Security Scanners Passed
+        env:
+          ADR2_RES: ${{ needs.security-adr2-err-check.result }}
+          GITLEAKS_RES: ${{ needs.security-gitleaks.result }}
+          GOSEC_RES: ${{ needs.security-gosec.result }}
+          GOVULN_RES: ${{ needs.security-govulncheck.result }}
+        run: |
+          echo "adr2=${ADR2_RES} gitleaks=${GITLEAKS_RES} gosec=${GOSEC_RES} govulncheck=${GOVULN_RES}"
+          if [ "${ADR2_RES}" != "success" ] || [ "${GITLEAKS_RES}" != "success" ] || [ "${GOSEC_RES}" != "success" ] || [ "${GOVULN_RES}" != "success" ]; then
+            echo "FAIL: One or more mandatory security scanners did not succeed."
+            exit 1
+          fi
+          echo "PASS: All mandatory security scanners succeeded."
