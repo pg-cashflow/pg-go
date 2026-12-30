@@ -577,14 +577,37 @@ func TestBulkMarkPaid_ConfirmContextCancellation_NoSideEffects_LivePG(t *testing
 		postgres.NewOTPRepo(pool), userRepo, postgres.NewTenantRepo(pool),
 		postgres.NewPropertyRepo(pool), sms, jwtSecret, otpSecret,
 	)
+	baseDSNCancel := testutil.RequireValidatedDB(t, 15*time.Second)
+	uCancel, err := url.Parse(baseDSNCancel)
+	if err != nil {
+		t.Fatalf("parse baseDSNCancel: %v", err)
+	}
+	qCancel := uCancel.Query()
+	qCancel.Set("application_name", "t6-bulk-confirm-cancel")
+	uCancel.RawQuery = qCancel.Encode()
+	cfgCancel, err := pgxpool.ParseConfig(uCancel.String())
+	if err != nil {
+		t.Fatalf("parse confirmPoolCancel config: %v", err)
+	}
+	cfgCancel.ConnConfig.RuntimeParams["application_name"] = "t6-bulk-confirm-cancel"
+	confirmPoolCancel, err := pgxpool.NewWithConfig(ctx, cfgCancel)
+	if err != nil {
+		t.Fatalf("open confirmPoolCancel: %v", err)
+	}
+	t.Cleanup(confirmPoolCancel.Close)
+	var appNameCancel string
+	if err := confirmPoolCancel.QueryRow(ctx, `SELECT current_setting('application_name')`).Scan(&appNameCancel); err != nil || appNameCancel != "t6-bulk-confirm-cancel" {
+		t.Fatalf("confirmPoolCancel application_name=%q (err=%v), want %q", appNameCancel, err, "t6-bulk-confirm-cancel")
+	}
+
 	bulkSvc := payment.NewBulkCashService(payment.BulkCashConfig{
-		Pool:       pool,
-		BulkRepo:   postgres.NewBulkMarkPaidRepo(pool),
-		DueRepo:    postgres.NewDueRepo(pool),
-		TenantRepo: postgres.NewTenantRepo(pool),
-		PayRepo:    postgres.NewPaymentRepo(pool),
-		EventRepo:  postgres.NewEventRepo(pool),
-		OutboxRepo: postgres.NewOutboxRepo(pool),
+		Pool:       confirmPoolCancel,
+		BulkRepo:   postgres.NewBulkMarkPaidRepo(confirmPoolCancel),
+		DueRepo:    postgres.NewDueRepo(confirmPoolCancel),
+		TenantRepo: postgres.NewTenantRepo(confirmPoolCancel),
+		PayRepo:    postgres.NewPaymentRepo(confirmPoolCancel),
+		EventRepo:  postgres.NewEventRepo(confirmPoolCancel),
+		OutboxRepo: postgres.NewOutboxRepo(confirmPoolCancel),
 		OTP:        authSvc,
 	})
 	h := &Handlers{Deps: Deps{JWTSecret: jwtSecret, BulkCash: bulkSvc, UserStore: userRepo}}
@@ -622,12 +645,16 @@ func TestBulkMarkPaid_ConfirmContextCancellation_NoSideEffects_LivePG(t *testing
 		t.Fatalf("step-up: %d %s", wStep.Code, wStep.Body.String())
 	}
 
-	// Hold FOR UPDATE lock on dueID past the short 400ms Confirm request deadline.
+	// Hold FOR UPDATE lock on dueID past the short 600ms Confirm request deadline.
 	holdTx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatalf("holdTx begin: %v", err)
 	}
 	defer func() { _ = holdTx.Rollback(ctx) }()
+	var holderPID int32
+	if err := holdTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+		t.Fatalf("holder pg_backend_pid: %v", err)
+	}
 	var lockedID uuid.UUID
 	if err := holdTx.QueryRow(ctx, `SELECT id FROM public.dues WHERE id = $1 FOR UPDATE`, dueID).Scan(&lockedID); err != nil {
 		t.Fatalf("lock due in holdTx: %v", err)
@@ -636,8 +663,28 @@ func TestBulkMarkPaid_ConfirmContextCancellation_NoSideEffects_LivePG(t *testing
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		confBody := fmt.Sprintf(`{"batch_ref":%q,"otp":%q,"note":"cancel test"}`, prev.BatchRef, sms.lastCode)
-		done <- doPost("/api/owner/dues/bulk-mark-paid/confirm", confBody, "t6-cancel-"+runSuffix, 400*time.Millisecond)
+		done <- doPost("/api/owner/dues/bulk-mark-paid/confirm", confBody, "t6-cancel-"+runSuffix, 600*time.Millisecond)
 	}()
+
+	// Deterministically observe the exact t6-bulk-confirm-cancel backend waiting on holderPID lock.
+	observedWait := false
+	waitDeadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(waitDeadline) {
+		var blockedCnt int
+		if err := pool.QueryRow(ctx, `
+			SELECT COUNT(*) FROM pg_stat_activity
+			WHERE pid <> $1
+			  AND application_name = 't6-bulk-confirm-cancel'
+			  AND wait_event_type = 'Lock'
+			  AND array_position(pg_blocking_pids(pid), $1) IS NOT NULL`, holderPID).Scan(&blockedCnt); err == nil && blockedCnt > 0 {
+			observedWait = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !observedWait {
+		t.Fatalf("did not observe t6-bulk-confirm-cancel backend waiting on holderPID=%d lock", holderPID)
+	}
 
 	var wConf *httptest.ResponseRecorder
 	select {
@@ -647,8 +694,8 @@ func TestBulkMarkPaid_ConfirmContextCancellation_NoSideEffects_LivePG(t *testing
 	}
 	_ = holdTx.Rollback(ctx)
 
-	if wConf.Code == http.StatusOK {
-		t.Fatalf("expected non-200 on cancelled Confirm, got 200: %s", wConf.Body.String())
+	if wConf.Code != http.StatusInternalServerError {
+		t.Fatalf("expected sanitized HTTP 500 on cancelled in-flight DB wait, got %d: %s", wConf.Code, wConf.Body.String())
 	}
 
 	var payCnt, allocCnt, ledgerOutboxCnt, evCnt, outboxCnt int

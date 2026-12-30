@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/testutil"
@@ -271,17 +272,47 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 					default:
 						start := time.Now()
 						if qualifyingWritesMode.Load() {
-							idx := int(writerBatchIdx.Add(1) - 1)
-							if idx >= len(writerBatches) {
-								errs.Add(1)
-								return
+							checkMigSUE := func(qtx pgx.Tx) (bool, error) {
+								var held bool
+								err := qtx.QueryRow(ctx, `
+									SELECT EXISTS (
+										SELECT 1
+										FROM pg_locks l
+										JOIN pg_class c ON c.oid = l.relation
+										JOIN pg_database d ON d.oid = l.database
+										WHERE d.datname = $1
+										  AND c.relname = 'payments'
+										  AND l.locktype = 'relation'
+										  AND l.pid = $2
+										  AND l.mode = 'ShareUpdateExclusiveLock'
+										  AND l.granted = true
+									)`, tmpDB, migPID).Scan(&held)
+								return held, err
 							}
-							wb := writerBatches[idx]
 							tx, txErr := pool.Begin(ctx)
 							if txErr != nil {
 								errs.Add(1)
 								continue
 							}
+							// Pre-write check BEFORE consuming a finite writer batch slot or running any DML.
+							preHeld, preErr := checkMigSUE(tx)
+							if preErr != nil {
+								_ = tx.Rollback(ctx)
+								errs.Add(1)
+								continue
+							}
+							if expectShareUpdateExcl && !preHeld {
+								_ = tx.Rollback(ctx)
+								time.Sleep(1 * time.Millisecond)
+								continue
+							}
+							idx := int(writerBatchIdx.Add(1) - 1)
+							if idx >= len(writerBatches) {
+								_ = tx.Rollback(ctx)
+								errs.Add(1)
+								return
+							}
+							wb := writerBatches[idx]
 							var commitErr error
 							// Database-level settlement simulation (direct SQL, not production BulkCashService.Confirm):
 							// 50 payments + allocations + 50 paid dues + batch confirmed atomically, with RowsAffected checks.
@@ -353,25 +384,10 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 									commitErr = fmt.Errorf("writer batch %s updated %d batch rows, want 1", wb.batchRef, batchTag)
 								}
 							}
-							var heldGrantedSUEInTx bool
+							// Post-write check AFTER all settlement DML, immediately before commit.
+							var postHeld bool
 							if commitErr == nil && expectShareUpdateExcl {
-								// Atomically query PostgreSQL's live pg_locks INSIDE the writer transaction
-								// right before commit (not via a sampled Go atomic flag).
-								if err := tx.QueryRow(ctx, `
-									SELECT EXISTS (
-										SELECT 1
-										FROM pg_locks l
-										JOIN pg_class c ON c.oid = l.relation
-										JOIN pg_database d ON d.oid = l.database
-										WHERE d.datname = $1
-										  AND c.relname = 'payments'
-										  AND l.locktype = 'relation'
-										  AND l.pid = $2
-										  AND l.mode = 'ShareUpdateExclusiveLock'
-										  AND l.granted = true
-									)`, tmpDB, migPID).Scan(&heldGrantedSUEInTx); err != nil {
-									commitErr = fmt.Errorf("in-tx pg_locks check: %w", err)
-								}
+								postHeld, commitErr = checkMigSUE(tx)
 							}
 							if commitErr == nil {
 								commitErr = tx.Commit(ctx)
@@ -383,7 +399,7 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 							} else {
 								writes.Add(1)
 								qualWrites.Add(int64(len(wb.dueIDs)))
-								if heldGrantedSUEInTx {
+								if preHeld && postHeld {
 									writesDuringGrantedLock.Add(1)
 								}
 								consumedMu.Lock()
@@ -932,12 +948,19 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		}
 	}
 	relRows, err := migPool.Query(ctx, `
-		SELECT p.batch_ref, p.due_id, COUNT(pa.id), COALESCE(SUM(pa.amount_paise), 0)
+		SELECT p.batch_ref,
+		       p.due_id,
+		       COUNT(DISTINCT p.id),
+		       MIN(p.amount),
+		       MAX(p.amount),
+		       BOOL_AND(p.tenant_id = $3),
+		       COUNT(pa.id),
+		       COALESCE(SUM(pa.amount_paise), 0)
 		FROM public.payments p
 		LEFT JOIN public.payment_allocations pa
 		  ON pa.payment_id = p.id AND pa.due_id = p.due_id
 		WHERE p.property_id = $1 AND p.batch_ref = ANY($2::text[])
-		GROUP BY p.batch_ref, p.due_id`, propID, consumedRefs)
+		GROUP BY p.batch_ref, p.due_id`, propID, consumedRefs, tenantID)
 	if err != nil {
 		t.Fatalf("relational writer query: %v", err)
 	}
@@ -945,8 +968,9 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 	for relRows.Next() {
 		var bRef string
 		var dID uuid.UUID
-		var aCnt, aSum int64
-		if err := relRows.Scan(&bRef, &dID, &aCnt, &aSum); err != nil {
+		var pCnt, minAmt, maxAmt, aCnt, aSum int64
+		var tenantOK bool
+		if err := relRows.Scan(&bRef, &dID, &pCnt, &minAmt, &maxAmt, &tenantOK, &aCnt, &aSum); err != nil {
 			relRows.Close()
 			t.Fatalf("scan relational writer row: %v", err)
 		}
@@ -955,9 +979,10 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 			relRows.Close()
 			t.Fatalf("unexpected (batch_ref, due_id) pair in writer payments: %s", key)
 		}
-		if aCnt != 1 || aSum != 50000 {
+		if pCnt != 1 || minAmt != 50000 || maxAmt != 50000 || !tenantOK || aCnt != 1 || aSum != 50000 {
 			relRows.Close()
-			t.Fatalf("writer allocation mismatch for %s: cnt=%d sum=%d (want 1, 50000)", key, aCnt, aSum)
+			t.Fatalf("writer relational mismatch for %s: payCnt=%d min=%d max=%d tenantOK=%v allocCnt=%d allocSum=%d",
+				key, pCnt, minAmt, maxAmt, tenantOK, aCnt, aSum)
 		}
 		actualPairs[key] = struct{}{}
 	}
