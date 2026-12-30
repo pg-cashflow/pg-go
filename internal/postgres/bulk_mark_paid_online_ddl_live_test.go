@@ -217,7 +217,7 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 			// migration 198 waits on pg_advisory_xact_lock(K) held by a separate controller
 			// connection until at least one qualifying writer batch passes pre-write check,
 			// DML, post-write check, and commit. Production migration SQL is untouched.
-			data = append(data, []byte(fmt.Sprintf("\nSELECT pg_advisory_xact_lock(%d);\n", mig198HandshakeKey))...)
+			data = append(data, []byte(fmt.Sprintf("\nSET LOCAL lock_timeout = '15s';\nSELECT pg_advisory_xact_lock(%d);\n", mig198HandshakeKey))...)
 		}
 		if err := os.WriteFile(filepath.Join(stepDir, migFile), data, 0o600); err != nil {
 			t.Fatalf("write %s: %v", migFile, err)
