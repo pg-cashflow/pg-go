@@ -1,10 +1,10 @@
 # 10x-Team Project Status — pg-go
 
 **As of:** 2026-12-30
-**Phase:** Phase 4 Slice T6 Complete — Paused Awaiting Authorization for T7 (`bulk-mark-paid`)
-**Active Feature:** `bulk-mark-paid` ([spec](specs/2026-12-29-bulk-mark-paid-design.md) · [ADR-038](../docs/adr/038-bulk-mark-paid-atomic-batch.md))
+**Phase:** Phase 4–5 Complete (Slices T1–T7 Done) — Paused at Final Release Gate (`bulk-mark-paid`)
+**Active Feature:** `bulk-mark-paid` ([spec](specs/2026-12-29-bulk-mark-paid-design.md) · [ADR-038](../docs/adr/038-bulk-mark-paid-atomic-batch.md) · [review](reviews/2026-12-30-bulk-mark-paid-qa-security-review.md))
 **Release status:** HOLD
-**Execution status:** Phase 4 Slices **T1** (`2395661`), **T2** (`4c7e08c`, `933db47`), **T3** (`6e25436`, `c641600`, `6e85682`, `f636b12`), **T4** (`651b724`, `af91fdc`, `9ad4631`), **T5** (`443edd2`), and **T6** (live PG 17.4 `REQUIRE_DB=1` `-count=2` verification for `#1`, `#8`, `#9`, `#12`, `#14`, `#16`, `#17`, `#19`, `#32`, plus `LedgerOutboxWorker.dispatch` RLS property-scope fix `SQLSTATE 42501` and Security + Integration reviews) complete and verified. **PAUSED — T7 remains unauthorized pending user acceptance of T6.**
+**Execution status:** Phase 4 Slices **T1** (`2395661`), **T2** (`4c7e08c`, `933db47`), **T3** (`6e25436`, `c641600`, `6e85682`, `f636b12`), **T4** (`651b724`, `af91fdc`, `9ad4631`), **T5** (`443edd2`), **T6** (`0113eb2`, `f8c99ac`, `4920488`, `ad7a401`), and **T7** (full production `api.NewRouter` test, Step-Up phone-masking check, `LedgerOutboxWorker.dispatch` `uuid.Nil` parent-scope clearing hardening, `go vet`, `gosec`, `gitleaks`, Dylan Dog read-only adversarial review, Phase 5–6 closeout report) complete locally on `div_dev`. **No push, no deployment, Production remains HOLD.**
 
 ## Scope completed
 

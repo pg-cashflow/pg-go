@@ -672,4 +672,18 @@ func TestLedgerOutboxWorker_DispatchSetsPropertyScope(t *testing.T) {
 	if !mock.gotHasScope || mock.gotPropertyID != propID {
 		t.Fatalf("expected requestscope property ID %s (hasScope=true), got %s (hasScope=%v)", propID, mock.gotPropertyID, mock.gotHasScope)
 	}
+
+	// Hardening: event with PropertyID == uuid.Nil MUST clear any pre-scoped parent context.
+	parentCtx := requestscope.WithPropertyID(context.Background(), uuid.New())
+	nilEvt := &domain.LedgerOutboxEvent{
+		EventType:  "payment_mirror",
+		PropertyID: uuid.Nil,
+		Payload:    payloadBytes,
+	}
+	if err := w.dispatch(parentCtx, nilEvt); err != nil {
+		t.Fatalf("dispatch with nil property_id: %v", err)
+	}
+	if mock.gotHasScope || mock.gotPropertyID != uuid.Nil {
+		t.Fatalf("expected inherited parent scope to be cleared for uuid.Nil event, got %s (hasScope=%v)", mock.gotPropertyID, mock.gotHasScope)
+	}
 }
