@@ -215,7 +215,6 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		stop := make(chan struct{})
 		writersStart := make(chan struct{})
 		var reads, writes, qualWrites, writesDuringGrantedLock, errs, obsErrs, blockedByMig atomic.Int64
-		var migHoldsGrantedLock atomic.Bool
 		var maxReadNs, maxWriteNs atomic.Int64
 		var lockMu sync.Mutex
 		observedMigLocks := make(map[string]int)
@@ -354,6 +353,26 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 									commitErr = fmt.Errorf("writer batch %s updated %d batch rows, want 1", wb.batchRef, batchTag)
 								}
 							}
+							var heldGrantedSUEInTx bool
+							if commitErr == nil && expectShareUpdateExcl {
+								// Atomically query PostgreSQL's live pg_locks INSIDE the writer transaction
+								// right before commit (not via a sampled Go atomic flag).
+								if err := tx.QueryRow(ctx, `
+									SELECT EXISTS (
+										SELECT 1
+										FROM pg_locks l
+										JOIN pg_class c ON c.oid = l.relation
+										JOIN pg_database d ON d.oid = l.database
+										WHERE d.datname = $1
+										  AND c.relname = 'payments'
+										  AND l.locktype = 'relation'
+										  AND l.pid = $2
+										  AND l.mode = 'ShareUpdateExclusiveLock'
+										  AND l.granted = true
+									)`, tmpDB, migPID).Scan(&heldGrantedSUEInTx); err != nil {
+									commitErr = fmt.Errorf("in-tx pg_locks check: %w", err)
+								}
+							}
 							if commitErr == nil {
 								commitErr = tx.Commit(ctx)
 							} else {
@@ -364,7 +383,7 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 							} else {
 								writes.Add(1)
 								qualWrites.Add(int64(len(wb.dueIDs)))
-								if migHoldsGrantedLock.Load() {
+								if heldGrantedSUEInTx {
 									writesDuringGrantedLock.Add(1)
 								}
 								consumedMu.Lock()
@@ -425,22 +444,17 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 					if qErr != nil {
 						recordObsErr(fmt.Errorf("pg_locks query: %w", qErr))
 					} else {
-						sawGrantedSUE := false
 						for rows.Next() {
 							var mode string
 							var granted bool
 							if sErr := rows.Scan(&mode, &granted); sErr != nil {
 								recordObsErr(fmt.Errorf("pg_locks scan: %w", sErr))
 							} else if granted {
-								if mode == "ShareUpdateExclusiveLock" {
-									sawGrantedSUE = true
-								}
 								lockMu.Lock()
 								observedMigLocks[mode]++
 								lockMu.Unlock()
 							}
 						}
-						migHoldsGrantedLock.Store(sawGrantedSUE)
 						if rErr := rows.Err(); rErr != nil {
 							recordObsErr(fmt.Errorf("pg_locks rows.Err: %w", rErr))
 						}
@@ -597,6 +611,10 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 				t.Fatalf("%s: migration PID %d never acquired ShareUpdateExclusiveLock: %v",
 					migFile, migPID, locksCopy)
 			}
+			if stepWritesDuringGranted == 0 {
+				t.Fatalf("%s: expected at least 1 qualifying writer batch transaction to observe granted ShareUpdateExclusiveLock in-tx on mig_pid=%d",
+					migFile, migPID)
+			}
 			if locksCopy["ShareLock"] > 0 {
 				t.Fatalf("%s: unexpected ShareLock on public.payments: %v", migFile, locksCopy)
 			}
@@ -693,6 +711,9 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		}
 	}
 
+	// Historical backfill fixture: the 500 seeded batches represent already-paid historical dues
+	// linked into internally consistent confirmed bulk batches (matching schema constraints, not
+	// replayed through live Preview/StepUp/Confirm).
 	batchRefs := make([]string, 0, seedRows/duesPerBatch)
 	for b := 0; b < seedRows/duesPerBatch; b++ {
 		start := b * duesPerBatch
@@ -902,8 +923,54 @@ func TestMigration196To198_ConcurrentOnlineSafety_LivePG(t *testing.T) {
 		propID, consumedDueIDs).Scan(&wPaidDueCnt); err != nil || wPaidDueCnt != int64(len(consumedDueIDs)) {
 		t.Fatalf("consumed writer paid dues = %d (err=%v), want %d", wPaidDueCnt, err, len(consumedDueIDs))
 	}
-	t.Logf("[#19 post-197/198 writer integrity] consumed_batches=%d confirmed=%d payments=%d allocs=%d paid_dues=%d",
-		len(consumedRefs), wConfCnt, wPayCnt, wAllocCnt, wPaidDueCnt)
+	// Relational verification: prove every expected (batch_ref, due_id) pair has exactly 1 payment
+	// in its own batch, exactly 1 matching allocation of 50000 paise, and zero missing/unexpected rows.
+	expectedPairs := make(map[string]struct{}, len(consumedDueIDs))
+	for _, wb := range consumedCopy {
+		for _, did := range wb.dueIDs {
+			expectedPairs[wb.batchRef+"|"+did.String()] = struct{}{}
+		}
+	}
+	relRows, err := migPool.Query(ctx, `
+		SELECT p.batch_ref, p.due_id, COUNT(pa.id), COALESCE(SUM(pa.amount_paise), 0)
+		FROM public.payments p
+		LEFT JOIN public.payment_allocations pa
+		  ON pa.payment_id = p.id AND pa.due_id = p.due_id
+		WHERE p.property_id = $1 AND p.batch_ref = ANY($2::text[])
+		GROUP BY p.batch_ref, p.due_id`, propID, consumedRefs)
+	if err != nil {
+		t.Fatalf("relational writer query: %v", err)
+	}
+	actualPairs := make(map[string]struct{}, len(expectedPairs))
+	for relRows.Next() {
+		var bRef string
+		var dID uuid.UUID
+		var aCnt, aSum int64
+		if err := relRows.Scan(&bRef, &dID, &aCnt, &aSum); err != nil {
+			relRows.Close()
+			t.Fatalf("scan relational writer row: %v", err)
+		}
+		key := bRef + "|" + dID.String()
+		if _, ok := expectedPairs[key]; !ok {
+			relRows.Close()
+			t.Fatalf("unexpected (batch_ref, due_id) pair in writer payments: %s", key)
+		}
+		if aCnt != 1 || aSum != 50000 {
+			relRows.Close()
+			t.Fatalf("writer allocation mismatch for %s: cnt=%d sum=%d (want 1, 50000)", key, aCnt, aSum)
+		}
+		actualPairs[key] = struct{}{}
+	}
+	if err := relRows.Err(); err != nil {
+		relRows.Close()
+		t.Fatalf("relational writer rows.Err: %v", err)
+	}
+	relRows.Close()
+	if len(actualPairs) != len(expectedPairs) {
+		t.Fatalf("missing writer (batch_ref, due_id) pairs: got=%d want=%d", len(actualPairs), len(expectedPairs))
+	}
+	t.Logf("[#19 post-197/198 writer integrity] consumed_batches=%d confirmed=%d payments=%d allocs=%d paid_dues=%d exact_pairs=%d",
+		len(consumedRefs), wConfCnt, wPayCnt, wAllocCnt, wPaidDueCnt, len(actualPairs))
 	t.Logf("[#19 post-197/198 index] name=idx_payments_property_batch_ref indisvalid=%v size=%s pre_197=%d post_197=%d final_qual=%d (q197=%d q198=%d)",
 		indValid, indSizePretty, nonNullBatchCnt, post197QualCnt, finalQualCnt, qual197, qual198)
 	for _, conName := range []string{"chk_payment_batch_requires_property", "fk_payments_bulk_batch", "chk_bulk_mark_paid_confirmed_fields"} {

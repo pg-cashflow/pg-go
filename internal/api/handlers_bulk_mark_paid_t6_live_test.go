@@ -167,6 +167,24 @@ func TestBulkMarkPaid_ReplicaBRetryDurableReplay_LivePG(t *testing.T) {
 		t.Fatalf("replica A confirm: %d %s", wA.Code, wA.Body.String())
 	}
 
+	// Snapshot side-effect counts after Replica A commits so Replica B replay must add zero duplicates.
+	var prePayCnt, preAllocCnt, preLedgerOutboxCnt, preEvCnt, preOutboxCnt int
+	if err := poolA.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE property_id = $1`, propID).Scan(&prePayCnt); err != nil {
+		t.Fatalf("pre-replay count payments: %v", err)
+	}
+	if err := poolA.QueryRow(ctx, `SELECT COUNT(*) FROM public.payment_allocations WHERE due_id = $1`, dueID).Scan(&preAllocCnt); err != nil {
+		t.Fatalf("pre-replay count allocations: %v", err)
+	}
+	if err := poolA.QueryRow(ctx, `SELECT COUNT(*) FROM public.ledger_outbox_events WHERE property_id = $1`, propID).Scan(&preLedgerOutboxCnt); err != nil {
+		t.Fatalf("pre-replay count ledger_outbox_events: %v", err)
+	}
+	if err := poolA.QueryRow(ctx, `SELECT COUNT(*) FROM public.events WHERE property_id = $1`, propID).Scan(&preEvCnt); err != nil {
+		t.Fatalf("pre-replay count events: %v", err)
+	}
+	if err := poolA.QueryRow(ctx, `SELECT COUNT(*) FROM public.outbox_events WHERE property_id = $1`, propID).Scan(&preOutboxCnt); err != nil {
+		t.Fatalf("pre-replay count outbox_events: %v", err)
+	}
+
 	// Replica B receives retried Confirm (simulating load-balancer retry after lost response)
 	wB := postTo(replicaB, "/api/owner/dues/bulk-mark-paid/confirm", confBody, idemKey)
 	if wB.Code != http.StatusOK {
@@ -183,22 +201,50 @@ func TestBulkMarkPaid_ReplicaBRetryDurableReplay_LivePG(t *testing.T) {
 		WHERE batch_ref = $1 AND idempotency_key = $2`, prev.BatchRef, idemKey).Scan(&storedResp); err != nil {
 		t.Fatalf("query committed_response_json: %v", err)
 	}
-	var storedObj, httpObj map[string]any
-	if err := json.Unmarshal(storedResp, &storedObj); err != nil {
-		t.Fatalf("unmarshal stored committed_response_json: %v", err)
+	decodeNumMap := func(raw []byte) (map[string]any, error) {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var m map[string]any
+		if err := dec.Decode(&m); err != nil {
+			return nil, err
+		}
+		return m, nil
 	}
-	if err := json.Unmarshal(wA.Body.Bytes(), &httpObj); err != nil {
-		t.Fatalf("unmarshal replica A HTTP response: %v", err)
+	storedObj, err := decodeNumMap(storedResp)
+	if err != nil {
+		t.Fatalf("decode stored committed_response_json: %v", err)
 	}
-	normStored, _ := json.Marshal(storedObj)
-	normHTTP, _ := json.Marshal(httpObj)
+	httpObj, err := decodeNumMap(wA.Body.Bytes())
+	if err != nil {
+		t.Fatalf("decode replica A HTTP response: %v", err)
+	}
+	normStored, err := json.Marshal(storedObj)
+	if err != nil {
+		t.Fatalf("marshal normalized stored response: %v", err)
+	}
+	normHTTP, err := json.Marshal(httpObj)
+	if err != nil {
+		t.Fatalf("marshal normalized HTTP response: %v", err)
+	}
 	if !bytes.Equal(normStored, normHTTP) {
 		t.Fatalf("stored committed_response_json != HTTP response:\nstored=%s\nhttp=%s", normStored, normHTTP)
 	}
 
-	var payCnt int
-	if err := poolB.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE property_id = $1`, propID).Scan(&payCnt); err != nil || payCnt != 1 {
-		t.Fatalf("expected exactly 1 payment after cross-replica retry, got %d (err=%v)", payCnt, err)
+	var payCnt, allocCnt, ledgerOutboxCnt, evCnt, outboxCnt int
+	if err := poolB.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE property_id = $1`, propID).Scan(&payCnt); err != nil || payCnt != 1 || payCnt != prePayCnt {
+		t.Fatalf("expected 1 payment (pre=%d) after cross-replica retry, got %d (err=%v)", prePayCnt, payCnt, err)
+	}
+	if err := poolB.QueryRow(ctx, `SELECT COUNT(*) FROM public.payment_allocations WHERE due_id = $1`, dueID).Scan(&allocCnt); err != nil || allocCnt != 1 || allocCnt != preAllocCnt {
+		t.Fatalf("expected 1 payment_allocation (pre=%d) after cross-replica retry, got %d (err=%v)", preAllocCnt, allocCnt, err)
+	}
+	if err := poolB.QueryRow(ctx, `SELECT COUNT(*) FROM public.ledger_outbox_events WHERE property_id = $1`, propID).Scan(&ledgerOutboxCnt); err != nil || ledgerOutboxCnt != 1 || ledgerOutboxCnt != preLedgerOutboxCnt {
+		t.Fatalf("expected 1 ledger_outbox_event (pre=%d) after cross-replica retry, got %d (err=%v)", preLedgerOutboxCnt, ledgerOutboxCnt, err)
+	}
+	if err := poolB.QueryRow(ctx, `SELECT COUNT(*) FROM public.events WHERE property_id = $1`, propID).Scan(&evCnt); err != nil || evCnt != preEvCnt || evCnt == 0 {
+		t.Fatalf("expected unchanged domain events (pre=%d) after cross-replica retry, got %d (err=%v)", preEvCnt, evCnt, err)
+	}
+	if err := poolB.QueryRow(ctx, `SELECT COUNT(*) FROM public.outbox_events WHERE property_id = $1`, propID).Scan(&outboxCnt); err != nil || outboxCnt != preOutboxCnt || outboxCnt == 0 {
+		t.Fatalf("expected unchanged outbox_events (pre=%d) after cross-replica retry, got %d (err=%v)", preOutboxCnt, outboxCnt, err)
 	}
 }
 
@@ -474,5 +520,166 @@ func TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG(t *testing.T) {
 		postCreditBalance != preCreditBalance || batchStatus != "previewed" || otpUsed {
 		t.Fatalf("side effects leaked on 410 race: payments=%d allocs=%d ledger_outbox=%d events=%d outbox=%d dueStatus=%q dueAmt=%d(pre=%d) paidAt=%v(pre=%v) credit=%d(pre=%d) batchStatus=%q otpUsed=%v",
 			payCnt, allocCnt, ledgerOutboxCnt, evCnt, outboxCnt, dueStatus, postDueAmount, preDueAmount, postDuePaidAt, preDuePaidAt, postCreditBalance, preCreditBalance, batchStatus, otpUsed)
+	}
+}
+
+// TestBulkMarkPaid_ConfirmContextCancellation_NoSideEffects_LivePG proves that an HTTP
+// request deadline propagates through BulkMarkCashPaidConfirm into PostgreSQL and aborts
+// an in-flight Confirm waiting on a row lock with zero financial mutations.
+func TestBulkMarkPaid_ConfirmContextCancellation_NoSideEffects_LivePG(t *testing.T) {
+	pool := openBulkAPILivePool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	gin.SetMode(gin.TestMode)
+
+	runSuffix := strings.ReplaceAll(uuid.New().String()[:8], "-", "")
+	propID := uuid.New()
+	ownerID := uuid.New()
+	tenantID := uuid.New()
+	dueID := uuid.New()
+	n := time.Now().UnixNano() % 1000000
+	ownerPhone := fmt.Sprintf("+9174%08d", n%100000000)
+	tenantPhone := fmt.Sprintf("+9175%08d", (n+1)%100000000)
+
+	t.Cleanup(func() {
+		cleanupBulkAPILiveFixtures(t, pool, []uuid.UUID{propID}, []uuid.UUID{ownerID})
+	})
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.properties (id, name, owner_phone, upi_vpa, owner_name, owner_email, invite_code)
+		VALUES ($1, $2, $3, 'cancel@upi', 'CancelOwner', $4, $5)`,
+		propID, "CancelProp "+runSuffix, ownerPhone, "c_"+runSuffix+"@example.com", "CN"+runSuffix[:6]); err != nil {
+		t.Fatalf("seed property: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO public.users (id, phone, role, property_id) VALUES ($1, $2, 'owner', $3)`, ownerID, ownerPhone, propID); err != nil {
+		t.Fatalf("seed owner: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.tenants (id, property_id, name, phone, room_number, rent_amount, due_day, status)
+		VALUES ($1, $2, 'CancelTenant', $3, '601', 35000, 5, 'active')`,
+		tenantID, propID, tenantPhone); err != nil {
+		t.Fatalf("seed tenant: %v", err)
+	}
+	pStart := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	pEnd := pStart.AddDate(0, 1, -1)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO public.dues (id, property_id, tenant_id, kind, amount, original_amount, status, period_start, period_end, due_date, due_code)
+		VALUES ($1, $2, $3, 'rent', 35000, 35000, 'pending', $4, $5, $4, $6)`,
+		dueID, propID, tenantID, pStart, pEnd, "CN"+runSuffix[:6]); err != nil {
+		t.Fatalf("seed due: %v", err)
+	}
+
+	sms := &captureBulkAPISMS{}
+	jwtSecret := "t6_cancel_jwt_secret"
+	otpSecret := "t6_cancel_otp_secret"
+	userRepo := postgres.NewUserRepo(pool)
+	authSvc := auth.NewService(
+		postgres.NewOTPRepo(pool), userRepo, postgres.NewTenantRepo(pool),
+		postgres.NewPropertyRepo(pool), sms, jwtSecret, otpSecret,
+	)
+	bulkSvc := payment.NewBulkCashService(payment.BulkCashConfig{
+		Pool:       pool,
+		BulkRepo:   postgres.NewBulkMarkPaidRepo(pool),
+		DueRepo:    postgres.NewDueRepo(pool),
+		TenantRepo: postgres.NewTenantRepo(pool),
+		PayRepo:    postgres.NewPaymentRepo(pool),
+		EventRepo:  postgres.NewEventRepo(pool),
+		OutboxRepo: postgres.NewOutboxRepo(pool),
+		OTP:        authSvc,
+	})
+	h := &Handlers{Deps: Deps{JWTSecret: jwtSecret, BulkCash: bulkSvc, UserStore: userRepo}}
+	r := gin.New()
+	g := r.Group("/api/owner", auth.RequireOwner(jwtSecret, nil))
+	g.POST("/dues/bulk-mark-paid/preview", h.BulkMarkCashPaidPreview)
+	g.POST("/dues/bulk-mark-paid/step-up", h.BulkMarkCashPaidStepUp)
+	g.POST("/dues/bulk-mark-paid/confirm", h.BulkMarkCashPaidConfirm)
+
+	tok, _ := issueTestToken(jwtSecret, &domain.User{ID: ownerID, PropertyID: &propID, Role: domain.RoleOwner, Phone: ownerPhone})
+	doPost := func(path, body, idemKey string, timeout time.Duration) *httptest.ResponseRecorder {
+		reqCtx, reqCancel := context.WithTimeout(ctx, timeout)
+		defer reqCancel()
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body)).WithContext(reqCtx)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		if idemKey != "" {
+			req.Header.Set("Idempotency-Key", idemKey)
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	wPrev := doPost("/api/owner/dues/bulk-mark-paid/preview", fmt.Sprintf(`{"due_ids":["%s"]}`, dueID), "", 5*time.Second)
+	if wPrev.Code != http.StatusOK {
+		t.Fatalf("preview: %d %s", wPrev.Code, wPrev.Body.String())
+	}
+	var prev payment.BulkPreviewResult
+	if err := json.Unmarshal(wPrev.Body.Bytes(), &prev); err != nil {
+		t.Fatalf("unmarshal preview: %v", err)
+	}
+	wStep := doPost("/api/owner/dues/bulk-mark-paid/step-up", fmt.Sprintf(`{"batch_ref":%q,"payload_hash":%q}`, prev.BatchRef, prev.PayloadHash), "", 5*time.Second)
+	if wStep.Code != http.StatusOK || sms.lastCode == "" {
+		t.Fatalf("step-up: %d %s", wStep.Code, wStep.Body.String())
+	}
+
+	// Hold FOR UPDATE lock on dueID past the short 400ms Confirm request deadline.
+	holdTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("holdTx begin: %v", err)
+	}
+	defer func() { _ = holdTx.Rollback(ctx) }()
+	var lockedID uuid.UUID
+	if err := holdTx.QueryRow(ctx, `SELECT id FROM public.dues WHERE id = $1 FOR UPDATE`, dueID).Scan(&lockedID); err != nil {
+		t.Fatalf("lock due in holdTx: %v", err)
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		confBody := fmt.Sprintf(`{"batch_ref":%q,"otp":%q,"note":"cancel test"}`, prev.BatchRef, sms.lastCode)
+		done <- doPost("/api/owner/dues/bulk-mark-paid/confirm", confBody, "t6-cancel-"+runSuffix, 400*time.Millisecond)
+	}()
+
+	var wConf *httptest.ResponseRecorder
+	select {
+	case wConf = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Confirm did not abort promptly when HTTP request context deadline expired while lock remained held")
+	}
+	_ = holdTx.Rollback(ctx)
+
+	if wConf.Code == http.StatusOK {
+		t.Fatalf("expected non-200 on cancelled Confirm, got 200: %s", wConf.Body.String())
+	}
+
+	var payCnt, allocCnt, ledgerOutboxCnt, evCnt, outboxCnt int
+	var batchStatus string
+	var otpUsed bool
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE property_id = $1`, propID).Scan(&payCnt); err != nil {
+		t.Fatalf("count payments: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payment_allocations WHERE due_id = $1`, dueID).Scan(&allocCnt); err != nil {
+		t.Fatalf("count allocations: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.ledger_outbox_events WHERE property_id = $1`, propID).Scan(&ledgerOutboxCnt); err != nil {
+		t.Fatalf("count ledger_outbox_events: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.events WHERE property_id = $1`, propID).Scan(&evCnt); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.outbox_events WHERE property_id = $1`, propID).Scan(&outboxCnt); err != nil {
+		t.Fatalf("count outbox_events: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM public.bulk_mark_paid_batches WHERE batch_ref = $1`, prev.BatchRef).Scan(&batchStatus); err != nil {
+		t.Fatalf("query batch status: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT o.used FROM public.otp_requests o
+		JOIN public.bulk_mark_paid_batches b ON b.id = o.batch_id
+		WHERE b.batch_ref = $1`, prev.BatchRef).Scan(&otpUsed); err != nil {
+		t.Fatalf("query otp used: %v", err)
+	}
+	if payCnt != 0 || allocCnt != 0 || ledgerOutboxCnt != 0 || evCnt != 0 || outboxCnt != 0 || batchStatus != "previewed" || otpUsed {
+		t.Fatalf("side effects leaked on cancelled Confirm: payments=%d allocs=%d ledger_outbox=%d events=%d outbox=%d batch=%q otpUsed=%v",
+			payCnt, allocCnt, ledgerOutboxCnt, evCnt, outboxCnt, batchStatus, otpUsed)
 	}
 }
