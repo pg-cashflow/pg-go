@@ -630,14 +630,13 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 			t.Fatalf("claim won but bulk batch is confirmed: b1=%q b2=%q", batch1Status, batch2Status)
 		}
 	} else {
-		// When a bulk batch won due1, ClaimInitiatingIntent MUST fail with the exact non-payable status error
+		// When a bulk batch won due1, ClaimInitiatingIntent MUST fail with ErrPaymentIntentDueNotPayable
 		// (never an RLS, connection, or unexpected DB error).
-		wantSubstr := fmt.Sprintf("payment intent claim due %s is not payable", due1)
-		if !strings.Contains(errClaim.Error(), wantSubstr) {
-			t.Fatalf("unexpected non-contention error in ClaimInitiatingIntent: %v (want substring %q)", errClaim, wantSubstr)
+		if !errors.Is(errClaim, postgres.ErrPaymentIntentDueNotPayable) {
+			t.Fatalf("unexpected non-contention error in ClaimInitiatingIntent: %v (want errors.Is ErrPaymentIntentDueNotPayable)", errClaim)
 		}
 		if errB1 != nil && errB2 != nil {
-			t.Fatalf("ClaimInitiatingIntent lost with non-payable error, yet neither bulk batch succeeded: b1=%v b2=%v claim=%v", errB1, errB2, errClaim)
+			t.Fatalf("ClaimInitiatingIntent lost with ErrPaymentIntentDueNotPayable, yet neither bulk batch succeeded: b1=%v b2=%v claim=%v", errB1, errB2, errClaim)
 		}
 		if due1Status != "paid" || due1PayCnt != 1 || due1ActiveIntentCnt != 0 {
 			t.Fatalf("bulk winner DB state invalid: due1Status=%q due1PayCnt=%d activeIntents=%d", due1Status, due1PayCnt, due1ActiveIntentCnt)
