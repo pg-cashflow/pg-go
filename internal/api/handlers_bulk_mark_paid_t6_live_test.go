@@ -183,8 +183,17 @@ func TestBulkMarkPaid_ReplicaBRetryDurableReplay_LivePG(t *testing.T) {
 		WHERE batch_ref = $1 AND idempotency_key = $2`, prev.BatchRef, idemKey).Scan(&storedResp); err != nil {
 		t.Fatalf("query committed_response_json: %v", err)
 	}
-	if len(storedResp) == 0 {
-		t.Fatalf("expected persisted committed_response_json for batch %s", prev.BatchRef)
+	var storedObj, httpObj map[string]any
+	if err := json.Unmarshal(storedResp, &storedObj); err != nil {
+		t.Fatalf("unmarshal stored committed_response_json: %v", err)
+	}
+	if err := json.Unmarshal(wA.Body.Bytes(), &httpObj); err != nil {
+		t.Fatalf("unmarshal replica A HTTP response: %v", err)
+	}
+	normStored, _ := json.Marshal(storedObj)
+	normHTTP, _ := json.Marshal(httpObj)
+	if !bytes.Equal(normStored, normHTTP) {
+		t.Fatalf("stored committed_response_json != HTTP response:\nstored=%s\nhttp=%s", normStored, normHTTP)
 	}
 
 	var payCnt int
@@ -303,7 +312,9 @@ func TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG(t *testing.T) {
 
 	tok, _ := issueTestToken(jwtSecret, &domain.User{ID: ownerID, PropertyID: &propID, Role: domain.RoleOwner, Phone: ownerPhone})
 	doPost := func(path, body, idemKey string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		reqCtx, reqCancel := context.WithTimeout(ctx, 15*time.Second)
+		defer reqCancel()
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body)).WithContext(reqCtx)
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Content-Type", "application/json")
 		if idemKey != "" {
@@ -347,6 +358,16 @@ func TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG(t *testing.T) {
 		t.Fatalf("lock due in holdTx: %v", err)
 	}
 
+	// Snapshot pre-Confirm due and tenant financial state for exact post-failure comparison.
+	var preDueAmount, preCreditBalance int64
+	var preDuePaidAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT amount, paid_at FROM public.dues WHERE id = $1`, dueID).Scan(&preDueAmount, &preDuePaidAt); err != nil {
+		t.Fatalf("snapshot pre-confirm due: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT credit_balance_paise FROM public.tenants WHERE id = $1`, tenantID).Scan(&preCreditBalance); err != nil {
+		t.Fatalf("snapshot pre-confirm tenant credit: %v", err)
+	}
+
 	// 4. Launch Confirm API while preview is STILL valid
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
@@ -374,9 +395,10 @@ func TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG(t *testing.T) {
 		t.Fatalf("did not observe t6-bulk-confirm-410 backend waiting on holderPID=%d in pg_stat_activity", holderPID)
 	}
 
-	// 6. Wait until PostgreSQL clock_timestamp() passes prev.ExpiresAt, then release holdTx
-	for {
-		var expired bool
+	// 6. Wait until PostgreSQL clock_timestamp() passes prev.ExpiresAt (bounded deadline), then release holdTx
+	expiryDeadline := time.Now().Add(10 * time.Second)
+	expired := false
+	for time.Now().Before(expiryDeadline) {
 		if err := pool.QueryRow(ctx, `SELECT clock_timestamp() >= expires_at + INTERVAL '100 milliseconds' FROM public.bulk_mark_paid_batches WHERE batch_ref = $1`, prev.BatchRef).Scan(&expired); err != nil {
 			t.Fatalf("poll expiry: %v", err)
 		}
@@ -385,12 +407,20 @@ func TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	if !expired {
+		t.Fatalf("preview batch %s did not expire within 10s polling bound", prev.BatchRef)
+	}
 	if err := holdTx.Rollback(ctx); err != nil {
 		t.Fatalf("release holdTx: %v", err)
 	}
 
-	// 7. Assert Confirm API returned HTTP 410 (payment.bulkPreviewExpired), NOT 500
-	wConf := <-done
+	// 7. Assert Confirm API returned HTTP 410 (payment.bulkPreviewExpired), NOT 500 (bounded wait)
+	var wConf *httptest.ResponseRecorder
+	select {
+	case wConf = <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("Confirm API response timed out after 15s waiting on released lock")
+	}
 	if wConf.Code != http.StatusGone {
 		t.Fatalf("expected HTTP 410 Gone on lock-wait expiry race, got %d: %s", wConf.Code, wConf.Body.String())
 	}
@@ -402,12 +432,20 @@ func TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG(t *testing.T) {
 		t.Fatalf("code = %q, want %q (body=%s)", env.Code, apierr.CodePaymentBulkPreviewExpired, wConf.Body.String())
 	}
 
-	// 8. Assert ZERO financial writes and OTP remains unused
-	var payCnt, evCnt, outboxCnt int
+	// 8. Assert ZERO financial writes (including allocations & ledger_outbox_events), unchanged due/tenant state, and OTP unused
+	var payCnt, allocCnt, ledgerOutboxCnt, evCnt, outboxCnt int
 	var dueStatus, batchStatus string
+	var postDueAmount, postCreditBalance int64
+	var postDuePaidAt *time.Time
 	var otpUsed bool
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payments WHERE property_id = $1`, propID).Scan(&payCnt); err != nil {
 		t.Fatalf("count payments: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.payment_allocations WHERE due_id = $1`, dueID).Scan(&allocCnt); err != nil {
+		t.Fatalf("count payment_allocations: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.ledger_outbox_events WHERE property_id = $1`, propID).Scan(&ledgerOutboxCnt); err != nil {
+		t.Fatalf("count ledger_outbox_events: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.events WHERE property_id = $1`, propID).Scan(&evCnt); err != nil {
 		t.Fatalf("count events: %v", err)
@@ -415,8 +453,11 @@ func TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.outbox_events WHERE property_id = $1`, propID).Scan(&outboxCnt); err != nil {
 		t.Fatalf("count outbox_events: %v", err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT status FROM public.dues WHERE id = $1`, dueID).Scan(&dueStatus); err != nil {
-		t.Fatalf("query due status: %v", err)
+	if err := pool.QueryRow(ctx, `SELECT status, amount, paid_at FROM public.dues WHERE id = $1`, dueID).Scan(&dueStatus, &postDueAmount, &postDuePaidAt); err != nil {
+		t.Fatalf("query due state: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT credit_balance_paise FROM public.tenants WHERE id = $1`, tenantID).Scan(&postCreditBalance); err != nil {
+		t.Fatalf("query tenant credit: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT status FROM public.bulk_mark_paid_batches WHERE batch_ref = $1`, prev.BatchRef).Scan(&batchStatus); err != nil {
 		t.Fatalf("query batch status: %v", err)
@@ -428,8 +469,10 @@ func TestBulkMarkPaid_LockWaitExpiryRace_Returns410_LivePG(t *testing.T) {
 		t.Fatalf("query otp used: %v", err)
 	}
 
-	if payCnt != 0 || evCnt != 0 || outboxCnt != 0 || dueStatus != "pending" || batchStatus != "previewed" || otpUsed {
-		t.Fatalf("side effects leaked on 410 race: payments=%d events=%d outbox=%d dueStatus=%q batchStatus=%q otpUsed=%v",
-			payCnt, evCnt, outboxCnt, dueStatus, batchStatus, otpUsed)
+	if payCnt != 0 || allocCnt != 0 || ledgerOutboxCnt != 0 || evCnt != 0 || outboxCnt != 0 ||
+		dueStatus != "pending" || postDueAmount != preDueAmount || postDuePaidAt != preDuePaidAt ||
+		postCreditBalance != preCreditBalance || batchStatus != "previewed" || otpUsed {
+		t.Fatalf("side effects leaked on 410 race: payments=%d allocs=%d ledger_outbox=%d events=%d outbox=%d dueStatus=%q dueAmt=%d(pre=%d) paidAt=%v(pre=%v) credit=%d(pre=%d) batchStatus=%q otpUsed=%v",
+			payCnt, allocCnt, ledgerOutboxCnt, evCnt, outboxCnt, dueStatus, postDueAmount, preDueAmount, postDuePaidAt, preDuePaidAt, postCreditBalance, preCreditBalance, batchStatus, otpUsed)
 	}
 }

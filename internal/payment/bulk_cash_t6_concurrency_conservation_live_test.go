@@ -304,6 +304,10 @@ func TestBulkMarkPaid_SeparatedDoubleEntryLedgerConservation_LivePG(t *testing.T
 		})
 	}
 
+	if len(payAmts) != 2 {
+		t.Fatalf("expected exactly 2 payments in #16 ledger conservation, got %d", len(payAmts))
+	}
+	seenSources := make(map[uuid.UUID]struct{}, 2)
 	eRows, err := pool.Query(ctx, `SELECT source_id, payload FROM public.ledger_outbox_events WHERE property_id = $1`, propID)
 	if err != nil {
 		t.Fatalf("query ledger_outbox_events: %v", err)
@@ -346,6 +350,7 @@ func TestBulkMarkPaid_SeparatedDoubleEntryLedgerConservation_LivePG(t *testing.T
 			eRows.Close()
 			t.Fatalf("ledger_outbox allocation sum mismatch: allocSum=%d amount=%d", allocSum, mp.AmountPaise)
 		}
+		seenSources[srcID] = struct{}{}
 		payloadSum += mp.AmountPaise
 	}
 	if err := eRows.Err(); err != nil {
@@ -353,6 +358,9 @@ func TestBulkMarkPaid_SeparatedDoubleEntryLedgerConservation_LivePG(t *testing.T
 		t.Fatalf("iterate ledger_outbox_events: %v", err)
 	}
 	eRows.Close()
+	if len(seenSources) != 2 {
+		t.Fatalf("expected 2 distinct ledger_outbox_events source_ids (one per payment), got %d", len(seenSources))
+	}
 	if payloadSum != 100000 {
 		t.Fatalf("ledger_outbox total payload sum = %d, want 100000", payloadSum)
 	}
@@ -759,6 +767,22 @@ func TestBulkMarkPaid_LivePG_DeadlockAndWebhookRaceSuite(t *testing.T) {
 	}
 	if whPayCnt != 1 {
 		t.Fatalf("expected exactly 1 settling payment on dueWebhook (zero double settlement), got %d", whPayCnt)
+	}
+	var whMatchedBy string
+	var whPayAmt int64
+	var whPayProp uuid.UUID
+	if err := pool.QueryRow(ctx, `SELECT matched_by, amount, property_id FROM public.payments WHERE due_id = $1`, dueWebhook).Scan(&whMatchedBy, &whPayAmt, &whPayProp); err != nil {
+		t.Fatalf("fetch webhook payment: %v", err)
+	}
+	if whMatchedBy != string(domain.MatchedByCashfree) || whPayAmt != 70000 || whPayProp != propID {
+		t.Fatalf("webhook payment mismatch: matched_by=%q amount=%d propID=%s", whMatchedBy, whPayAmt, whPayProp)
+	}
+	var whIntentStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM public.payment_intents WHERE provider_order_id = $1`, whOrderID).Scan(&whIntentStatus); err != nil {
+		t.Fatalf("fetch webhook intent status: %v", err)
+	}
+	if whIntentStatus != string(domain.IntentPaid) {
+		t.Fatalf("expected webhook intent terminal status %q, got %q", domain.IntentPaid, whIntentStatus)
 	}
 
 	// Part C: Matrix #17(d) — ResolveUnmatchedReceiptAsCredit racing concurrent BulkCashService.Confirm
