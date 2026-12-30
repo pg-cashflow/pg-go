@@ -21,6 +21,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/finance"
 	"github.com/pg-cashflow/pg-go/internal/payment"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 	"github.com/pg-cashflow/pg-go/internal/testutil"
 )
 
@@ -213,7 +214,8 @@ func TestE2EMoneyLifecycle_DoubleEntryConservation(t *testing.T) {
 		t.Fatalf("query due record failed: %v", err)
 	}
 
-	if err := financeSvc.MirrorPayment(ctx, payObj, dueObj); err != nil {
+	scopedCtx := requestscope.WithPropertyID(ctx, propID)
+	if err := financeSvc.MirrorPayment(scopedCtx, payObj, dueObj); err != nil {
 		t.Fatalf("MirrorPayment failed: %v", err)
 	}
 
@@ -237,7 +239,7 @@ func TestE2EMoneyLifecycle_DoubleEntryConservation(t *testing.T) {
 	// Net Refund: 1,000,000 paise (₹10,000)
 	departureID := uuid.New()
 	err = financeSvc.MirrorDepartureSettlement(
-		ctx,
+		scopedCtx,
 		propID,
 		departureID,
 		1500000, // depositPaise

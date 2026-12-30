@@ -5,7 +5,7 @@
 | [ADR-001](001-reconciliation-control.md) | Dual-Control Ledger Reconciliation Architecture | Accepted | 2026-03-15 |
 | [ADR-002](002-idempotency.md) | Universal Idempotency-Key Design | Accepted | 2026-03-20 |
 | [ADR-003](003-policy-db.md) | Declarative Policy Enforcement Engine | Accepted | 2026-03-25 |
-| [ADR-004](004-tenant-identity-digilocker.md) | Tenant Identity, DigiLocker OAuth & Offline XML | Accepted | 2026-04-01 |
+| [ADR-004](004-tenant-identity-digilocker.md) | Tenant Identity, DigiLocker OAuth & Offline XML | Superseded by ADR-005 | 2026-04-01 |
 | [ADR-005](005-low-friction-tenant-kyc-policy.md) | Low-Friction Tenant KYC Policy | Accepted | 2026-11-22 |
 | [ADR-006](006-payment-collection-cashfree.md) | Cashfree Gateway Ingress, Webhooks & Auto-Collect | Accepted | 2026-04-18 |
 | [ADR-007](007-deposit-liability-accounting.md) | Security Deposit Liability & Claim Settlement | Accepted | 2026-04-25 |
@@ -45,4 +45,7 @@
 
 | Former ID | Title | Superseded By | Date |
 |:---|:---|:---|:---|
-| [ADR-005 (superseded)](superseded/2026-09-25-owner-payment-screenshot-proof.md) | Owner Offline Payment Proof & OCR Pipeline | Day-0 Business Registration Workstream & ADR-006 | 2026-09-25 |
+| [ADR-004 (superseded)](004-tenant-identity-digilocker.md) | Historical Tenant Identity Onboarding via DigiLocker | [ADR-005](005-low-friction-tenant-kyc-policy.md) | 2026-11-22 |
+| [ADR-005 (former ID, superseded)](superseded/2026-09-25-owner-payment-screenshot-proof.md) | Owner Offline Payment Proof & OCR Pipeline | Day-0 Business Registration Workstream & ADR-006 | 2026-09-25 |
+
+> Note: The identifier `ADR-005` was historically used for the superseded 2026-09-25 owner-payment-proof draft and later reassigned on 2026-11-22 to the accepted [Low-Friction Tenant KYC Policy](005-low-friction-tenant-kyc-policy.md). Existing ADR bodies are preserved unchanged.
