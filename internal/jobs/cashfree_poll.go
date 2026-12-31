@@ -405,8 +405,12 @@ func (j *CashfreePollJob) runRefunds(ctx context.Context) error {
 
 func (j *CashfreePollJob) pollSingleRefund(ctx context.Context, now time.Time, ref domain.GatewayRefund, log *slog.Logger) error {
 	if ref.RefundReference == nil || *ref.RefundReference == "" {
+		var cfRefundID any
+		if ref.CFRefundID != nil {
+			cfRefundID = *ref.CFRefundID
+		}
 		log.Error("cashfree poll refund missing merchant refund_reference; cannot verify gateway status, manual review required",
-			"payment_id", ref.PaymentID, "cf_refund_id", ref.CFRefundID)
+			"payment_id", ref.PaymentID, "cf_refund_id", cfRefundID)
 		return nil
 	}
 	refundID := *ref.RefundReference
