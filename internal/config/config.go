@@ -159,13 +159,13 @@ func Load() (*Config, error) {
 		VAPIDPublicKey:                    os.Getenv("VAPID_PUBLIC_KEY"),
 		VAPIDPrivateKey:                   os.Getenv("VAPID_PRIVATE_KEY"),
 		VAPIDSubject:                      os.Getenv("VAPID_SUBJECT"),
-		HTTPAddr:                          envOr("HTTP_ADDR", ":8080"),
+		HTTPAddr:                          resolveHTTPAddr(),
 		AppEnv:                            strings.ToLower(strings.TrimSpace(envOr("APP_ENV", "development"))),
 		CORSAllowedOrigins:                splitOrigins(os.Getenv("CORS_ALLOWED_ORIGINS")),
 		TrustedProxies:                    splitOrigins(os.Getenv("TRUSTED_PROXIES")),
 		FrontendURL:                       envFirst("PUBLIC_APP_URL", "FRONTEND_URL"),
 		FirebaseProjectID:                 os.Getenv("FIREBASE_PROJECT_ID"),
-		FirebaseCredentials:               os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"),
+		FirebaseCredentials:               envFirst("FIREBASE_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS"),
 		FirebaseAllowedAppIDsRaw:          os.Getenv("FIREBASE_ALLOWED_APP_IDS"),
 		FirebaseAllowedAppIDs:             splitOrigins(os.Getenv("FIREBASE_ALLOWED_APP_IDS")),
 		AppCheckEnabled:                   envBoolDefaultFalse("APP_CHECK_ENABLED"),
@@ -754,6 +754,16 @@ func loadKYCPublicKeyPEM() string {
 		}
 	}
 	return ""
+}
+
+func resolveHTTPAddr() string {
+	if addr := strings.TrimSpace(os.Getenv("HTTP_ADDR")); addr != "" {
+		return addr
+	}
+	if port := strings.TrimSpace(os.Getenv("PORT")); port != "" {
+		return "0.0.0.0:" + strings.TrimPrefix(port, ":")
+	}
+	return ":8080"
 }
 
 func loadAuthAPIReplicaCount() int {

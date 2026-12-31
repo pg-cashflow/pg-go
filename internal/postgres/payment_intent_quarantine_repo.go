@@ -37,7 +37,7 @@ func (r *PaymentIntentQuarantineRepo) ListReady(ctx context.Context, limit int) 
 		       status, next_check_at, attempt_count, last_provider_status, last_error,
 		       created_at, updated_at
 		FROM payment_intent_quarantine
-		WHERE status <> 'resolved' AND next_check_at <= NOW()
+		WHERE status NOT IN ('resolved', 'order_not_found') AND next_check_at <= NOW()
 		ORDER BY next_check_at ASC, created_at ASC
 		LIMIT $1`, limit)
 	if err != nil {
@@ -171,7 +171,7 @@ func (r *PaymentIntentQuarantineRepo) RecordAttempt(
 		return errors.New("payment intent quarantine: database pool unavailable")
 	}
 	switch status {
-	case "pending", "termination_requested", "needs_review":
+	case "pending", "termination_requested", "needs_review", "order_not_found":
 	default:
 		return fmt.Errorf("payment intent quarantine: invalid retry status %q", status)
 	}
@@ -264,6 +264,43 @@ func (r *PaymentIntentQuarantineRepo) MarkResolved(ctx context.Context, id int64
 			return errors.New("payment intent quarantine requires a second matching provider-confirmed terminal order state")
 		}
 		return errors.New("payment intent quarantine was not resolved")
+	}
+	return nil
+}
+
+// Requeue explicitly returns a parked order_not_found quarantine record back to
+// pending for another bounded recovery pass, preserving an audit note in last_error.
+func (r *PaymentIntentQuarantineRepo) Requeue(ctx context.Context, id int64, actor, reason string) error {
+	if r == nil || r.pool == nil {
+		return errors.New("payment intent quarantine: database pool unavailable")
+	}
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		return errors.New("payment intent quarantine: requeue actor is required")
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return errors.New("payment intent quarantine: requeue reason is required")
+	}
+	auditNote := fmt.Sprintf("requeued by %s: %s", actor, reason)
+	if len(auditNote) > 1000 {
+		auditNote = auditNote[:1000]
+	}
+	result, err := r.pool.Exec(ctx, `
+		UPDATE payment_intent_quarantine
+		SET status = 'pending',
+		    attempt_count = 0,
+		    last_error = $2,
+		    next_check_at = NOW(),
+		    updated_at = NOW()
+		WHERE id = $1 AND status = 'order_not_found'`,
+		id, auditNote,
+	)
+	if err != nil {
+		return fmt.Errorf("requeue payment intent quarantine: %w", err)
+	}
+	if result.RowsAffected() == 0 {
+		return fmt.Errorf("payment intent quarantine %d is not in order_not_found status", id)
 	}
 	return nil
 }

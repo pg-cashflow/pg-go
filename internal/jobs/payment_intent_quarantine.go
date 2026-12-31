@@ -13,7 +13,11 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/payment"
 )
 
-const PaymentIntentQuarantineLockName = "payment_intent_quarantine"
+const (
+	PaymentIntentQuarantineLockName = "payment_intent_quarantine"
+	QuarantineStatusOrderNotFound   = "order_not_found"
+	MaxOrderNotFoundAttempts        = 5
+)
 
 // PaymentIntentQuarantineStore persists the recovery queue. Implementations
 // must not mark a row resolved unless the worker has verified provider state.
@@ -85,11 +89,17 @@ func (j *PaymentIntentQuarantineJob) processOne(ctx context.Context, item domain
 	// have a completed owner action.
 	paid, err := j.settleIfPaidResult(ctx, item)
 	if err != nil {
+		if cashfree.IsOrderNotFoundError(err) {
+			return j.handleOrderNotFound(ctx, item, err, now)
+		}
 		return j.retry(ctx, item, "needs_review", "", err, now)
 	}
 
 	order, err := j.Gateway.GetOrder(ctx, item.ProviderOrderID)
 	if err != nil {
+		if !paid && cashfree.IsOrderNotFoundError(err) {
+			return j.handleOrderNotFound(ctx, item, err, now)
+		}
 		status := "pending"
 		if paid {
 			status = "needs_review"
@@ -318,6 +328,49 @@ func nextQuarantineCheck(item domain.PaymentIntentQuarantine, now time.Time) tim
 		delay = 30 * time.Minute
 	}
 	return now.Add(delay)
+}
+
+func (j *PaymentIntentQuarantineJob) handleOrderNotFound(
+	ctx context.Context,
+	item domain.PaymentIntentQuarantine,
+	cause error,
+	now time.Time,
+) error {
+	log := j.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	nextAttempt := item.AttemptCount + 1
+	status := "pending"
+	nextCheck := nextQuarantineCheck(item, now)
+	if nextAttempt >= MaxOrderNotFoundAttempts {
+		status = QuarantineStatusOrderNotFound
+		nextCheck = now.Add(365 * 24 * time.Hour)
+	}
+	if err := j.Store.RecordAttempt(ctx, item.ID, status, "ORDER_NOT_FOUND", cause, nextCheck); err != nil {
+		return errors.Join(cause, fmt.Errorf("persist quarantine order_not_found state: %w", err))
+	}
+	if status == QuarantineStatusOrderNotFound {
+		log.Warn("cashfree payment intent quarantine parked for manual review (order_not_found retry budget exhausted)",
+			"quarantine_id", item.ID,
+			"payment_intent_id", item.PaymentIntentID,
+			"provider_order_id", item.ProviderOrderID,
+			"attempt_count", nextAttempt,
+			"status", status,
+			"err", cause,
+		)
+	} else {
+		log.Warn("cashfree payment intent quarantine order_not_found; retrying within bounded window",
+			"quarantine_id", item.ID,
+			"payment_intent_id", item.PaymentIntentID,
+			"provider_order_id", item.ProviderOrderID,
+			"attempt_count", nextAttempt,
+			"max_attempts", MaxOrderNotFoundAttempts,
+			"next_check_at", nextCheck.Format(time.RFC3339),
+			"err", cause,
+		)
+	}
+	return nil
 }
 
 func (j *PaymentIntentQuarantineJob) retry(

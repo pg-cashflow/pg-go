@@ -22,6 +22,20 @@ import (
 	"github.com/google/uuid"
 )
 
+// IsOrderNotFoundError reports whether err is a Cashfree HTTP 404 response with
+// provider error code "order_not_found". Generic 404s, 5xx, 429, and network
+// errors intentionally return false so callers keep their normal retry policy.
+func IsOrderNotFoundError(err error) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return false
+	}
+	if apiErr.StatusCode != http.StatusNotFound {
+		return false
+	}
+	return strings.EqualFold(parseProviderErrorCode([]byte(apiErr.Body)), "order_not_found")
+}
+
 type Config struct {
 	AppID                      string
 	SecretKey                  string
@@ -325,10 +339,11 @@ func (c *Client) FetchOrderPayments(ctx context.Context, orderID string) ([]Paym
 		return nil, fmt.Errorf("cashfree fetch read response: %w", readErr)
 	}
 	if resp.StatusCode >= 300 {
-		if code := parseProviderErrorCode(b); code != "" {
-			return nil, fmt.Errorf("cashfree fetch: %s (code: %s)", resp.Status, code)
+		return nil, &APIError{
+			StatusCode: resp.StatusCode,
+			Status:     resp.Status,
+			Body:       string(b),
 		}
-		return nil, fmt.Errorf("cashfree fetch: %s", resp.Status)
 	}
 	var out fetchPaymentsResp
 	if err := json.Unmarshal(b, &out); err != nil {

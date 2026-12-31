@@ -33,7 +33,7 @@ func main() {
 	if cfg.WebhookSecretSource != "" {
 		slog.Info("cashfree pg webhook secret configured", "webhook_secret_source", cfg.WebhookSecretSource)
 	}
-	if cfg.AppEnv == "production" {
+	if cfg.AppEnv == "production" || cfg.AppEnv == "staging" {
 		gin.SetMode(gin.ReleaseMode)
 	}
 
@@ -49,6 +49,10 @@ func main() {
 	built.RunBackground(bgCtx)
 
 	logger := slog.Default()
+	instanceID, _ := os.Hostname()
+	if renderInstance := os.Getenv("RENDER_INSTANCE_ID"); renderInstance != "" {
+		instanceID = renderInstance
+	}
 	srv := &http.Server{
 		Addr:              built.HTTPAddr,
 		Handler:           built.Handler,
@@ -59,7 +63,7 @@ func main() {
 	}
 
 	go func() {
-		logger.Info("listening", "addr", built.HTTPAddr)
+		logger.Info("server starting", "addr", built.HTTPAddr, "app_env", cfg.AppEnv, "instance", instanceID)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatal(err)
 		}
@@ -68,6 +72,7 @@ func main() {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	<-stop
+	logger.Info("server shutting down", "addr", built.HTTPAddr, "instance", instanceID)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
