@@ -242,20 +242,17 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 			return err
 		}
 
-		sum := sha256.Sum256(body)
-		checksum := hex.EncodeToString(sum[:])
-		lfSum := sha256.Sum256(bytes.ReplaceAll(body, []byte("\r\n"), []byte("\n")))
-		lfChecksum := hex.EncodeToString(lfSum[:])
+		checksum, lfChecksum, crlfChecksum := migrationChecksums(body)
 
 		if appliedChecksum, ok := applied[name]; ok && appliedChecksum != nil {
-			if *appliedChecksum != checksum && *appliedChecksum != lfChecksum {
-				return fmt.Errorf("migration %s was modified after it was applied (applied checksum %s, file checksum %s): never edit an applied migration, add a new one", name, *appliedChecksum, checksum)
+			if !matchesMigrationChecksum(*appliedChecksum, checksum, lfChecksum, crlfChecksum) {
+				return fmt.Errorf("migration %s was modified after it was applied (applied checksum %s, file checksum %s): never edit an applied migration, add a new one", name, *appliedChecksum, lfChecksum)
 			}
 			continue
 		}
 
 		if isNoTransactionMigration(string(body)) {
-			if err := applyNoTransactionMigration(ctx, pool, conn, migrationLockID, name, string(body), checksum, lfChecksum); err != nil {
+			if err := applyNoTransactionMigration(ctx, pool, conn, migrationLockID, name, string(body), checksum, lfChecksum, crlfChecksum); err != nil {
 				return err
 			}
 			continue
@@ -290,9 +287,9 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 				}
 				continue
 			}
-			if *appliedChecksum != checksum && *appliedChecksum != lfChecksum {
+			if !matchesMigrationChecksum(*appliedChecksum, checksum, lfChecksum, crlfChecksum) {
 				_ = tx.Rollback(ctx)
-				return fmt.Errorf("migration %s was modified after it was applied (applied checksum %s, file checksum %s): never edit an applied migration, add a new one", name, *appliedChecksum, checksum)
+				return fmt.Errorf("migration %s was modified after it was applied (applied checksum %s, file checksum %s): never edit an applied migration, add a new one", name, *appliedChecksum, lfChecksum)
 			}
 			_ = tx.Rollback(ctx)
 			continue
@@ -312,7 +309,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 			_ = tx.Rollback(ctx)
 			return fmt.Errorf("apply %s: %w", name, err)
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version, checksum) VALUES($1, $2)`, name, checksum); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations(version, checksum) VALUES($1, $2)`, name, lfChecksum); err != nil {
 			_ = tx.Rollback(ctx)
 			return err
 		}
@@ -467,7 +464,20 @@ func validateSingleStatementNoTxMigration(name, sql string) error {
 // (e.g. CREATE INDEX CONCURRENTLY) under a session-level advisory lock.
 // Fails closed on pooled connections (PgBouncer / Neon -pooler.) where session
 // advisory locks are unsafe under transaction pooling.
-func applyNoTransactionMigration(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool.Conn, migrationLockID int64, name, body, checksum, lfChecksum string) error {
+func migrationChecksums(body []byte) (raw, lf, crlf string) {
+	rawSum := sha256.Sum256(body)
+	lfBytes := bytes.ReplaceAll(body, []byte("\r\n"), []byte("\n"))
+	lfSum := sha256.Sum256(lfBytes)
+	crlfBytes := bytes.ReplaceAll(lfBytes, []byte("\n"), []byte("\r\n"))
+	crlfSum := sha256.Sum256(crlfBytes)
+	return hex.EncodeToString(rawSum[:]), hex.EncodeToString(lfSum[:]), hex.EncodeToString(crlfSum[:])
+}
+
+func matchesMigrationChecksum(applied, raw, lf, crlf string) bool {
+	return applied == raw || applied == lf || applied == crlf
+}
+
+func applyNoTransactionMigration(ctx context.Context, pool *pgxpool.Pool, conn *pgxpool.Conn, migrationLockID int64, name, body, checksum, lfChecksum, crlfChecksum string) error {
 	if pool != nil && (isPooledConnConfig(pool.Config()) || (pool.Config() != nil && pool.Config().ConnConfig != nil && pool.Config().ConnConfig.DefaultQueryExecMode == pgx.QueryExecModeSimpleProtocol)) {
 		return fmt.Errorf("migration %s uses -- migrate:no-transaction which requires a direct (unpooled) PostgreSQL connection; run with DATABASE_URL_UNPOOLED / DIRECT_URL instead of a pooled PgBouncer/Neon endpoint", name)
 	}
@@ -496,8 +506,8 @@ func applyNoTransactionMigration(ctx context.Context, pool *pgxpool.Pool, conn *
 			}
 			return nil
 		}
-		if *appliedChecksum != checksum && *appliedChecksum != lfChecksum {
-			return fmt.Errorf("migration %s was modified after it was applied (applied checksum %s, file checksum %s): never edit an applied migration, add a new one", name, *appliedChecksum, checksum)
+		if !matchesMigrationChecksum(*appliedChecksum, checksum, lfChecksum, crlfChecksum) {
+			return fmt.Errorf("migration %s was modified after it was applied (applied checksum %s, file checksum %s): never edit an applied migration, add a new one", name, *appliedChecksum, lfChecksum)
 		}
 		return nil
 	case errors.Is(err, pgx.ErrNoRows):
@@ -514,7 +524,7 @@ func applyNoTransactionMigration(ctx context.Context, pool *pgxpool.Pool, conn *
 	}
 	recordCtx, cancelRecord := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancelRecord()
-	if _, err := conn.Exec(recordCtx, `INSERT INTO schema_migrations(version, checksum) VALUES($1, $2)`, name, checksum); err != nil {
+	if _, err := conn.Exec(recordCtx, `INSERT INTO schema_migrations(version, checksum) VALUES($1, $2)`, name, lfChecksum); err != nil {
 		return err
 	}
 	return nil
