@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"os"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -278,8 +279,36 @@ func (w *PaymentCommandWorker) Start(ctx context.Context, interval time.Duration
 			return
 		case <-ticker.C:
 			if _, err := w.ProcessBatch(ctx, 25); err != nil {
-				slog.Error("payment command worker error", "err", err)
+				logPaymentCommandBatchError(ctx, slog.Default(), err)
+				if ctx.Err() != nil {
+					return
+				}
 			}
 		}
 	}
+}
+
+func paymentCommandInstanceID() string {
+	if id := os.Getenv("RENDER_INSTANCE_ID"); id != "" {
+		return id
+	}
+	host, _ := os.Hostname()
+	return host
+}
+
+func logPaymentCommandBatchError(ctx context.Context, logger *slog.Logger, err error) {
+	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		logger.InfoContext(ctx, "payment command worker stopping on context shutdown",
+			"worker", "payment_command",
+			"instance", paymentCommandInstanceID(),
+			"reason", ctx.Err().Error(),
+			"err", err,
+		)
+		return
+	}
+	logger.ErrorContext(ctx, "payment command worker error",
+		"worker", "payment_command",
+		"instance", paymentCommandInstanceID(),
+		"err", err,
+	)
 }

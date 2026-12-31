@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"math/rand"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -134,10 +135,38 @@ func (w *KYCInboxWorker) Start(ctx context.Context, interval time.Duration) {
 			return
 		case <-ticker.C:
 			if _, err := w.ProcessBatch(ctx, 25); err != nil {
-				slog.ErrorContext(ctx, "kyc inbox worker error", "err", err)
+				logKYCInboxBatchError(ctx, slog.Default(), err)
+				if ctx.Err() != nil {
+					return
+				}
 			}
 		}
 	}
+}
+
+func kycInboxInstanceID() string {
+	if id := os.Getenv("RENDER_INSTANCE_ID"); id != "" {
+		return id
+	}
+	host, _ := os.Hostname()
+	return host
+}
+
+func logKYCInboxBatchError(ctx context.Context, logger *slog.Logger, err error) {
+	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		logger.InfoContext(ctx, "kyc inbox worker stopping on context shutdown",
+			"worker", "kyc_inbox",
+			"instance", kycInboxInstanceID(),
+			"reason", ctx.Err().Error(),
+			"err", err,
+		)
+		return
+	}
+	logger.ErrorContext(ctx, "kyc inbox worker error",
+		"worker", "kyc_inbox",
+		"instance", kycInboxInstanceID(),
+		"err", err,
+	)
 }
 
 // ProcessSingleItem claims, executes, and finalizes a single KYC webhook event.
