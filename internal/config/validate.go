@@ -284,6 +284,24 @@ func (c *Config) ValidateForRealDeployment() error {
 		errs = append(errs, "AUTO_MIGRATE=1 is disallowed in production (APP_ENV=production); use cmd/migrate instead")
 	}
 
+	// In deployed environments (staging, production), platform-ops queries must use a dedicated login URL.
+	if isDeployedEnv {
+		platURL := strings.TrimSpace(c.DatabasePlatformOpsURL)
+		if platURL == "" {
+			errs = append(errs, fmt.Sprintf("DATABASE_PLATFORM_OPS_URL is required in %s", c.AppEnv))
+		} else {
+			if platURL == strings.TrimSpace(c.DatabaseURL) {
+				errs = append(errs, fmt.Sprintf("DATABASE_PLATFORM_OPS_URL must differ from DATABASE_URL in %s", c.AppEnv))
+			}
+			if platURL == strings.TrimSpace(c.DatabaseMaintURL) {
+				errs = append(errs, fmt.Sprintf("DATABASE_PLATFORM_OPS_URL must differ from DATABASE_MAINT_URL in %s", c.AppEnv))
+			}
+			if platURL == strings.TrimSpace(c.DatabaseWorkerURL) {
+				errs = append(errs, fmt.Sprintf("DATABASE_PLATFORM_OPS_URL must differ from DATABASE_WORKER_URL in %s", c.AppEnv))
+			}
+		}
+	}
+
 	// In production, background jobs require dedicated DATABASE_WORKER_URL (ADR-030).
 	if c.AppEnv == "production" {
 		if strings.TrimSpace(c.DatabaseWorkerURL) == "" {
@@ -294,14 +312,6 @@ func (c *Config) ValidateForRealDeployment() error {
 			}
 			if c.DatabaseWorkerURL == c.DatabaseMaintURL {
 				errs = append(errs, "DATABASE_WORKER_URL must differ from DATABASE_MAINT_URL in production")
-			}
-		}
-		if strings.TrimSpace(os.Getenv("DATABASE_PLATFORM_OPS_URL")) != "" && strings.TrimSpace(c.DatabasePlatformOpsURL) != "" {
-			if c.DatabasePlatformOpsURL == c.DatabaseURL {
-				errs = append(errs, "DATABASE_PLATFORM_OPS_URL must differ from DATABASE_URL in production")
-			}
-			if c.DatabasePlatformOpsURL == c.DatabaseMaintURL {
-				errs = append(errs, "DATABASE_PLATFORM_OPS_URL must differ from DATABASE_MAINT_URL in production")
 			}
 		}
 	}

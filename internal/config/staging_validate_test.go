@@ -7,8 +7,11 @@ import (
 
 func validStagingConfig() *Config {
 	return &Config{
-		AppEnv:                "staging",
-		DatabaseURL:           "postgres://user:pass@localhost:5432/pg_test?sslmode=disable",
+		AppEnv:                 "staging",
+		DatabaseURL:            "postgres://pgapp_app:pass@localhost:5432/pg_test?sslmode=disable",
+		DatabaseMaintURL:       "postgres://pgapp_maint:pass@localhost:5432/pg_test?sslmode=disable",
+		DatabaseWorkerURL:      "postgres://pgapp_worker:pass@localhost:5432/pg_test?sslmode=disable",
+		DatabasePlatformOpsURL: "postgres://pgapp_platform_ops_login:pass@localhost:5432/pg_test?sslmode=disable",
 		JWTSecret:             strings.Repeat("a", 32),
 		OTPHMACSecret:         strings.Repeat("b", 32),
 		MagicLinkHMACSecret:   strings.Repeat("c", 32),

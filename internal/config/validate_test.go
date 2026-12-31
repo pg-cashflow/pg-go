@@ -15,9 +15,10 @@ import (
 
 func validConfig() *Config {
 	return &Config{
-		DatabaseURL:           "postgres://pgapp_app:secret@localhost:5432/pgapp",
-		DatabaseMaintURL:      "postgres://pgapp_maint:secret@localhost:5432/pgapp",
-		DatabaseWorkerURL:     "postgres://pgapp_worker:secret@localhost:5432/pgapp",
+		DatabaseURL:            "postgres://pgapp_app:secret@localhost:5432/pgapp",
+		DatabaseMaintURL:       "postgres://pgapp_maint:secret@localhost:5432/pgapp",
+		DatabaseWorkerURL:      "postgres://pgapp_worker:secret@localhost:5432/pgapp",
+		DatabasePlatformOpsURL: "postgres://pgapp_platform_ops_login:secret@localhost:5432/pgapp",
 		JWTSecret:             "this-is-a-valid-jwt-secret-that-is-over-32-chars-long",
 		OTPHMACSecret:         "this-is-a-valid-otp-hmac-secret-over-32-chars",
 		MagicLinkHMACSecret:   "this-is-a-valid-magic-link-hmac-secret-over-32",
@@ -894,6 +895,7 @@ func TestDeployEnvExample_HasAllProductionRequiredKeys(t *testing.T) {
 		"DATABASE_URL",
 		"DATABASE_MAINT_URL",
 		"DATABASE_WORKER_URL",
+		"DATABASE_PLATFORM_OPS_URL",
 		"JWT_SECRET",
 		"REFRESH_GRACE_KEY",
 		"OTP_HMAC_SECRET",

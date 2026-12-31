@@ -185,6 +185,98 @@ func ValidateWorkerRole(ctx context.Context, pool *pgxpool.Pool, appEnv string) 
 	return ValidateWorkerRoleConfig(info, appEnv)
 }
 
+// PlatformOpsRoleInfo captures PostgreSQL security attributes for the dedicated
+// platform-ops login pool (pgapp_platform_ops_login).
+type PlatformOpsRoleInfo struct {
+	SessionUser          string
+	CurrentUser          string
+	RoleInherit          bool
+	IsSuperuser          bool
+	BypassRLS            bool
+	IsTableOwner         bool
+	HasPlatformOpsSet    bool
+	HasAppRoleMembership bool
+}
+
+// ValidatePlatformOpsRoleInfo enforces strict least-privilege invariants for the
+// dedicated platform-ops connection pool in staging and production.
+func ValidatePlatformOpsRoleInfo(info PlatformOpsRoleInfo, appEnv string) error {
+	if appEnv != "production" && appEnv != "staging" {
+		return nil
+	}
+	if info.SessionUser != "pgapp_platform_ops_login" {
+		return fmt.Errorf("platformOpsPool requires session_user 'pgapp_platform_ops_login', got %q", info.SessionUser)
+	}
+	if info.CurrentUser != "pgapp_platform_ops_login" {
+		return fmt.Errorf("platformOpsPool requires current_user 'pgapp_platform_ops_login', got %q", info.CurrentUser)
+	}
+	if info.RoleInherit {
+		return errors.New("platformOpsPool role must be NOINHERIT")
+	}
+	if info.IsSuperuser {
+		return errors.New("platformOpsPool role must not be superuser")
+	}
+	if info.BypassRLS {
+		return errors.New("platformOpsPool role must not have BYPASSRLS")
+	}
+	if info.IsTableOwner {
+		return errors.New("platformOpsPool role must not own tables in public schema")
+	}
+	if !info.HasPlatformOpsSet {
+		return errors.New("platformOpsPool role must have SET membership in 'pgapp_platform_ops'")
+	}
+	if info.HasAppRoleMembership {
+		return errors.New("platformOpsPool role must not have membership in 'pgapp_app'")
+	}
+	return nil
+}
+
+// ValidatePlatformOpsRole inspects the connected platform-ops pool against PostgreSQL
+// and enforces strict pgapp_platform_ops_login boundaries in staging and production.
+func ValidatePlatformOpsRole(ctx context.Context, pool *pgxpool.Pool, appEnv string) error {
+	if appEnv != "production" && appEnv != "staging" {
+		return nil
+	}
+	if pool == nil {
+		return errors.New("platformOpsPool is required in deployed environments")
+	}
+	var info PlatformOpsRoleInfo
+	query := `
+		SELECT session_user,
+		       current_user,
+		       r.rolinherit,
+		       r.rolsuper,
+		       r.rolbypassrls,
+		       EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tableowner = current_user),
+		       COALESCE((
+		           SELECT EXISTS (
+		               SELECT 1
+		               FROM pg_auth_members m
+		               JOIN pg_roles granted ON granted.oid = m.roleid
+		               JOIN pg_roles member ON member.oid = m.member
+		               WHERE granted.rolname = 'pgapp_platform_ops'
+		                 AND member.rolname = session_user
+		                 AND m.set_option = true
+		           )
+		       ), false),
+		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'MEMBER') FROM pg_roles WHERE rolname = 'pgapp_app'), false)
+		FROM pg_roles r
+		WHERE r.rolname = current_user`
+	if err := pool.QueryRow(ctx, query).Scan(
+		&info.SessionUser,
+		&info.CurrentUser,
+		&info.RoleInherit,
+		&info.IsSuperuser,
+		&info.BypassRLS,
+		&info.IsTableOwner,
+		&info.HasPlatformOpsSet,
+		&info.HasAppRoleMembership,
+	); err != nil {
+		return fmt.Errorf("check platform_ops db role: %w", err)
+	}
+	return ValidatePlatformOpsRoleInfo(info, appEnv)
+}
+
 // ValidateWorkerRoleConfig validates inspected worker role against security requirements.
 func ValidateWorkerRoleConfig(workerInfo RoleInfo, appEnv string) error {
 	if appEnv == "production" {

@@ -498,16 +498,35 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		)
 	}
 
-	platformOpsPool = appPool
-	platformOpsPoolOwned = false
-	if cfg.DatabasePlatformOpsURL != "" && cfg.DatabasePlatformOpsURL != cfg.DatabaseURL {
-		if cfg.DatabasePlatformOpsURL == cfg.DatabaseMaintURL {
-			platformOpsPool = maintPool
-		} else if p, pErr := postgres.NewPool(ctx, cfg.DatabasePlatformOpsURL); pErr == nil {
-			platformOpsPool = p
-			platformOpsPoolOwned = true
-		} else {
-			logger.Warn("failed to initialize dedicated platform_ops pool, falling back to app pool", "err", pErr)
+	if deployedEnv {
+		platURL := strings.TrimSpace(cfg.DatabasePlatformOpsURL)
+		if platURL == "" {
+			return nil, fmt.Errorf("DATABASE_PLATFORM_OPS_URL is required in %s", cfg.AppEnv)
+		}
+		if platURL == strings.TrimSpace(cfg.DatabaseURL) || platURL == strings.TrimSpace(cfg.DatabaseMaintURL) || platURL == strings.TrimSpace(cfg.DatabaseWorkerURL) {
+			return nil, fmt.Errorf("DATABASE_PLATFORM_OPS_URL must differ from DATABASE_URL, DATABASE_MAINT_URL, and DATABASE_WORKER_URL in %s", cfg.AppEnv)
+		}
+		p, pErr := postgres.NewPool(ctx, platURL)
+		if pErr != nil {
+			return nil, fmt.Errorf("platform_ops db pool: %w", pErr)
+		}
+		platformOpsPool = p
+		platformOpsPoolOwned = true
+		if err := postgres.ValidatePlatformOpsRole(ctx, platformOpsPool, cfg.AppEnv); err != nil {
+			return nil, fmt.Errorf("platform_ops role validation: %w", err)
+		}
+	} else {
+		platformOpsPool = appPool
+		platformOpsPoolOwned = false
+		if cfg.DatabasePlatformOpsURL != "" && cfg.DatabasePlatformOpsURL != cfg.DatabaseURL {
+			if cfg.DatabasePlatformOpsURL == cfg.DatabaseMaintURL {
+				platformOpsPool = maintPool
+			} else if p, pErr := postgres.NewPool(ctx, cfg.DatabasePlatformOpsURL); pErr == nil {
+				platformOpsPool = p
+				platformOpsPoolOwned = true
+			} else {
+				logger.Warn("failed to initialize dedicated platform_ops pool, falling back to app pool", "err", pErr)
+			}
 		}
 	}
 

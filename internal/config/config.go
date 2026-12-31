@@ -136,13 +136,14 @@ type Config struct {
 }
 
 func Load() (*Config, error) {
+	appEnv := strings.ToLower(strings.TrimSpace(envOr("APP_ENV", "development")))
 	cfg := &Config{
 		AdminEmail:                        envFirst("ADMIN_EMAIL", "ALERT_EMAIL", "SMTP_FROM"),
 		AdminPhone:                        envFirst("ADMIN_PHONE", "ALERT_PHONE"),
 		DatabaseURL:                       os.Getenv("DATABASE_URL"),
 		DatabaseMaintURL:                  envFirst("DATABASE_MAINT_URL", "DATABASE_URL"),
 		DatabaseWorkerURL:                 envFirst("DATABASE_WORKER_URL", "DATABASE_MAINT_URL", "DATABASE_URL"),
-		DatabasePlatformOpsURL:            envFirst("DATABASE_PLATFORM_OPS_URL", "DATABASE_URL"),
+		DatabasePlatformOpsURL:            resolvePlatformOpsURL(appEnv),
 		JWTSecret:                         os.Getenv("JWT_SECRET"),
 		RefreshGraceKey:                   os.Getenv("REFRESH_GRACE_KEY"),
 		TOTPEncryptionKey:                 os.Getenv("TOTP_ENCRYPTION_KEY"),
@@ -160,7 +161,7 @@ func Load() (*Config, error) {
 		VAPIDPrivateKey:                   os.Getenv("VAPID_PRIVATE_KEY"),
 		VAPIDSubject:                      os.Getenv("VAPID_SUBJECT"),
 		HTTPAddr:                          resolveHTTPAddr(),
-		AppEnv:                            strings.ToLower(strings.TrimSpace(envOr("APP_ENV", "development"))),
+		AppEnv:                            appEnv,
 		CORSAllowedOrigins:                splitOrigins(os.Getenv("CORS_ALLOWED_ORIGINS")),
 		TrustedProxies:                    splitOrigins(os.Getenv("TRUSTED_PROXIES")),
 		FrontendURL:                       envFirst("PUBLIC_APP_URL", "FRONTEND_URL"),
@@ -754,6 +755,13 @@ func loadKYCPublicKeyPEM() string {
 		}
 	}
 	return ""
+}
+
+func resolvePlatformOpsURL(appEnv string) string {
+	if appEnv == "production" || appEnv == "staging" {
+		return strings.TrimSpace(os.Getenv("DATABASE_PLATFORM_OPS_URL"))
+	}
+	return envFirst("DATABASE_PLATFORM_OPS_URL", "DATABASE_URL")
 }
 
 func resolveHTTPAddr() string {

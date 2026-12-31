@@ -2,9 +2,9 @@ name: CI Gates
 
 on:
   push:
-    branches: [main, develop, div_dev]
+    branches: [main, staging, develop, div_dev]
   pull_request:
-    branches: [main, develop, div_dev]
+    branches: [main, staging, develop, div_dev]
   workflow_dispatch:
 
 permissions:
