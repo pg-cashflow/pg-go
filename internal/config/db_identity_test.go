@@ -47,15 +47,45 @@ func TestValidateDBEnvironmentIdentity(t *testing.T) {
 
 	t.Run("managed development requires PG_ENV_EXPECTED_* without bypass", func(t *testing.T) {
 		cfg := &Config{
-			AppEnv:            "development",
-			AppEnvSet:         true,
-			DatabaseURL:       "postgres://pgapp_app:pw@ep-dev.ap-southeast-1.aws.neon.tech/pg_dev?sslmode=verify-full",
-			DatabaseMaintURL:  "postgres://pgapp_maint:pw@ep-dev.ap-southeast-1.aws.neon.tech/pg_dev?sslmode=verify-full",
-			DatabaseWorkerURL: "postgres://pgapp_worker:pw@ep-dev.ap-southeast-1.aws.neon.tech/pg_dev?sslmode=verify-full",
+			AppEnv:           "development",
+			AppEnvSet:        true,
+			DatabaseURL:      "postgres://pgapp_app:pw@ep-dev.ap-southeast-1.aws.neon.tech/pg_dev?sslmode=verify-full",
+			DatabaseMaintURL: "postgres://pgapp_maint:pw@ep-dev.ap-southeast-1.aws.neon.tech/pg_dev?sslmode=verify-full",
 		}
 		_, err := cfg.ValidateDBEnvironmentIdentity()
 		if err == nil || !strings.Contains(err.Error(), "PG_ENV_EXPECTED_HOST") {
 			t.Fatalf("expected required host error in managed development, got: %v", err)
+		}
+	})
+
+	t.Run("unused DATABASE_WORKER_URL is not required while workers share maintPool", func(t *testing.T) {
+		cfg := &Config{
+			AppEnv:                 "staging",
+			AppEnvSet:              true,
+			DatabaseURL:            "postgres://pgapp_app:secret@ep-stage-pooler.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
+			DatabaseMaintURL:       "postgres://pgapp_maint:secret@ep-stage.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
+			PGEnvExpectedHost:      "ep-stage-pooler.ap-southeast-1.aws.neon.tech,ep-stage.ap-southeast-1.aws.neon.tech",
+			PGEnvExpectedDB:        "pg_staging",
+			PGEnvExpectedAppUser:   "pgapp_app",
+			PGEnvExpectedMaintUser: "pgapp_maint",
+			PGEnvRequireTLS:        true,
+			PGEnvRequireTLSSet:     true,
+		}
+		infos, err := cfg.ValidateDBEnvironmentIdentity()
+		if err != nil {
+			t.Fatalf("expected staging without unused worker URL to pass, got: %v", err)
+		}
+		if len(infos) != 2 {
+			t.Fatalf("expected 2 sanitized identities (app, maint), got %d", len(infos))
+		}
+	})
+
+	t.Run("setting DATABASE_WORKER_URL requires PG_ENV_EXPECTED_WORKER_USER", func(t *testing.T) {
+		cfg := baseStaging()
+		cfg.PGEnvExpectedWorkerUser = ""
+		_, err := cfg.ValidateDBEnvironmentIdentity()
+		if err == nil || !strings.Contains(err.Error(), "PG_ENV_EXPECTED_WORKER_USER") {
+			t.Fatalf("expected missing worker user error when DATABASE_WORKER_URL is set, got: %v", err)
 		}
 	})
 

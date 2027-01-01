@@ -611,10 +611,14 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	}
 
 	searchPool, err = postgres.NewSearchPoolWithIdentity(ctx, cfg.DatabaseMaintURL, expectedDBIdentity(cfg, "search", cfg.PGEnvExpectedMaintUser))
-	searchPoolOwned = err == nil && searchPool != maintPool
 	if err != nil {
-		logger.Warn("failed to initialize dedicated search pool, falling back to maint pool", "err", err)
+		if cfg.DBIdentityExpectationEnabled() || deployedEnv {
+			return nil, fmt.Errorf("search db pool: %w", err)
+		}
+		logger.Warn("failed to initialize dedicated search pool in local bypass mode, falling back to maint pool", "err", err)
 		searchPool = maintPool
+	} else {
+		searchPoolOwned = searchPool != maintPool
 	}
 	searchRepo := postgres.NewSearchRepo(searchPool)
 	searchSvc := &search.Service{Repo: searchRepo, Cache: search.NewCache(5*time.Second, 2000)}

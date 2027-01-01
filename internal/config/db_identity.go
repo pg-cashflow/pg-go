@@ -149,7 +149,10 @@ func (c *Config) ValidateDBEnvironmentIdentity() ([]SanitizedDSNIdentity, error)
 			PoolRole: "maint", EnvVar: "DATABASE_MAINT_URL", RawURL: c.DatabaseMaintURL, ExpectedUser: strings.TrimSpace(c.PGEnvExpectedMaintUser),
 		})
 	}
-	if deployed || strings.TrimSpace(c.DatabaseWorkerURL) != "" {
+	// Background workers currently share maintPool (no dedicated workerPool yet).
+	// Only enforce DATABASE_WORKER_URL / PG_ENV_EXPECTED_WORKER_USER when explicitly configured
+	// so we do not claim unused worker configuration is runtime-enforced.
+	if strings.TrimSpace(c.DatabaseWorkerURL) != "" {
 		roles = append(roles, DatabaseRoleIdentity{
 			PoolRole: "worker", EnvVar: "DATABASE_WORKER_URL", RawURL: c.DatabaseWorkerURL, ExpectedUser: strings.TrimSpace(c.PGEnvExpectedWorkerUser),
 		})
@@ -209,8 +212,8 @@ func (c *Config) ValidateDBEnvironmentIdentity() ([]SanitizedDSNIdentity, error)
 		if strings.TrimSpace(c.PGEnvExpectedMaintUser) == "" {
 			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_MAINT_USER is required in %s", appEnv)
 		}
-		if strings.TrimSpace(c.PGEnvExpectedWorkerUser) == "" {
-			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_WORKER_USER is required in %s", appEnv)
+		if strings.TrimSpace(c.DatabaseWorkerURL) != "" && strings.TrimSpace(c.PGEnvExpectedWorkerUser) == "" {
+			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_WORKER_USER is required in %s when DATABASE_WORKER_URL is set", appEnv)
 		}
 		if strings.TrimSpace(c.DatabasePlatformOpsURL) != "" && strings.TrimSpace(c.PGEnvExpectedPlatformOpsUser) == "" {
 			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_PLATFORM_OPS_USER is required in %s when DATABASE_PLATFORM_OPS_URL is set", appEnv)
