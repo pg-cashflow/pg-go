@@ -389,16 +389,25 @@ func TestRunDailyCleanup_FencedLeaseCancellationAndRetentionMatrix_LivePG(t *tes
 			t.Fatalf("seed payment referencing expiredFKRef: %v", err)
 		}
 
+		var serverVersionNum int
+		if err := fkTx.QueryRow(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&serverVersionNum); err != nil {
+			t.Fatalf("query server_version_num: %v", err)
+		}
+		expectedSQLState := "23503" // PG 17 and earlier: foreign_key_violation
+		if serverVersionNum >= 180000 {
+			expectedSQLState = "23001" // PG 18+: restrict_violation (commit 086c84b23)
+		}
+
 		_, delErr := fkTx.Exec(ctx, `DELETE FROM public.bulk_mark_paid_batches WHERE batch_ref = $1`, expiredFKRef)
 		if delErr == nil {
-			t.Fatalf("expected DELETE of payment-referenced eligible expired batch %s to fail with SQLSTATE 23503", expiredFKRef)
+			t.Fatalf("expected DELETE of payment-referenced eligible expired batch %s to fail with SQLSTATE %s", expiredFKRef, expectedSQLState)
 		}
 		var pgErr *pgconn.PgError
 		if !errors.As(delErr, &pgErr) {
-			t.Fatalf("expected *pgconn.PgError (23503), got %T: %v", delErr, delErr)
+			t.Fatalf("expected *pgconn.PgError (%s), got %T: %v", expectedSQLState, delErr, delErr)
 		}
-		if pgErr.Code != "23503" {
-			t.Fatalf("expected SQLSTATE 23503 (foreign_key_violation), got %s (constraint=%q, msg=%q)", pgErr.Code, pgErr.ConstraintName, pgErr.Message)
+		if pgErr.Code != expectedSQLState {
+			t.Fatalf("expected SQLSTATE %s on PostgreSQL server_version_num=%d, got %s (constraint=%q, msg=%q)", expectedSQLState, serverVersionNum, pgErr.Code, pgErr.ConstraintName, pgErr.Message)
 		}
 		if pgErr.ConstraintName != "fk_payments_bulk_batch" {
 			t.Fatalf("expected constraint fk_payments_bulk_batch, got %q", pgErr.ConstraintName)
