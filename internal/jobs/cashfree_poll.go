@@ -20,8 +20,10 @@ const (
 	CashfreePollStale       = 10 * time.Minute
 	CashfreeRefundPollStale = 2 * time.Minute
 	// CashfreeRefundStuckAfter is the age after which a non-terminal refund is logged as a CRITICAL alert.
-	CashfreeRefundStuckAfter = 72 * time.Hour
-	CashfreePollLockName     = "cashfree_poll"
+	CashfreeRefundStuckAfter      = 72 * time.Hour
+	CashfreePollLockName          = "cashfree_poll"
+	MissingRefundRefIncidentKey   = "refund_missing_reference:global"
+	MissingRefundRefAlertCooldown = 6 * time.Hour
 )
 
 type IntentStaleLister interface {
@@ -128,6 +130,14 @@ type RefundCorrectionExceptionSweeper interface {
 	ReconcileUncapturedRefundCorrectionExceptions(ctx context.Context, limit int) (int, error)
 }
 
+// MissingRefundRefAlertStore provides DB-backed summary and durable incident deduplication
+// for stale non-terminal refunds that lack a usable merchant refund_reference.
+type MissingRefundRefAlertStore interface {
+	SummarizeMissingRefundRefStale(ctx context.Context, olderThan time.Time) (domain.MissingRefundRefSummary, error)
+	ClaimIncidentNotification(ctx context.Context, incidentKey, severity string, affectedCount int, oldestAffectedAt *time.Time, now time.Time, cooldown time.Duration) (domain.AlertIncidentClaim, error)
+	ResolveIncident(ctx context.Context, incidentKey string, now time.Time) (bool, error)
+}
+
 // CashfreePollJob settles created intents whose webhook was missed, and reconciles stuck refunds.
 type CashfreePollJob struct {
 	Intents          IntentStaleLister
@@ -138,6 +148,7 @@ type CashfreePollJob struct {
 	Refunds          RefundStaleRepo
 	RefundClient     RefundStatusFetcher
 	RefundLocker     RefundOperationLocker
+	MissingRefAlerts MissingRefundRefAlertStore
 	Referrals        ReferralClawback
 	RefundAlerter    RefundStuckAlerter
 	RefundCommands   ActiveRefundCommandChecker
@@ -392,6 +403,9 @@ func (j *CashfreePollJob) runRefunds(ctx context.Context) error {
 		return err
 	}
 	var errs []error
+	if err := j.observeMissingRefundRefIncident(ctx, now, staleAfter, log); err != nil {
+		errs = append(errs, err)
+	}
 	for _, ref := range staleRefunds {
 		if err := j.pollSingleRefund(ctx, now, ref, log); err != nil {
 			if errors.Is(err, errPollRateLimited) {
@@ -401,6 +415,76 @@ func (j *CashfreePollJob) runRefunds(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (j *CashfreePollJob) observeMissingRefundRefIncident(ctx context.Context, now time.Time, staleAfter time.Duration, log *slog.Logger) error {
+	if j.MissingRefAlerts == nil {
+		return nil
+	}
+	summary, err := j.MissingRefAlerts.SummarizeMissingRefundRefStale(ctx, now.Add(-staleAfter))
+	if err != nil {
+		log.Error("cashfree poll: failed to summarize stale refunds missing refund_reference; skipping resolve", "err", err)
+		return fmt.Errorf("cashfree poll: summarize missing refund_reference: %w", err)
+	}
+	if summary.Count == 0 {
+		resolved, resErr := j.MissingRefAlerts.ResolveIncident(ctx, MissingRefundRefIncidentKey, now)
+		if resErr != nil {
+			log.Error("cashfree poll: failed to resolve missing refund_reference incident", "incident_key", MissingRefundRefIncidentKey, "err", resErr)
+			return fmt.Errorf("cashfree poll: resolve missing refund_reference incident: %w", resErr)
+		}
+		if resolved {
+			log.Info("cashfree poll: resolved missing refund_reference incident", "incident_key", MissingRefundRefIncidentKey)
+		}
+		return nil
+	}
+
+	var oldestAge time.Duration
+	if summary.OldestAffectedAt != nil {
+		oldestAge = now.Sub(*summary.OldestAffectedAt)
+		if oldestAge < 0 {
+			oldestAge = 0
+		}
+	}
+	severity := domain.OperationalAlertSeverityWarn
+	if oldestAge >= CashfreeRefundStuckAfter {
+		severity = domain.OperationalAlertSeverityCritical
+	}
+
+	log.Warn("cashfree poll: stale non-terminal refunds missing refund_reference excluded from automated polling; manual review required",
+		"incident_key", MissingRefundRefIncidentKey,
+		"severity", severity,
+		"affected_count", summary.Count,
+		"oldest_age_hours", int(oldestAge.Hours()),
+		"initiated", summary.Initiated,
+		"pending", summary.Pending,
+		"on_hold", summary.OnHold,
+		"needs_review", summary.NeedsReview,
+	)
+
+	claim, err := j.MissingRefAlerts.ClaimIncidentNotification(
+		ctx,
+		MissingRefundRefIncidentKey,
+		severity,
+		summary.Count,
+		summary.OldestAffectedAt,
+		now,
+		MissingRefundRefAlertCooldown,
+	)
+	if err != nil {
+		log.Error("cashfree poll: failed to claim missing refund_reference incident notification", "incident_key", MissingRefundRefIncidentKey, "err", err)
+		return fmt.Errorf("cashfree poll: claim missing refund_reference incident: %w", err)
+	}
+	if claim.ShouldNotify && j.RefundAlerter != nil {
+		reason := fmt.Sprintf(
+			"missing refund_reference incident (%s): count=%d initiated=%d pending=%d on_hold=%d needs_review=%d oldest_age_hours=%d; inspect GET /owner/refunds",
+			claim.Reason, summary.Count, summary.Initiated, summary.Pending, summary.OnHold, summary.NeedsReview, int(oldestAge.Hours()),
+		)
+		if err := j.RefundAlerter.NotifyRefundStuck(ctx, MissingRefundRefIncidentKey, "missing_refund_reference", 0, reason, oldestAge); err != nil {
+			log.Error("cashfree poll: failed to send missing refund_reference incident alert", "incident_key", MissingRefundRefIncidentKey, "reason", claim.Reason, "err", err)
+			return fmt.Errorf("cashfree poll: notify missing refund_reference incident: %w", err)
+		}
+	}
+	return nil
 }
 
 func (j *CashfreePollJob) pollSingleRefund(ctx context.Context, now time.Time, ref domain.GatewayRefund, log *slog.Logger) error {
