@@ -1281,7 +1281,7 @@ func (r *PaymentRepo) CreateOrUpdateRefund(ctx context.Context, ref *domain.Gate
 			END,
 			cf_refund_id = COALESCE(EXCLUDED.cf_refund_id, gateway_refunds.cf_refund_id),
 			provider_refund_id = COALESCE(EXCLUDED.provider_refund_id, gateway_refunds.provider_refund_id),
-			refund_reference = COALESCE(gateway_refunds.refund_reference, EXCLUDED.refund_reference),
+			refund_reference = COALESCE(NULLIF(BTRIM(gateway_refunds.refund_reference), ''), EXCLUDED.refund_reference),
 			amount_paise = CASE
 				WHEN gateway_refunds.status = 'succeeded' THEN gateway_refunds.amount_paise
 				WHEN gateway_refunds.status IN ('failed', 'cancelled') AND EXCLUDED.status <> 'succeeded' THEN gateway_refunds.amount_paise
