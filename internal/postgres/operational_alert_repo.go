@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pg-cashflow/pg-go/internal/domain"
 )
@@ -50,7 +49,7 @@ func (r *OperationalAlertRepo) SummarizeMissingRefundRefStale(ctx context.Contex
 		FROM gateway_refunds
 		WHERE status IN ('initiated', 'pending', 'on_hold', 'needs_review')
 			AND created_at < $1
-			AND (refund_reference IS NULL OR BTRIM(refund_reference) = '')`,
+			AND (refund_reference IS NULL OR BTRIM(refund_reference, E' \t\n\r\f\v') = '')`,
 		olderThan,
 	).Scan(&s.Count, &s.OldestAffectedAt, &s.Initiated, &s.Pending, &s.OnHold, &s.NeedsReview)
 	if err != nil {
@@ -190,12 +189,38 @@ func (r *OperationalAlertRepo) ClaimIncidentNotification(
 	}
 
 	claim = domain.AlertIncidentClaim{
-		ShouldNotify: shouldNotify,
-		Reason:       reason,
-		Status:       domain.OperationalAlertStatusOpen,
-		Severity:     severity,
+		ShouldNotify:             shouldNotify,
+		Reason:                   reason,
+		Status:                   domain.OperationalAlertStatusOpen,
+		Severity:                 severity,
+		PrevLastNotifiedAt:       curLastNotified,
+		PrevNextNotifyAt:         curNextNotify,
+		PrevLastNotifiedSeverity: curLastSev,
 	}
 	return claim, nil
+}
+
+// ReleaseFailedNotificationClaim restores the prior notification timestamps and severity
+// when external alert dispatch fails, preventing a transient mailer/SMS outage from
+// silently burning the full cooldown window.
+func (r *OperationalAlertRepo) ReleaseFailedNotificationClaim(ctx context.Context, incidentKey string, claim domain.AlertIncidentClaim) error {
+	incidentKey = strings.TrimSpace(incidentKey)
+	if incidentKey == "" || !claim.ShouldNotify {
+		return nil
+	}
+	_, err := r.pool.Exec(ctx, `
+		UPDATE public.operational_alert_incidents
+		SET last_notified_at = $2,
+			next_notify_at = $3,
+			last_notified_severity = $4,
+			updated_at = NOW()
+		WHERE incident_key = $1 AND status = 'OPEN'`,
+		incidentKey, claim.PrevLastNotifiedAt, claim.PrevNextNotifyAt, claim.PrevLastNotifiedSeverity,
+	)
+	if err != nil {
+		return fmt.Errorf("release failed notification claim: %w", err)
+	}
+	return nil
 }
 
 // ResolveIncident marks an OPEN operational alert incident RESOLVED after a successful
@@ -217,9 +242,6 @@ func (r *OperationalAlertRepo) ResolveIncident(ctx context.Context, incidentKey 
 		incidentKey, now,
 	)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, nil
-		}
 		return false, fmt.Errorf("resolve incident: %w", err)
 	}
 	return tag.RowsAffected() > 0, nil

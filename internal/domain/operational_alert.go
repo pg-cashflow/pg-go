@@ -24,8 +24,11 @@ type MissingRefundRefSummary struct {
 
 // AlertIncidentClaim describes the atomic DB decision for an operational alert incident.
 type AlertIncidentClaim struct {
-	ShouldNotify bool
-	Reason       string // opened | reopened | escalated | cooldown_expired | suppressed
-	Status       string
-	Severity     string
+	ShouldNotify             bool
+	Reason                   string // opened | reopened | escalated | cooldown_expired | suppressed
+	Status                   string
+	Severity                 string
+	PrevLastNotifiedAt       *time.Time
+	PrevNextNotifyAt         *time.Time
+	PrevLastNotifiedSeverity *string
 }

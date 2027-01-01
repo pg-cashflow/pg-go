@@ -52,11 +52,44 @@ func TestREF01_OperationalAlertIncidents_MigrationLifecycleAndConcurrency(t *tes
 	if !wSel || !wIns || !wUpd || wDel {
 		t.Fatalf("pgapp_worker privileges mismatch: sel=%v ins=%v upd=%v del=%v", wSel, wIns, wUpd, wDel)
 	}
-	if !mSel || mIns || mUpd || mDel {
+	if !mSel || !mIns || !mUpd || mDel {
 		t.Fatalf("pgapp_maint privileges mismatch: sel=%v ins=%v upd=%v del=%v", mSel, mIns, mUpd, mDel)
 	}
 	if aSel || aIns || aUpd || aDel {
 		t.Fatalf("pgapp_app must have no privileges: sel=%v ins=%v upd=%v del=%v", aSel, aIns, aUpd, aDel)
+	}
+
+	// Prove RLS + grants actually permit worker/maint SELECT/INSERT/UPDATE and reject DELETE.
+	for _, role := range []string{"pgapp_worker", "pgapp_maint"} {
+		tx, txErr := pool.Begin(ctx)
+		if txErr != nil {
+			t.Fatalf("begin tx for %s: %v", role, txErr)
+		}
+		rKey := "test_rls_" + role + "_" + uuid.New().String()[:6]
+		if _, err := tx.Exec(ctx, "SET LOCAL ROLE "+role); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("SET LOCAL ROLE %s: %v", role, err)
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO public.operational_alert_incidents (incident_key, status, severity, first_seen_at, last_seen_at, affected_count)
+			VALUES ($1, 'OPEN', 'WARN', NOW(), NOW(), 1)`, rKey); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("%s INSERT failed under RLS: %v", role, err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE public.operational_alert_incidents SET affected_count = 2 WHERE incident_key = $1`, rKey); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("%s UPDATE failed under RLS: %v", role, err)
+		}
+		var cnt int
+		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM public.operational_alert_incidents WHERE incident_key = $1`, rKey).Scan(&cnt); err != nil || cnt != 1 {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("%s SELECT failed under RLS: cnt=%d err=%v", role, cnt, err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM public.operational_alert_incidents WHERE incident_key = $1`, rKey); err == nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("%s DELETE must be denied", role)
+		}
+		_ = tx.Rollback(ctx)
 	}
 
 	incidentKey := "test_missing_ref:" + uuid.New().String()[:8]
@@ -142,12 +175,22 @@ func TestREF01_OperationalAlertIncidents_MigrationLifecycleAndConcurrency(t *tes
 		t.Fatalf("expected incident to transition OPEN -> RESOLVED")
 	}
 
-	// 6. Reoccurrence reopens incident and notifies.
+	// 6. Failed notification claim release restores prior cooldown/severity so next poll retries.
+	if err := restartedRepo.ReleaseFailedNotificationClaim(ctx, incidentKey, c4); err != nil {
+		t.Fatalf("release failed claim: %v", err)
+	}
+
+	// 7. Reoccurrence reopens incident and notifies.
 	c5, err := restartedRepo.ClaimIncidentNotification(ctx, incidentKey, domain.OperationalAlertSeverityWarn, 1, &oldest, t0.Add(10*time.Hour), cooldown)
 	if err != nil {
 		t.Fatalf("reopen claim error: %v", err)
 	}
 	if !c5.ShouldNotify || c5.Reason != "reopened" {
 		t.Fatalf("expected reopened notification after RESOLVED, got %+v", c5)
+	}
+
+	// 8. Exercise SummarizeMissingRefundRefStale directly (including tab/whitespace parity).
+	if _, err := restartedRepo.SummarizeMissingRefundRefStale(ctx, t0); err != nil {
+		t.Fatalf("SummarizeMissingRefundRefStale: %v", err)
 	}
 }

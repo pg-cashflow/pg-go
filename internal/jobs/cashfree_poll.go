@@ -135,6 +135,7 @@ type RefundCorrectionExceptionSweeper interface {
 type MissingRefundRefAlertStore interface {
 	SummarizeMissingRefundRefStale(ctx context.Context, olderThan time.Time) (domain.MissingRefundRefSummary, error)
 	ClaimIncidentNotification(ctx context.Context, incidentKey, severity string, affectedCount int, oldestAffectedAt *time.Time, now time.Time, cooldown time.Duration) (domain.AlertIncidentClaim, error)
+	ReleaseFailedNotificationClaim(ctx context.Context, incidentKey string, claim domain.AlertIncidentClaim) error
 	ResolveIncident(ctx context.Context, incidentKey string, now time.Time) (bool, error)
 }
 
@@ -403,9 +404,9 @@ func (j *CashfreePollJob) runRefunds(ctx context.Context) error {
 		return err
 	}
 	var errs []error
-	if err := j.observeMissingRefundRefIncident(ctx, now, staleAfter, log); err != nil {
-		errs = append(errs, err)
-	}
+	// Observability/alert errors are logged and isolated so they never block financial
+	// refund reconciliation, correction sweeps, or order-settlement sync.
+	_ = j.observeMissingRefundRefIncident(ctx, now, staleAfter, log)
 	for _, ref := range staleRefunds {
 		if err := j.pollSingleRefund(ctx, now, ref, log); err != nil {
 			if errors.Is(err, errPollRateLimited) {
@@ -461,6 +462,10 @@ func (j *CashfreePollJob) observeMissingRefundRefIncident(ctx context.Context, n
 		"needs_review", summary.NeedsReview,
 	)
 
+	if j.RefundAlerter == nil {
+		return nil
+	}
+
 	claim, err := j.MissingRefAlerts.ClaimIncidentNotification(
 		ctx,
 		MissingRefundRefIncidentKey,
@@ -474,13 +479,16 @@ func (j *CashfreePollJob) observeMissingRefundRefIncident(ctx context.Context, n
 		log.Error("cashfree poll: failed to claim missing refund_reference incident notification", "incident_key", MissingRefundRefIncidentKey, "err", err)
 		return fmt.Errorf("cashfree poll: claim missing refund_reference incident: %w", err)
 	}
-	if claim.ShouldNotify && j.RefundAlerter != nil {
+	if claim.ShouldNotify {
 		reason := fmt.Sprintf(
 			"missing refund_reference incident (%s): count=%d initiated=%d pending=%d on_hold=%d needs_review=%d oldest_age_hours=%d; inspect GET /owner/refunds",
 			claim.Reason, summary.Count, summary.Initiated, summary.Pending, summary.OnHold, summary.NeedsReview, int(oldestAge.Hours()),
 		)
 		if err := j.RefundAlerter.NotifyRefundStuck(ctx, MissingRefundRefIncidentKey, "missing_refund_reference", 0, reason, oldestAge); err != nil {
-			log.Error("cashfree poll: failed to send missing refund_reference incident alert", "incident_key", MissingRefundRefIncidentKey, "reason", claim.Reason, "err", err)
+			log.Error("cashfree poll: failed to send missing refund_reference incident alert; releasing claim for retry", "incident_key", MissingRefundRefIncidentKey, "reason", claim.Reason, "err", err)
+			if relErr := j.MissingRefAlerts.ReleaseFailedNotificationClaim(ctx, MissingRefundRefIncidentKey, claim); relErr != nil {
+				log.Error("cashfree poll: failed to release notification claim", "incident_key", MissingRefundRefIncidentKey, "err", relErr)
+			}
 			return fmt.Errorf("cashfree poll: notify missing refund_reference incident: %w", err)
 		}
 	}

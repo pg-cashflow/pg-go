@@ -3,6 +3,8 @@
 -- across worker replicas and process restarts with atomic DB-backed deduplication, cooldown,
 -- severity escalation, and resolution timestamps.
 
+SET LOCAL lock_timeout = '5s';
+
 CREATE TABLE IF NOT EXISTS public.operational_alert_incidents (
     incident_key           TEXT PRIMARY KEY,
     status                 TEXT NOT NULL CHECK (status IN ('OPEN', 'RESOLVED')),
@@ -51,11 +53,21 @@ BEGIN
 
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pgapp_maint') THEN
         REVOKE ALL ON TABLE public.operational_alert_incidents FROM pgapp_maint;
-        GRANT SELECT ON TABLE public.operational_alert_incidents TO pgapp_maint;
+        GRANT SELECT, INSERT, UPDATE ON TABLE public.operational_alert_incidents TO pgapp_maint;
 
         DROP POLICY IF EXISTS operational_alert_incidents_maint_select ON public.operational_alert_incidents;
         CREATE POLICY operational_alert_incidents_maint_select
             ON public.operational_alert_incidents FOR SELECT TO pgapp_maint
             USING (true);
+
+        DROP POLICY IF EXISTS operational_alert_incidents_maint_insert ON public.operational_alert_incidents;
+        CREATE POLICY operational_alert_incidents_maint_insert
+            ON public.operational_alert_incidents FOR INSERT TO pgapp_maint
+            WITH CHECK (true);
+
+        DROP POLICY IF EXISTS operational_alert_incidents_maint_update ON public.operational_alert_incidents;
+        CREATE POLICY operational_alert_incidents_maint_update
+            ON public.operational_alert_incidents FOR UPDATE TO pgapp_maint
+            USING (true) WITH CHECK (true);
     END IF;
 END $$;

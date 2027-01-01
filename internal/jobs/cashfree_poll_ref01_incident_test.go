@@ -17,8 +17,9 @@ type fakeMissingRefAlertStore struct {
 	summaryErr error
 	claim      domain.AlertIncidentClaim
 	claimErr   error
-	resolved   bool
-	resolveErr error
+	resolved     bool
+	resolveErr   error
+	releaseCalls int
 
 	gotClaimSev  string
 	resolveCalls int
@@ -33,6 +34,10 @@ func (f *fakeMissingRefAlertStore) ClaimIncidentNotification(_ context.Context, 
 	f.gotClaimSev = severity
 	return f.claim, f.claimErr
 }
+func (f *fakeMissingRefAlertStore) ReleaseFailedNotificationClaim(context.Context, string, domain.AlertIncidentClaim) error {
+	f.releaseCalls++
+	return nil
+}
 func (f *fakeMissingRefAlertStore) ResolveIncident(context.Context, string, time.Time) (bool, error) {
 	f.resolveCalls++
 	return f.resolved, f.resolveErr
@@ -41,12 +46,13 @@ func (f *fakeMissingRefAlertStore) ResolveIncident(context.Context, string, time
 type fakeRef01Alerter struct {
 	calls  int
 	reason string
+	err    error
 }
 
 func (f *fakeRef01Alerter) NotifyRefundStuck(_ context.Context, _, _ string, _ int64, reason string, _ time.Duration) error {
 	f.calls++
 	f.reason = reason
-	return nil
+	return f.err
 }
 
 func TestREF01_ObserveMissingRefundRefIncident(t *testing.T) {
@@ -135,6 +141,40 @@ func TestREF01_ObserveMissingRefundRefIncident(t *testing.T) {
 		}
 		if store.resolveCalls != 0 {
 			t.Fatalf("DB outage must never trigger ResolveIncident, got %d calls", store.resolveCalls)
+		}
+	})
+
+	t.Run("nil alerter skips claim so cooldown is not burned", func(t *testing.T) {
+		var buf bytes.Buffer
+		log := slog.New(slog.NewTextHandler(&buf, nil))
+		store := &fakeMissingRefAlertStore{
+			summary: domain.MissingRefundRefSummary{Count: 1, OldestAffectedAt: &oldestWarn, Initiated: 1},
+		}
+		job := &CashfreePollJob{MissingRefAlerts: store, RefundAlerter: nil}
+
+		if err := job.observeMissingRefundRefIncident(context.Background(), now, CashfreeRefundPollStale, log); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if store.claimCalls != 0 {
+			t.Fatalf("expected 0 claims when RefundAlerter is nil, got %d", store.claimCalls)
+		}
+	})
+
+	t.Run("failed alert releases claim so next poll retries", func(t *testing.T) {
+		var buf bytes.Buffer
+		log := slog.New(slog.NewTextHandler(&buf, nil))
+		store := &fakeMissingRefAlertStore{
+			summary: domain.MissingRefundRefSummary{Count: 1, OldestAffectedAt: &oldestCrit, NeedsReview: 1},
+			claim:   domain.AlertIncidentClaim{ShouldNotify: true, Reason: "opened", Status: domain.OperationalAlertStatusOpen, Severity: domain.OperationalAlertSeverityCritical},
+		}
+		alerter := &fakeRef01Alerter{err: errors.New("smtp unavailable")}
+		job := &CashfreePollJob{MissingRefAlerts: store, RefundAlerter: alerter}
+
+		if err := job.observeMissingRefundRefIncident(context.Background(), now, CashfreeRefundPollStale, log); err == nil {
+			t.Fatalf("expected error on alert dispatch failure")
+		}
+		if store.releaseCalls != 1 {
+			t.Fatalf("expected ReleaseFailedNotificationClaim called once, got %d", store.releaseCalls)
 		}
 	})
 }
