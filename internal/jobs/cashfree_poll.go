@@ -554,12 +554,12 @@ func (j *CashfreePollJob) pollSingleRefund(ctx context.Context, now time.Time, r
 	}
 	if orderID == "" {
 		if resolveErr != nil {
-			log.Error("cashfree poll refund failed to resolve order_id; cannot verify gateway status, leaving initiated",
-				"refund_id", refundID, "payment_id", ref.PaymentID, "resolve_err", resolveErr)
-		} else {
-			log.Error("cashfree poll refund missing order_id; cannot verify gateway status, leaving initiated",
-				"refund_id", refundID, "payment_id", ref.PaymentID)
+			log.Error("cashfree poll refund failed to resolve order_id; cannot verify gateway status",
+				"refund_id", refundID, "payment_id", ref.PaymentID, "status", ref.Status, "resolve_err", resolveErr)
+			return fmt.Errorf("cashfree poll: resolve order_id for refund %s (payment %s): %w", refundID, ref.PaymentID, resolveErr)
 		}
+		log.Error("cashfree poll refund missing order_id; cannot verify gateway status",
+			"refund_id", refundID, "payment_id", ref.PaymentID, "status", ref.Status)
 		return nil
 	}
 	if now.Sub(ref.CreatedAt) > CashfreeRefundStuckAfter {
