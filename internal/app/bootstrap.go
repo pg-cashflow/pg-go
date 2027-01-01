@@ -145,6 +145,27 @@ func expectedDBIdentity(cfg *config.Config, poolRole, expectedUser string) *post
 	}
 }
 
+func initSearchPool(
+	ctx context.Context,
+	cfg *config.Config,
+	deployedEnv bool,
+	maintPool *pgxpool.Pool,
+	logger *slog.Logger,
+	newSearchPool func(context.Context, string, *postgres.ExpectedDBIdentity) (*pgxpool.Pool, error),
+) (*pgxpool.Pool, bool, error) {
+	p, err := newSearchPool(ctx, cfg.DatabaseMaintURL, expectedDBIdentity(cfg, "search", cfg.PGEnvExpectedMaintUser))
+	if err != nil {
+		if cfg.DBIdentityExpectationEnabled() || deployedEnv {
+			return nil, false, fmt.Errorf("search db pool: %w", err)
+		}
+		if logger != nil {
+			logger.Warn("failed to initialize dedicated search pool in local bypass mode, falling back to maint pool", "err", err)
+		}
+		return maintPool, false, nil
+	}
+	return p, p != maintPool, nil
+}
+
 // Build constructs pools, services, and the Gin router for cmd/server.
 func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	if gin.Mode() == gin.TestMode && !testing.Testing() {
@@ -610,15 +631,16 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		)
 	}
 
-	searchPool, err = postgres.NewSearchPoolWithIdentity(ctx, cfg.DatabaseMaintURL, expectedDBIdentity(cfg, "search", cfg.PGEnvExpectedMaintUser))
+	searchPool, searchPoolOwned, err = initSearchPool(
+		ctx,
+		cfg,
+		deployedEnv,
+		maintPool,
+		logger,
+		postgres.NewSearchPoolWithIdentity,
+	)
 	if err != nil {
-		if cfg.DBIdentityExpectationEnabled() || deployedEnv {
-			return nil, fmt.Errorf("search db pool: %w", err)
-		}
-		logger.Warn("failed to initialize dedicated search pool in local bypass mode, falling back to maint pool", "err", err)
-		searchPool = maintPool
-	} else {
-		searchPoolOwned = searchPool != maintPool
+		return nil, err
 	}
 	searchRepo := postgres.NewSearchRepo(searchPool)
 	searchSvc := &search.Service{Repo: searchRepo, Cache: search.NewCache(5*time.Second, 2000)}
