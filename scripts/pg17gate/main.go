@@ -240,7 +240,7 @@ func main() {
 	allOK := true
 	for _, g := range gates {
 		start := time.Now()
-		cmd := exec.Command("go", g.Args...)
+		cmd := exec.Command("go", g.Args...) // #nosec G204 -- hardcoded go binary with static in-source gateSpec arguments
 		cmd.Env = append(os.Environ(), "REQUIRE_DB=1")
 		var outBuf bytes.Buffer
 		cmd.Stdout = &outBuf
@@ -285,5 +285,5 @@ func main() {
 
 func writeReport(path string, report releaseGateReport) {
 	b, _ := json.MarshalIndent(report, "", "  ")
-	_ = os.WriteFile(path, append(b, '\n'), 0o644)
+	_ = os.WriteFile(path, append(b, '\n'), 0o600)
 }

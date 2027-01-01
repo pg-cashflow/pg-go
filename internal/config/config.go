@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -515,7 +516,7 @@ func parseVersionedSecrets16(s string) (map[int16]string, error) {
 		if len(parts) != 2 {
 			return nil, fmt.Errorf("malformed entry %q: expected 'version:secret'", p)
 		}
-		ver, err := strconv.Atoi(parts[0])
+		ver, err := strconv.ParseInt(parts[0], 10, 16)
 		if err != nil || ver < 1 || ver > 32767 {
 			return nil, fmt.Errorf("invalid version %q in %q: must be between 1 and 32767", parts[0], p)
 		}
@@ -731,14 +732,25 @@ func validateProductionFrontendURL(raw string) error {
 	return nil
 }
 
+func readKeyPEMFile(path string) (string, bool) {
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) || strings.ContainsRune(path, 0) {
+		return "", false
+	}
+	data, err := os.ReadFile(clean) // #nosec G304,G703 -- operator-configured absolute secret key file path validated with filepath.Clean
+	if err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(string(data)), true
+}
+
 func loadPayoutPublicKeyPEM() string {
 	if raw := strings.TrimSpace(os.Getenv("CF_PAYOUT_PUBLIC_KEY")); raw != "" {
 		return raw
 	}
 	if path := strings.TrimSpace(os.Getenv("CF_PAYOUT_PUBLIC_KEY_PATH")); path != "" {
-		data, err := os.ReadFile(path)
-		if err == nil {
-			return strings.TrimSpace(string(data))
+		if pem, ok := readKeyPEMFile(path); ok {
+			return pem
 		}
 	}
 	return ""
@@ -749,9 +761,8 @@ func loadKYCPublicKeyPEM() string {
 		return raw
 	}
 	if path := strings.TrimSpace(os.Getenv("CASHFREE_KYC_PUBLIC_KEY_PATH")); path != "" {
-		data, err := os.ReadFile(path)
-		if err == nil {
-			return strings.TrimSpace(string(data))
+		if pem, ok := readKeyPEMFile(path); ok {
+			return pem
 		}
 	}
 	return ""

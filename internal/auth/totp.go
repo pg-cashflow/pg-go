@@ -57,8 +57,11 @@ func ComputeTOTPCode(secret string, step int64) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("totp: invalid base32 secret: %w", err)
 	}
+	if step < 0 {
+		return "", fmt.Errorf("totp: negative time step %d", step)
+	}
 	var msg [8]byte
-	binary.BigEndian.PutUint64(msg[:], uint64(step))
+	binary.BigEndian.PutUint64(msg[:], uint64(step)) // #nosec G115 -- step >= 0 verified above
 
 	mac := hmac.New(sha1.New, key) // #nosec G505
 	_, _ = mac.Write(msg[:])

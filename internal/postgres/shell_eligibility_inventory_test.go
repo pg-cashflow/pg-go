@@ -95,6 +95,7 @@ func TestShellEligibilityInventory_CoversAllUserForeignKeys(t *testing.T) {
 		"session_mfa_elevations":               true,
 		"user_mfa_bootstrap_tokens":            true,
 		"mfa_bootstrap_state":                  true,
+		"bulk_mark_paid_batches":               true,
 	}
 
 	// Explicitly non-blocking tables (historical audit logs, preferences, or revoked on merge).

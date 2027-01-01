@@ -3,7 +3,7 @@ package cashfree
 import (
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- Cashfree Payouts X-Cf-Signature mandates RSA-OAEP with SHA-1 (OPENSSL_PKCS1_OAEP_PADDING)
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
@@ -87,7 +87,7 @@ func GeneratePayoutSignature(clientID string, pubKey *rsa.PublicKey, now time.Ti
 		return "", errors.New("cashfree payout: public key required for signature generation")
 	}
 	plainText := fmt.Sprintf("%s.%d", clientID, now.Unix())
-	cipherBytes, err := rsa.EncryptOAEP(sha1.New(), rand.Reader, pubKey, []byte(plainText), nil)
+	cipherBytes, err := rsa.EncryptOAEP(sha1.New(), rand.Reader, pubKey, []byte(plainText), nil) // #nosec G401 -- Cashfree Payouts X-Cf-Signature mandates RSA-OAEP with SHA-1
 	if err != nil {
 		return "", fmt.Errorf("cashfree payout: encrypt signature: %w", err)
 	}

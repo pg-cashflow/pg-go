@@ -1155,7 +1155,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 
 		if bg.kycSvc != nil {
 			kycReconciler := kycsvc.NewKYCReconciler(bg.kycRepo, bg.cfKYCAdapter, bg.kycSvc)
-			go func() {
+			go func() { // #nosec G118 -- bounded lock-release uses context.Background so release runs even after shutdown cancels ctx
 				ticker := time.NewTicker(60 * time.Second)
 				defer ticker.Stop()
 				for {
@@ -1188,7 +1188,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 	}
 
 	if bg.gamificationSvc != nil {
-		go func() {
+		go func() { // #nosec G118 -- bounded lock-release uses context.Background so release runs even after shutdown cancels ctx
 			ticker := time.NewTicker(60 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -1292,7 +1292,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 	if bg.payoutDispatch != nil {
 		payoutLister := postgres.NewPayoutRepo(bg.maintPool, bg.financeSvc).WithTxRole(postgres.DBRoleMaint)
 		bg.logger.Info("payout status poller started", "interval", "5m", "stale_after", "10m")
-		go func() {
+		go func() { // #nosec G118 -- bounded lock-release uses context.Background so release runs even after shutdown cancels ctx
 			ticker := time.NewTicker(5 * time.Minute)
 			defer ticker.Stop()
 			for {
@@ -1324,7 +1324,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 
 	if bg.cfClient != nil && bg.paymentRepo != nil {
 		bg.logger.Info("cashfree refund poller started", "interval", "2m", "stale_after", "2m")
-		go func() {
+		go func() { // #nosec G118 -- bounded lock-release uses context.Background so release runs even after shutdown cancels ctx
 			ticker := time.NewTicker(2 * time.Minute)
 			defer ticker.Stop()
 			for {
@@ -1362,7 +1362,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 
 	if bg.paymentRepo != nil && bg.maintPool != nil {
 		bg.logger.Info("refund-correction exception sweep started", "interval", "2m")
-		go func() {
+		go func() { // #nosec G118 -- bounded lock-release uses context.Background so release runs even after shutdown cancels ctx
 			ticker := time.NewTicker(2 * time.Minute)
 			defer ticker.Stop()
 			for {
@@ -1394,7 +1394,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 
 	bg.logger.Info("ledger outbox worker started", "poll_interval", "30s", "batch_size", 50)
 
-	go func() {
+	go func() { // #nosec G118 -- bounded lock-release uses context.Background so release runs even after shutdown cancels ctx
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {

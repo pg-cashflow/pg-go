@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -17,6 +18,8 @@ import (
 )
 
 const identityToolkitScope = "https://www.googleapis.com/auth/identitytoolkit"
+
+var gcpProjectIDRe = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
 
 // ProjectConfig models the relevant subset of Identity Platform v2 projects.getConfig.
 type ProjectConfig struct {
@@ -128,15 +131,18 @@ func fetchProjectConfig(ctx context.Context, projectID, accessToken string) (Pro
 		accessToken = tok.AccessToken
 	}
 
+	if !gcpProjectIDRe.MatchString(projectID) {
+		return out, fmt.Errorf("invalid GCP project ID %q", projectID)
+	}
 	endpoint := fmt.Sprintf("https://identitytoolkit.googleapis.com/admin/v2/projects/%s/config", projectID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil) // #nosec G704 -- fixed Google Identity Toolkit host with regex-validated project ID
 	if err != nil {
 		return out, err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
 	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := client.Do(req) // #nosec G704 -- fixed Google Identity Toolkit host with regex-validated project ID
 	if err != nil {
 		return out, fmt.Errorf("getConfig request: %w", err)
 	}

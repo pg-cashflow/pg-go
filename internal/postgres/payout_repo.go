@@ -1018,7 +1018,7 @@ func (r *PayoutRepo) TryLockBatchDispatch(ctx context.Context, batchID uuid.UUID
 	stopHeartbeat := make(chan struct{})
 	heartbeatDone := make(chan struct{})
 
-	go func() {
+	go func() { // #nosec G118 -- bounded lease heartbeat renewal uses context.Background independently of caller cancellation
 		defer close(heartbeatDone)
 		ticker := time.NewTicker(heartbeatInterval)
 		defer ticker.Stop()

@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"syscall"
 )
@@ -16,7 +17,11 @@ func verifyTrustedParentDir(_ string, info os.FileInfo) error {
 		return errors.New("output parent directory is world-writable without sticky bit")
 	}
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		uid := uint32(os.Geteuid())
+		euid := os.Geteuid()
+		if euid < 0 || int64(euid) > math.MaxUint32 {
+			return errors.New("effective uid out of uint32 range")
+		}
+		uid := uint32(euid) // #nosec G115 -- bounded to [0, math.MaxUint32] above
 		if st.Uid != uid && st.Uid != 0 && perm&0o020 != 0 {
 			return errors.New("output parent directory is group-writable by a non-owner")
 		}

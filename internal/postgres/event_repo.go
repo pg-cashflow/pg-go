@@ -673,6 +673,7 @@ func lockAndVerifyShellSourceUserTx(ctx context.Context, tx pgx.Tx, targetUserID
 			OR EXISTS (SELECT 1 FROM session_mfa_elevations WHERE user_id = $1)
 			OR EXISTS (SELECT 1 FROM user_mfa_bootstrap_tokens WHERE user_id = $1 OR issuer_user_id = $1 OR approver_user_id = $1)
 			OR EXISTS (SELECT 1 FROM mfa_bootstrap_state WHERE target_user_id = $1)
+			OR EXISTS (SELECT 1 FROM bulk_mark_paid_batches WHERE actor_user_id = $1)
 		)`, sourceUserID, projectID, firebaseUID, strings.TrimSpace(srcPhone.String), strings.TrimSpace(srcEmail.String)).Scan(&hasAssociations)
 	if err != nil {
 		return fmt.Errorf("check source shell eligibility: %w", err)

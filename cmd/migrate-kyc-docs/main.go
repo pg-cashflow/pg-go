@@ -69,7 +69,7 @@ func main() {
 		if len(rawKey) == 32 {
 			key = []byte(rawKey)
 		} else {
-			log.Fatalf("encryption key must be exactly 32 bytes (or 64 hex characters), got %d bytes", len(rawKey))
+			log.Fatalf("encryption key must be exactly 32 bytes (or 64 hex characters), got %d bytes", len(rawKey)) // #nosec G706 -- logs integer byte length only, never key material
 		}
 	}
 

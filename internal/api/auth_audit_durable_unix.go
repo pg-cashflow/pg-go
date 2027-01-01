@@ -8,7 +8,7 @@ import (
 )
 
 func hardenAndVerifyDirPerms(dir string) error {
-	if err := os.Chmod(dir, 0o700); err != nil {
+	if err := os.Chmod(dir, 0o700); err != nil { // #nosec G302 -- directory requires owner execute bit (0o100) for traversal; 0o700 is strictest owner-only dir mode
 		return fmt.Errorf("auth audit outbox chmod dir: %w", err)
 	}
 	info, err := os.Lstat(dir)

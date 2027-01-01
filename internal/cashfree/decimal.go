@@ -94,9 +94,15 @@ func ParseRupeesToPaise(raw string) (int64, error) {
 		if mag == minInt64Mag {
 			return math.MinInt64, nil
 		}
-		return -int64(mag), nil
+		if mag > maxInt64 {
+			return 0, fmt.Errorf("%w: amount overflows int64 %q", ErrInvalidDecimal, raw)
+		}
+		return -int64(mag), nil // #nosec G115 -- mag <= math.MaxInt64 verified above
 	}
-	return int64(mag), nil
+	if mag > maxInt64 {
+		return 0, fmt.Errorf("%w: amount overflows int64 %q", ErrInvalidDecimal, raw)
+	}
+	return int64(mag), nil // #nosec G115 -- mag <= math.MaxInt64 verified above
 }
 
 // FormatPaiseToRupees formats integer paise into a standard decimal rupees string with 2 decimal places (e.g. 550000 -> "5500.00").

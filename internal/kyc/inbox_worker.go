@@ -2,12 +2,13 @@ package kyc
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
-	"math/rand"
+	"math/big"
 	"os"
 	"regexp"
 	"strings"
@@ -421,9 +422,14 @@ func calculateBackoff(attempt int) time.Duration {
 	if delay > max {
 		delay = max
 	}
-	// Add 10-25% jitter
-	jitter := time.Duration(rand.Float64() * float64(delay) * 0.25)
-	return delay + jitter
+	// Add up to 25% jitter using crypto/rand (avoids math/rand G404).
+	maxJitter := int64(float64(delay) * 0.25)
+	if maxJitter > 0 {
+		if n, err := rand.Int(rand.Reader, big.NewInt(maxJitter)); err == nil {
+			delay += time.Duration(n.Int64())
+		}
+	}
+	return delay
 }
 
 var (

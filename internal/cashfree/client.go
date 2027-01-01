@@ -6,7 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- Cashfree X-Cf-Signature mandates RSA-OAEP with SHA-1
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -705,7 +705,7 @@ func GenerateKYCSignature(clientID string, pubKey *rsa.PublicKey, now time.Time)
 		return "", errors.New("cashfree kyc: public key required for signature generation")
 	}
 	plainText := fmt.Sprintf("%s.%d", clientID, now.Unix())
-	cipherBytes, err := rsa.EncryptOAEP(sha1.New(), rand.Reader, pubKey, []byte(plainText), nil)
+	cipherBytes, err := rsa.EncryptOAEP(sha1.New(), rand.Reader, pubKey, []byte(plainText), nil) // #nosec G401 -- Cashfree X-Cf-Signature mandates RSA-OAEP with SHA-1
 	if err != nil {
 		return "", fmt.Errorf("cashfree kyc: encrypt signature: %w", err)
 	}

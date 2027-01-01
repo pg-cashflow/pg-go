@@ -66,11 +66,11 @@ func applyAndVerifyOwnerOnlyPerms(_ *os.File, path string) error {
 		return fmt.Errorf("resolve current windows user for ACL: %w", err)
 	}
 	principal := curUser.Username
-	cmd := exec.Command("icacls", path, "/inheritance:r", "/grant:r", principal+":(R,W)")
+	cmd := exec.Command("icacls", path, "/inheritance:r", "/grant:r", principal+":(R,W)") // #nosec G204 -- Windows icacls ACL hardening with OS-resolved current username
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("apply owner-only Windows ACL failed (%v): %s", err, strings.TrimSpace(string(out)))
 	}
-	verifyCmd := exec.Command("icacls", path)
+	verifyCmd := exec.Command("icacls", path) // #nosec G204 -- Windows icacls ACL verification on owned output file
 	out, err := verifyCmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("verify Windows ACL failed: %w", err)

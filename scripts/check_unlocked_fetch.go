@@ -27,7 +27,7 @@ func main() {
 
 	fset := token.NewFileSet()
 	for _, dir := range dirs {
-		err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		err := filepath.Walk(filepath.Clean(dir), func(path string, info os.FileInfo, err error) error { // #nosec G703 -- developer CLI lint script accepts explicit directories
 			if err != nil {
 				return err
 			}
