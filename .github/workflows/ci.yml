@@ -98,6 +98,32 @@ jobs:
           MAGIC_LINK_HMAC_SECRET: ci_test_magic_link_secret_32_chars!
         run: go run ./cmd/migrate
 
+      - name: Provision Ephemeral CI Role Credentials (pgapp_maint, pgapp_worker)
+        env:
+          DATABASE_URL: postgres://postgres:password@localhost:5432/pg_test?sslmode=disable
+        run: |
+          command -v psql >/dev/null || (sudo apt-get update && sudo apt-get install -y postgresql-client)
+          MAINT_PW="$(openssl rand -hex 16)"
+          WORKER_PW="$(openssl rand -hex 16)"
+          echo "::add-mask::${MAINT_PW}"
+          echo "::add-mask::${WORKER_PW}"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -v maint_pw="$MAINT_PW" \
+            -v worker_pw="$WORKER_PW" <<'SQL'
+          ALTER ROLE pgapp_maint WITH LOGIN PASSWORD :'maint_pw' NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB;
+          ALTER ROLE pgapp_worker WITH LOGIN PASSWORD :'worker_pw' NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB;
+          SQL
+          MAINT_URL="postgres://pgapp_maint:${MAINT_PW}@localhost:5432/pg_test?sslmode=disable"
+          WORKER_URL="postgres://pgapp_worker:${WORKER_PW}@localhost:5432/pg_test?sslmode=disable"
+          echo "::add-mask::${MAINT_URL}"
+          echo "::add-mask::${WORKER_URL}"
+          {
+            echo "TEST_MAINT_DATABASE_URL=${MAINT_URL}"
+            echo "TEST_DATABASE_MAINT_URL=${MAINT_URL}"
+            echo "TEST_WORKER_DATABASE_URL=${WORKER_URL}"
+            echo "TEST_DATABASE_WORKER_URL=${WORKER_URL}"
+          } >> "$GITHUB_ENV"
+
       - name: Run Tests with Race Detector, Skip Audit & Coverage Gate
         env:
           REQUIRE_DB: "1"
