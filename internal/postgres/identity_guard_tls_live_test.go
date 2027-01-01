@@ -14,18 +14,29 @@ import (
 // hostname verification with sslmode=verify-full against an ephemeral TLS-enabled
 // PostgreSQL instance configured in CI.
 //
-// Required env vars to enable:
+// When REQUIRE_TLS_LIVE_TEST=1 (set in CI), any missing prerequisite fails the test
+// instead of skipping so the TLS gate cannot silently pass without executing.
+//
+// Required env vars:
 //   - TEST_TLS_DATABASE_URL: postgres://user:pass@host:port/db (no sslmode needed; test sets verify-full)
 //   - TEST_TLS_CA_CERT_PATH: path to the ephemeral CA certificate trusting the server cert
-//
-// Optional env vars for negative cases:
 //   - TEST_TLS_UNTRUSTED_CA_CERT_PATH: path to a different CA that does NOT trust the server cert
 //   - TEST_TLS_MISMATCH_HOST: hostname/IP that resolves to the same server but is NOT in cert SANs
 func TestIdentityGuard_TLSVerifyFull_LivePG(t *testing.T) {
+	requireTLS := strings.TrimSpace(os.Getenv("REQUIRE_TLS_LIVE_TEST")) == "1"
 	baseDSN := strings.TrimSpace(os.Getenv("TEST_TLS_DATABASE_URL"))
 	trustedCA := strings.TrimSpace(os.Getenv("TEST_TLS_CA_CERT_PATH"))
+	untrustedCA := strings.TrimSpace(os.Getenv("TEST_TLS_UNTRUSTED_CA_CERT_PATH"))
+	mismatchHost := strings.TrimSpace(os.Getenv("TEST_TLS_MISMATCH_HOST"))
+
 	if baseDSN == "" || trustedCA == "" {
+		if requireTLS {
+			t.Fatalf("REQUIRE_TLS_LIVE_TEST=1 but TEST_TLS_DATABASE_URL or TEST_TLS_CA_CERT_PATH is unset")
+		}
 		t.Skip("TEST_TLS_DATABASE_URL or TEST_TLS_CA_CERT_PATH not set; skipping live verify-full TLS test")
+	}
+	if requireTLS && (untrustedCA == "" || mismatchHost == "") {
+		t.Fatalf("REQUIRE_TLS_LIVE_TEST=1 requires both TEST_TLS_UNTRUSTED_CA_CERT_PATH and TEST_TLS_MISMATCH_HOST")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -83,7 +94,6 @@ func TestIdentityGuard_TLSVerifyFull_LivePG(t *testing.T) {
 	})
 
 	t.Run("untrusted CA is rejected by verify-full handshake", func(t *testing.T) {
-		untrustedCA := strings.TrimSpace(os.Getenv("TEST_TLS_UNTRUSTED_CA_CERT_PATH"))
 		if untrustedCA == "" {
 			t.Skip("TEST_TLS_UNTRUSTED_CA_CERT_PATH not set")
 		}
@@ -96,7 +106,6 @@ func TestIdentityGuard_TLSVerifyFull_LivePG(t *testing.T) {
 	})
 
 	t.Run("trusted CA with mismatched hostname is rejected by verify-full handshake", func(t *testing.T) {
-		mismatchHost := strings.TrimSpace(os.Getenv("TEST_TLS_MISMATCH_HOST"))
 		if mismatchHost == "" {
 			t.Skip("TEST_TLS_MISMATCH_HOST not set")
 		}

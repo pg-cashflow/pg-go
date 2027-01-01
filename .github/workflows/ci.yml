@@ -98,11 +98,70 @@ jobs:
           MAGIC_LINK_HMAC_SECRET: ci_test_magic_link_secret_32_chars!
         run: go run ./cmd/migrate
 
+      - name: Start Ephemeral TLS PostgreSQL (verify-full gate)
+        run: |
+          set -euo pipefail
+          TLS_DIR="${{ runner.temp }}/pg-tls"
+          mkdir -p "$TLS_DIR"
+          # Trusted CA
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj "/CN=pg-ci-trusted-ca" \
+            -keyout "$TLS_DIR/trusted-ca.key" \
+            -out "$TLS_DIR/trusted-ca.crt"
+          # Untrusted CA (negative case)
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj "/CN=pg-ci-untrusted-ca" \
+            -keyout "$TLS_DIR/untrusted-ca.key" \
+            -out "$TLS_DIR/untrusted-ca.crt"
+          # Server cert signed only by trusted CA with IP:127.0.0.1 SAN
+          openssl req -newkey rsa:2048 -nodes \
+            -subj "/CN=127.0.0.1" \
+            -keyout "$TLS_DIR/server.key" \
+            -out "$TLS_DIR/server.csr"
+          echo "subjectAltName=IP:127.0.0.1" > "$TLS_DIR/server-ext.cnf"
+          openssl x509 -req -days 1 \
+            -in "$TLS_DIR/server.csr" \
+            -CA "$TLS_DIR/trusted-ca.crt" \
+            -CAkey "$TLS_DIR/trusted-ca.key" \
+            -CAcreateserial \
+            -extfile "$TLS_DIR/server-ext.cnf" \
+            -out "$TLS_DIR/server.crt"
+          chmod 600 "$TLS_DIR/server.key"
+          chown 999:999 "$TLS_DIR/server.key" || true
+          chmod 644 "$TLS_DIR/server.crt" "$TLS_DIR/trusted-ca.crt" "$TLS_DIR/untrusted-ca.crt"
+
+          # Map mismatch hostname to 127.0.0.1 for negative SAN verification
+          echo "127.0.0.1 pg-tls-mismatch.invalid" | sudo tee -a /etc/hosts > /dev/null
+
+          docker run -d --name pg-tls-ci \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=password \
+            -e POSTGRES_DB=pg_tls \
+            -p 55432:5432 \
+            -v "$TLS_DIR:/tls:ro" \
+            pgvector/pgvector:pg17 \
+            -c ssl=on \
+            -c ssl_cert_file=/tls/server.crt \
+            -c ssl_key_file=/tls/server.key
+
+          for i in $(seq 1 30); do
+            if docker exec pg-tls-ci pg_isready -U postgres -d pg_tls > /dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec pg-tls-ci pg_isready -U postgres -d pg_tls
+
       - name: Run Tests with Race Detector, Skip Audit & Coverage Gate
         env:
           REQUIRE_DB: "1"
+          REQUIRE_TLS_LIVE_TEST: "1"
           TEST_DATABASE_URL: postgres://postgres:password@localhost:5432/pg_test?sslmode=disable
           DATABASE_URL: postgres://postgres:password@localhost:5432/pg_test?sslmode=disable
+          TEST_TLS_DATABASE_URL: postgres://postgres:password@127.0.0.1:55432/pg_tls
+          TEST_TLS_CA_CERT_PATH: ${{ runner.temp }}/pg-tls/trusted-ca.crt
+          TEST_TLS_UNTRUSTED_CA_CERT_PATH: ${{ runner.temp }}/pg-tls/untrusted-ca.crt
+          TEST_TLS_MISMATCH_HOST: pg-tls-mismatch.invalid
           JWT_SECRET: ci_test_jwt_secret_must_be_32_characters_long!!
           OTP_HMAC_SECRET: ci_test_otp_hmac_secret_32_chars_long!!
           MAGIC_LINK_HMAC_SECRET: ci_test_magic_link_secret_32_chars!
@@ -111,8 +170,18 @@ jobs:
         run: |
           set -o pipefail
           go test -race -v -coverprofile=coverage.out ./... -timeout 10m | tee test_output.log
+          grep -q "^--- PASS: TestIdentityGuard_TLSVerifyFull_LivePG " test_output.log || {
+            echo "ERROR: TestIdentityGuard_TLSVerifyFull_LivePG did not PASS (skipped or missing)"
+            exit 1
+          }
           go run ./scripts/audit_skips.go test_output.log
           go run ./scripts/check-coverage.go -profile=coverage.out -require-all -report-aspirational
+
+      - name: Cleanup Ephemeral TLS PostgreSQL & Certificates
+        if: always()
+        run: |
+          docker rm -f pg-tls-ci || true
+          rm -rf "${{ runner.temp }}/pg-tls" || true
 
       - name: Run Ledger Controls Integrity Suite (ADR-015 / ADR-016)
         env:

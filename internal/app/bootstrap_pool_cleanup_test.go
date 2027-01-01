@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -75,47 +74,90 @@ func TestInitSearchPool_FailClosed(t *testing.T) {
 	})
 }
 
-func TestPoolCleanupOrder_ClosesEarlierOwnedPoolsOnce(t *testing.T) {
-	var closed []string
-	var closeOnce sync.Once
-	platformOpsOwned := true
-	searchOwned := false
-	appSameAsMaint := false
+func TestBuildWithPools_ClosesEarlierOwnedPoolsOnce(t *testing.T) {
+	baseCfg := func() *config.Config {
+		return &config.Config{
+			AppEnv:                 "development",
+			AppEnvSet:              true,
+			DatabaseMaintURL:       "postgres://pgapp_maint:pw@localhost/pg_dev",
+			DatabaseURL:            "postgres://pgapp_app:pw@localhost/pg_dev",
+			DatabasePlatformOpsURL: "postgres://pgapp_ops:pw@localhost/pg_dev",
+			PGEnvExpectedHost:      "localhost",
+			PGEnvExpectedDB:        "pg_dev",
+			PGEnvExpectedAppUser:   "pgapp_app",
+			PGEnvExpectedMaintUser: "pgapp_maint",
+		}
+	}
 
-	closePools := func() {
-		closeOnce.Do(func() {
-			if platformOpsOwned {
-				closed = append(closed, "platform_ops")
-			}
-			if searchOwned {
-				closed = append(closed, "search")
-			}
-			if !appSameAsMaint {
-				closed = append(closed, "app")
-			}
-			closed = append(closed, "maint")
+	t.Run("maint succeeds and app fails closes maint once", func(t *testing.T) {
+		var closed []string
+		maint := new(pgxpool.Pool)
+		_, err := buildWithPools(context.Background(), baseCfg(), poolFactories{
+			newMaint: func(context.Context, string, *postgres.ExpectedDBIdentity) (*pgxpool.Pool, error) {
+				return maint, nil
+			},
+			newApp: func(context.Context, string, *postgres.ExpectedDBIdentity) (*pgxpool.Pool, error) {
+				return nil, errors.New("app connect failed")
+			},
+			closePool: func(role string, _ *pgxpool.Pool) {
+				closed = append(closed, role)
+			},
 		})
-	}
-
-	// Simulate Build returning an error from initSearchPool.
-	cfg := &config.Config{
-		AppEnv:                 "staging",
-		DatabaseMaintURL:       "postgres://pgapp_maint:pw@localhost/pg_staging?sslmode=verify-full",
-		PGEnvExpectedDB:        "pg_staging",
-		PGEnvExpectedMaintUser: "pgapp_maint",
-	}
-	var maint pgxpool.Pool
-	_, _, err := initSearchPool(context.Background(), cfg, true, &maint, nil, func(context.Context, string, *postgres.ExpectedDBIdentity) (*pgxpool.Pool, error) {
-		return nil, errors.New("injected searchPool failure")
+		if err == nil || !strings.Contains(err.Error(), "app db:") {
+			t.Fatalf("expected app db error, got: %v", err)
+		}
+		if got := strings.Join(closed, ","); got != "maint" {
+			t.Fatalf("closed = %q, want %q", got, "maint")
+		}
 	})
-	if err == nil {
-		t.Fatal("expected initSearchPool error")
-	}
-	closePools()
-	closePools() // verify idempotency
 
-	want := "platform_ops,app,maint"
-	if got := strings.Join(closed, ","); got != want {
-		t.Fatalf("closed order = %q, want %q", got, want)
-	}
+	t.Run("maint and app succeed and ValidateStartupRoles fails closes app then maint once", func(t *testing.T) {
+		var closed []string
+		maint := new(pgxpool.Pool)
+		app := new(pgxpool.Pool)
+		_, err := buildWithPools(context.Background(), baseCfg(), poolFactories{
+			newMaint: func(context.Context, string, *postgres.ExpectedDBIdentity) (*pgxpool.Pool, error) {
+				return maint, nil
+			},
+			newApp: func(context.Context, string, *postgres.ExpectedDBIdentity) (*pgxpool.Pool, error) {
+				return app, nil
+			},
+			validateStartupRoles: func(context.Context, *pgxpool.Pool, *pgxpool.Pool, string, string, string) error {
+				return errors.New("role mismatch")
+			},
+			closePool: func(role string, _ *pgxpool.Pool) {
+				closed = append(closed, role)
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "startup refused:") {
+			t.Fatalf("expected startup refused error, got: %v", err)
+		}
+		if got := strings.Join(closed, ","); got != "app,maint" {
+			t.Fatalf("closed = %q, want %q", got, "app,maint")
+		}
+	})
+
+	t.Run("aliased app and maint pool closed only once on startup failure", func(t *testing.T) {
+		var closed []string
+		shared := new(pgxpool.Pool)
+		cfg := baseCfg()
+		cfg.DatabaseURL = cfg.DatabaseMaintURL
+		_, err := buildWithPools(context.Background(), cfg, poolFactories{
+			newMaint: func(context.Context, string, *postgres.ExpectedDBIdentity) (*pgxpool.Pool, error) {
+				return shared, nil
+			},
+			validateStartupRoles: func(context.Context, *pgxpool.Pool, *pgxpool.Pool, string, string, string) error {
+				return errors.New("role mismatch")
+			},
+			closePool: func(role string, _ *pgxpool.Pool) {
+				closed = append(closed, role)
+			},
+		})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if got := strings.Join(closed, ","); got != "maint" {
+			t.Fatalf("closed = %q, want single %q close", got, "maint")
+		}
+	})
 }
