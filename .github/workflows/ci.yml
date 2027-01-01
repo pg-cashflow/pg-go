@@ -36,9 +36,18 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: pg-cashflow/pg-react
+          ref: ${{ github.event.pull_request.base.ref || github.ref_name }}
           path: pg-react
           token: ${{ secrets.GH_PAT }}
           persist-credentials: false
+
+      - name: Verify pg-react package-lock.json exists
+        run: |
+          if [ ! -f pg-react/package-lock.json ]; then
+            echo "ERROR: pg-react/package-lock.json missing on ref '${{ github.event.pull_request.base.ref || github.ref_name }}'"
+            ls -la pg-react || true
+            exit 1
+          fi
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -126,8 +135,9 @@ jobs:
             -CAcreateserial \
             -extfile "$TLS_DIR/server-ext.cnf" \
             -out "$TLS_DIR/server.crt"
+          # Host runner cannot chown to container postgres UID; keep key 0600 on runner and let
+          # container root copy and set postgres:postgres 0600 ownership before starting PostgreSQL.
           chmod 600 "$TLS_DIR/server.key"
-          chown 999:999 "$TLS_DIR/server.key" || true
           chmod 644 "$TLS_DIR/server.crt" "$TLS_DIR/trusted-ca.crt" "$TLS_DIR/untrusted-ca.crt"
 
           # Map mismatch hostname to 127.0.0.1 for negative SAN verification
@@ -138,18 +148,24 @@ jobs:
             -e POSTGRES_PASSWORD=password \
             -e POSTGRES_DB=pg_tls \
             -p 55432:5432 \
-            -v "$TLS_DIR:/tls:ro" \
+            -v "$TLS_DIR:/tls-src:ro" \
             pgvector/pgvector:pg17 \
-            -c ssl=on \
-            -c ssl_cert_file=/tls/server.crt \
-            -c ssl_key_file=/tls/server.key
+            bash -ec 'mkdir -p /etc/pg-tls && cp /tls-src/server.crt /tls-src/server.key /etc/pg-tls/ && chown postgres:postgres /etc/pg-tls/server.crt /etc/pg-tls/server.key && chmod 600 /etc/pg-tls/server.key && chmod 644 /etc/pg-tls/server.crt && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/etc/pg-tls/server.crt -c ssl_key_file=/etc/pg-tls/server.key'
 
+          READY=false
           for i in $(seq 1 30); do
             if docker exec pg-tls-ci pg_isready -U postgres -d pg_tls > /dev/null 2>&1; then
+              READY=true
               break
             fi
             sleep 1
           done
+          if [ "$READY" != "true" ]; then
+            echo "ERROR: pg-tls-ci failed to become ready"
+            docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} error={{.State.Error}}' pg-tls-ci || true
+            docker logs pg-tls-ci || true
+            exit 1
+          fi
           docker exec pg-tls-ci pg_isready -U postgres -d pg_tls
 
       - name: Run Tests with Race Detector, Skip Audit & Coverage Gate
@@ -180,6 +196,11 @@ jobs:
       - name: Cleanup Ephemeral TLS PostgreSQL & Certificates
         if: always()
         run: |
+          if [ "${{ job.status }}" != "success" ]; then
+            echo "=== pg-tls-ci diagnostics on non-success ==="
+            docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} error={{.State.Error}}' pg-tls-ci || true
+            docker logs pg-tls-ci || true
+          fi
           docker rm -f pg-tls-ci || true
           rm -rf "${{ runner.temp }}/pg-tls" || true
 
