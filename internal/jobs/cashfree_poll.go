@@ -435,30 +435,47 @@ func (j *CashfreePollJob) pollSingleRefund(ctx context.Context, now time.Time, r
 	if len(ref.RawPayload) > 0 {
 		var rawMap map[string]any
 		if err := json.Unmarshal(ref.RawPayload, &rawMap); err == nil {
-			if oid, ok := rawMap["order_id"].(string); ok && oid != "" {
-				orderID = oid
+			if oid, ok := rawMap["order_id"].(string); ok && strings.TrimSpace(oid) != "" {
+				orderID = strings.TrimSpace(oid)
 				hasVerifiedOrderID = true
 			} else if data, ok := rawMap["data"].(map[string]any); ok {
 				if rdata, ok := data["refund"].(map[string]any); ok {
-					if oid, ok := rdata["order_id"].(string); ok && oid != "" {
-						orderID = oid
+					if oid, ok := rdata["order_id"].(string); ok && strings.TrimSpace(oid) != "" {
+						orderID = strings.TrimSpace(oid)
 						hasVerifiedOrderID = true
+					}
+				}
+				if orderID == "" {
+					if adata, ok := data["auto_refund"].(map[string]any); ok {
+						if oid, ok := adata["order_id"].(string); ok && strings.TrimSpace(oid) != "" {
+							orderID = strings.TrimSpace(oid)
+							hasVerifiedOrderID = true
+						}
 					}
 				}
 			}
 		}
 	}
+	var resolveErr error
 	if orderID == "" {
 		if resolver, ok := j.Refunds.(PaymentOrderResolver); ok {
-			if oid, err := resolver.GetPaymentOrderID(ctx, ref.PaymentID); err == nil && oid != "" {
-				orderID = oid
+			oid, err := resolver.GetPaymentOrderID(ctx, ref.PaymentID)
+			if err != nil {
+				resolveErr = err
+			} else if strings.TrimSpace(oid) != "" {
+				orderID = strings.TrimSpace(oid)
 				hasVerifiedOrderID = true
 			}
 		}
 	}
 	if orderID == "" {
-		log.Error("cashfree poll refund missing order_id; cannot verify gateway status, leaving initiated",
-			"refund_id", refundID, "payment_id", ref.PaymentID)
+		if resolveErr != nil {
+			log.Error("cashfree poll refund failed to resolve order_id; cannot verify gateway status, leaving initiated",
+				"refund_id", refundID, "payment_id", ref.PaymentID, "resolve_err", resolveErr)
+		} else {
+			log.Error("cashfree poll refund missing order_id; cannot verify gateway status, leaving initiated",
+				"refund_id", refundID, "payment_id", ref.PaymentID)
+		}
 		return nil
 	}
 	if now.Sub(ref.CreatedAt) > CashfreeRefundStuckAfter {
