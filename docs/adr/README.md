@@ -40,6 +40,7 @@
 | [ADR-036](036-biometric-auth-pwa-vs-native-wrapper.md) | Biometric Authentication (PWA vs Native Wrapper) | Accepted | 2026-10-16 |
 | [ADR-037](037-chunk5-hybrid-refund-dispatch.md) | Chunk 5 Hybrid Refund Dispatch Architecture | Accepted | 2026-12-20 |
 | [ADR-038](038-bulk-mark-paid-atomic-batch.md) | Atomic Single-Transaction Bulk Mark-Paid with Batch-Bound Step-Up OTP and Cashfree Fencing | Accepted | 2026-12-29 |
+| [ADR-039](039-independent-auth-audit-spool.md) | Independent Durable Database-Backed Authentication Audit Spool (rev 7; implementation not yet authorized) | Accepted | 2026-12-31 |
 
 ## Superseded ADRs
 
