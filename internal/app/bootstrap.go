@@ -132,6 +132,19 @@ func initPlatformOpsPool(
 	return appPool, false, nil
 }
 
+func expectedDBIdentity(cfg *config.Config, poolRole, expectedUser string) *postgres.ExpectedDBIdentity {
+	if cfg == nil || !cfg.DBIdentityExpectationEnabled() {
+		return nil
+	}
+	return &postgres.ExpectedDBIdentity{
+		AppEnv:       normalizeAppEnv(cfg.AppEnv),
+		PoolRole:     poolRole,
+		ExpectedDB:   strings.TrimSpace(cfg.PGEnvExpectedDB),
+		ExpectedUser: strings.TrimSpace(expectedUser),
+		RequireTLS:   cfg.EffectiveRequireTLS(),
+	}
+}
+
 // Build constructs pools, services, and the Gin router for cmd/server.
 func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	if gin.Mode() == gin.TestMode && !testing.Testing() {
@@ -146,7 +159,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	authAuditReadiness := auth.NewAuditReadinessTracker()
 	authAuditOutbox.SetReadiness(authAuditReadiness)
 
-	maintPool, err := postgres.NewPool(ctx, cfg.DatabaseMaintURL)
+	maintPool, err := postgres.NewPoolWithIdentity(ctx, cfg.DatabaseMaintURL, expectedDBIdentity(cfg, "maint", cfg.PGEnvExpectedMaintUser))
 	if err != nil {
 		return nil, fmt.Errorf("maint db: %w", err)
 	}
@@ -156,7 +169,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 	if appPoolSameAsMaint {
 		appPool = maintPool
 	} else {
-		p, err := postgres.NewPool(ctx, cfg.DatabaseURL)
+		p, err := postgres.NewPoolWithIdentity(ctx, cfg.DatabaseURL, expectedDBIdentity(cfg, "app", cfg.PGEnvExpectedAppUser))
 		if err != nil {
 			maintPool.Close()
 			return nil, fmt.Errorf("app db: %w", err)
@@ -547,7 +560,9 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		appPool,
 		maintPool,
 		logger,
-		postgres.NewPool,
+		func(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+			return postgres.NewPoolWithIdentity(ctx, dsn, expectedDBIdentity(cfg, "platform_ops", cfg.PGEnvExpectedPlatformOpsUser))
+		},
 		postgres.ValidatePlatformOpsRole,
 	)
 	if err != nil {
@@ -595,7 +610,7 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		)
 	}
 
-	searchPool, err = postgres.NewSearchPool(ctx, cfg.DatabaseMaintURL)
+	searchPool, err = postgres.NewSearchPoolWithIdentity(ctx, cfg.DatabaseMaintURL, expectedDBIdentity(cfg, "search", cfg.PGEnvExpectedMaintUser))
 	searchPoolOwned = err == nil && searchPool != maintPool
 	if err != nil {
 		logger.Warn("failed to initialize dedicated search pool, falling back to maint pool", "err", err)

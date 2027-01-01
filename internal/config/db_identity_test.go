@@ -9,6 +9,7 @@ func TestValidateDBEnvironmentIdentity(t *testing.T) {
 	baseStaging := func() *Config {
 		return &Config{
 			AppEnv:                       "staging",
+			AppEnvSet:                    true,
 			DatabaseURL:                  "postgres://pgapp_app:secret@ep-stage-pooler.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
 			DatabaseMaintURL:             "postgres://pgapp_maint:secret@ep-stage.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
 			DatabaseWorkerURL:            "postgres://pgapp_worker:secret@ep-stage-pooler.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
@@ -31,6 +32,79 @@ func TestValidateDBEnvironmentIdentity(t *testing.T) {
 		}
 		if len(infos) != 4 {
 			t.Fatalf("expected 4 sanitized identities, got %d", len(infos))
+		}
+	})
+
+	t.Run("rejects unset APP_ENV instead of defaulting to development", func(t *testing.T) {
+		cfg := baseStaging()
+		cfg.AppEnv = "development"
+		cfg.AppEnvSet = false
+		_, err := cfg.ValidateDBEnvironmentIdentity()
+		if err == nil || !strings.Contains(err.Error(), "APP_ENV must be explicitly set") {
+			t.Fatalf("expected explicit APP_ENV error, got: %v", err)
+		}
+	})
+
+	t.Run("managed development requires PG_ENV_EXPECTED_* without bypass", func(t *testing.T) {
+		cfg := &Config{
+			AppEnv:            "development",
+			AppEnvSet:         true,
+			DatabaseURL:       "postgres://pgapp_app:pw@ep-dev.ap-southeast-1.aws.neon.tech/pg_dev?sslmode=verify-full",
+			DatabaseMaintURL:  "postgres://pgapp_maint:pw@ep-dev.ap-southeast-1.aws.neon.tech/pg_dev?sslmode=verify-full",
+			DatabaseWorkerURL: "postgres://pgapp_worker:pw@ep-dev.ap-southeast-1.aws.neon.tech/pg_dev?sslmode=verify-full",
+		}
+		_, err := cfg.ValidateDBEnvironmentIdentity()
+		if err == nil || !strings.Contains(err.Error(), "PG_ENV_EXPECTED_HOST") {
+			t.Fatalf("expected required host error in managed development, got: %v", err)
+		}
+	})
+
+	t.Run("local-only bypass allowed for unmanaged development loopback only", func(t *testing.T) {
+		t.Setenv("RENDER", "")
+		t.Setenv("RENDER_SERVICE_ID", "")
+		t.Setenv("RENDER_INSTANCE_ID", "")
+		t.Setenv("CI", "")
+		t.Setenv("GITHUB_ACTIONS", "")
+		cfg := &Config{
+			AppEnv:               "development",
+			AppEnvSet:            true,
+			PGEnvLocalOnlyBypass: true,
+			DatabaseURL:          "postgres://postgres:pw@127.0.0.1:5432/pg_test?sslmode=disable",
+			DatabaseMaintURL:     "postgres://postgres:pw@localhost:5432/pg_test?sslmode=disable",
+			DatabaseWorkerURL:    "postgres://postgres:pw@localhost:5432/pg_test?sslmode=disable",
+		}
+		if _, err := cfg.ValidateDBEnvironmentIdentity(); err != nil {
+			t.Fatalf("expected loopback local bypass to succeed, got: %v", err)
+		}
+	})
+
+	t.Run("local-only bypass rejected on non-loopback host", func(t *testing.T) {
+		t.Setenv("CI", "")
+		t.Setenv("RENDER", "")
+		t.Setenv("GITHUB_ACTIONS", "")
+		cfg := &Config{
+			AppEnv:               "development",
+			AppEnvSet:            true,
+			PGEnvLocalOnlyBypass: true,
+			DatabaseURL:          "postgres://pgapp_app:pw@ep-prod.ap-southeast-1.aws.neon.tech/pg_prod?sslmode=verify-full",
+		}
+		_, err := cfg.ValidateDBEnvironmentIdentity()
+		if err == nil || !strings.Contains(err.Error(), "loopback") {
+			t.Fatalf("expected loopback rejection, got: %v", err)
+		}
+	})
+
+	t.Run("local-only bypass rejected in managed runtime (RENDER)", func(t *testing.T) {
+		t.Setenv("RENDER", "true")
+		cfg := &Config{
+			AppEnv:               "development",
+			AppEnvSet:            true,
+			PGEnvLocalOnlyBypass: true,
+			DatabaseURL:          "postgres://postgres:pw@127.0.0.1:5432/pg_test?sslmode=disable",
+		}
+		_, err := cfg.ValidateDBEnvironmentIdentity()
+		if err == nil || !strings.Contains(err.Error(), "prohibited in CI or managed runtimes") {
+			t.Fatalf("expected managed runtime bypass rejection, got: %v", err)
 		}
 	})
 

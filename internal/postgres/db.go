@@ -108,6 +108,12 @@ func defaultPoolOptions(appName string) PoolOptions {
 }
 
 func NewPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	return NewPoolWithIdentity(ctx, databaseURL, nil)
+}
+
+// NewPoolWithIdentity creates a connection pool and composes Level B identity verification
+// onto AfterConnect when expected is non-nil.
+func NewPoolWithIdentity(ctx context.Context, databaseURL string, expected *ExpectedDBIdentity) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse database url: %w", err)
@@ -119,6 +125,7 @@ func NewPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 		opt.PgBouncer = true
 	}
 	ConfigurePoolConfig(cfg, opt)
+	AttachIdentityGuard(cfg, expected)
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -134,6 +141,12 @@ func NewPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 // NewSearchPool creates a dedicated small connection pool (default 10 connections; per-request fan-out is capped at 4) specifically
 // for Search V2 queries, isolating search traffic from money paths (webhooks, ledger, payouts).
 func NewSearchPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	return NewSearchPoolWithIdentity(ctx, databaseURL, nil)
+}
+
+// NewSearchPoolWithIdentity creates a dedicated search connection pool and composes Level B
+// identity verification onto AfterConnect when expected is non-nil.
+func NewSearchPoolWithIdentity(ctx context.Context, databaseURL string, expected *ExpectedDBIdentity) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse database url for search pool: %w", err)
@@ -161,6 +174,7 @@ func NewSearchPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, erro
 		opt.PgBouncer = true
 	}
 	ConfigurePoolConfig(cfg, opt)
+	AttachIdentityGuard(cfg, expected)
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

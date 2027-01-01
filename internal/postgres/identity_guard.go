@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // ExpectedDBIdentity specifies the post-connect PostgreSQL identity required for a pool.
@@ -81,6 +82,46 @@ func ValidateActualDBIdentity(expected ExpectedDBIdentity, actual ActualDBIdenti
 		)
 	}
 	return nil
+}
+
+// AttachIdentityGuard composes Level B live database identity verification with any
+// existing pgxpool.Config.AfterConnect hook without overwriting it.
+func AttachIdentityGuard(cfg *pgxpool.Config, expected *ExpectedDBIdentity) {
+	if cfg == nil || expected == nil {
+		return
+	}
+	AttachIdentityGuardWithQuerier(cfg, *expected, func(ctx context.Context, conn *pgx.Conn) (ActualDBIdentity, error) {
+		return QueryDBIdentity(ctx, conn)
+	})
+}
+
+// AttachIdentityGuardWithQuerier is the testable core of AttachIdentityGuard.
+// It runs any prior AfterConnect hook first, then executes the identity query and validator.
+func AttachIdentityGuardWithQuerier(
+	cfg *pgxpool.Config,
+	expected ExpectedDBIdentity,
+	queryFn func(ctx context.Context, conn *pgx.Conn) (ActualDBIdentity, error),
+) {
+	if cfg == nil {
+		return
+	}
+	prev := cfg.AfterConnect
+	exp := expected
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		if prev != nil {
+			if err := prev(ctx, conn); err != nil {
+				return fmt.Errorf("existing connection initialization: %w", err)
+			}
+		}
+		actual, err := queryFn(ctx, conn)
+		if err != nil {
+			return fmt.Errorf("query database identity: %w", err)
+		}
+		if err := ValidateActualDBIdentity(exp, actual); err != nil {
+			return fmt.Errorf("database identity mismatch: %w", err)
+		}
+		return nil
+	}
 }
 
 // SanitizedDBIdentityAttrs returns safe structured log fields with no credentials or full DSN.

@@ -38,6 +38,15 @@ func isDeployedEnvName(appEnv string) bool {
 	return env == "production" || env == "staging"
 }
 
+func isManagedRuntimeEnv() bool {
+	for _, key := range []string{"RENDER", "RENDER_SERVICE_ID", "RENDER_INSTANCE_ID", "CI", "GITHUB_ACTIONS"} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func parseExpectedHosts(raw string) []string {
 	var hosts []string
 	for _, part := range strings.Split(raw, ",") {
@@ -107,9 +116,18 @@ func ParseAndValidateDSNIdentity(
 }
 
 // ValidateDBEnvironmentIdentity enforces Level A database environment isolation checks
-// before opening any connection pool. In staging/production, all expected identity variables
-// and separate privileged DSNs are strictly required (fail-closed).
+// before opening any connection pool.
+//
+// Policy:
+//   - APP_ENV must be explicitly set (fail closed if omitted/empty/unsupported).
+//   - Managed development, staging, and production all require explicit PG_ENV_EXPECTED_*.
+//   - Explicit local-only bypass requires APP_ENV=development, PG_ENV_LOCAL_ONLY_BYPASS=true,
+//     loopback-only database hosts, and must NOT run in CI or managed runtimes (e.g., Render).
+//   - APP_ENV=test allows isolated test DBs without PG_ENV_EXPECTED_* unless configured.
 func (c *Config) ValidateDBEnvironmentIdentity() ([]SanitizedDSNIdentity, error) {
+	if !c.AppEnvSet {
+		return nil, fmt.Errorf("db identity guard: APP_ENV must be explicitly set (development, staging, production, or test)")
+	}
 	appEnv := strings.ToLower(strings.TrimSpace(c.AppEnv))
 	switch appEnv {
 	case "development", "staging", "production", "test":
@@ -118,38 +136,10 @@ func (c *Config) ValidateDBEnvironmentIdentity() ([]SanitizedDSNIdentity, error)
 	}
 
 	deployed := isDeployedEnvName(appEnv)
+	isTest := appEnv == "test"
 	allowedHosts := parseExpectedHosts(c.PGEnvExpectedHost)
 	expectedDB := strings.TrimSpace(c.PGEnvExpectedDB)
 	requireTLS := c.PGEnvRequireTLS
-	if deployed {
-		if c.PGEnvRequireTLSSet && !c.PGEnvRequireTLS {
-			return nil, fmt.Errorf("db identity guard: PG_ENV_REQUIRE_TLS must be true in %s", appEnv)
-		}
-		requireTLS = true
-		if len(allowedHosts) == 0 {
-			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_HOST is required in %s", appEnv)
-		}
-		if expectedDB == "" {
-			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_DB is required in %s", appEnv)
-		}
-		if strings.TrimSpace(c.PGEnvExpectedAppUser) == "" {
-			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_APP_USER (or PG_ENV_EXPECTED_USER) is required in %s", appEnv)
-		}
-		if strings.TrimSpace(c.PGEnvExpectedMaintUser) == "" {
-			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_MAINT_USER is required in %s", appEnv)
-		}
-		if strings.TrimSpace(c.PGEnvExpectedWorkerUser) == "" {
-			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_WORKER_USER is required in %s", appEnv)
-		}
-		if strings.TrimSpace(c.DatabasePlatformOpsURL) != "" && strings.TrimSpace(c.PGEnvExpectedPlatformOpsUser) == "" {
-			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_PLATFORM_OPS_USER is required in %s when DATABASE_PLATFORM_OPS_URL is set", appEnv)
-		}
-	}
-
-	// Skip DSN identity enforcement in local dev/test when no expected identity is configured.
-	if !deployed && len(allowedHosts) == 0 && expectedDB == "" && !requireTLS {
-		return nil, nil
-	}
 
 	roles := []DatabaseRoleIdentity{
 		{PoolRole: "app", EnvVar: "DATABASE_URL", RawURL: c.DatabaseURL, ExpectedUser: strings.TrimSpace(c.PGEnvExpectedAppUser)},
@@ -170,6 +160,63 @@ func (c *Config) ValidateDBEnvironmentIdentity() ([]SanitizedDSNIdentity, error)
 		})
 	}
 
+	// Explicit local-only bypass is strictly limited to unmanaged APP_ENV=development on loopback endpoints.
+	if c.PGEnvLocalOnlyBypass {
+		if appEnv != "development" {
+			return nil, fmt.Errorf("db identity guard: PG_ENV_LOCAL_ONLY_BYPASS is only permitted when APP_ENV=development (got %q)", appEnv)
+		}
+		if isManagedRuntimeEnv() {
+			return nil, fmt.Errorf("db identity guard: PG_ENV_LOCAL_ONLY_BYPASS is prohibited in CI or managed runtimes")
+		}
+		for _, r := range roles {
+			if strings.TrimSpace(r.RawURL) == "" {
+				continue
+			}
+			parsed, err := url.Parse(strings.TrimSpace(r.RawURL))
+			if err != nil {
+				return nil, fmt.Errorf("db identity guard [%s]: invalid URL syntax for %s", r.PoolRole, r.EnvVar)
+			}
+			if !isLoopbackHost(strings.ToLower(strings.TrimSpace(parsed.Hostname()))) {
+				return nil, fmt.Errorf("db identity guard [%s]: PG_ENV_LOCAL_ONLY_BYPASS requires loopback host (got %q)", r.PoolRole, parsed.Hostname())
+			}
+		}
+		return nil, nil
+	}
+
+	if isTest && len(allowedHosts) == 0 && expectedDB == "" && !requireTLS {
+		return nil, nil
+	}
+
+	// Managed development, staging, and production all require explicit identity expectations.
+	if deployed || appEnv == "development" {
+		if deployed && c.PGEnvRequireTLSSet && !c.PGEnvRequireTLS {
+			return nil, fmt.Errorf("db identity guard: PG_ENV_REQUIRE_TLS must be true in %s", appEnv)
+		}
+		if deployed {
+			requireTLS = true
+		} else if !c.PGEnvRequireTLSSet {
+			requireTLS = true
+		}
+		if len(allowedHosts) == 0 {
+			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_HOST is required in %s", appEnv)
+		}
+		if expectedDB == "" {
+			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_DB is required in %s", appEnv)
+		}
+		if strings.TrimSpace(c.PGEnvExpectedAppUser) == "" {
+			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_APP_USER (or PG_ENV_EXPECTED_USER) is required in %s", appEnv)
+		}
+		if strings.TrimSpace(c.PGEnvExpectedMaintUser) == "" {
+			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_MAINT_USER is required in %s", appEnv)
+		}
+		if strings.TrimSpace(c.PGEnvExpectedWorkerUser) == "" {
+			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_WORKER_USER is required in %s", appEnv)
+		}
+		if strings.TrimSpace(c.DatabasePlatformOpsURL) != "" && strings.TrimSpace(c.PGEnvExpectedPlatformOpsUser) == "" {
+			return nil, fmt.Errorf("db identity guard: PG_ENV_EXPECTED_PLATFORM_OPS_USER is required in %s when DATABASE_PLATFORM_OPS_URL is set", appEnv)
+		}
+	}
+
 	results := make([]SanitizedDSNIdentity, 0, len(roles))
 	for _, r := range roles {
 		info, err := ParseAndValidateDSNIdentity(r, allowedHosts, expectedDB, requireTLS)
@@ -179,6 +226,31 @@ func (c *Config) ValidateDBEnvironmentIdentity() ([]SanitizedDSNIdentity, error)
 		results = append(results, info)
 	}
 	return results, nil
+}
+
+// DBIdentityExpectationEnabled reports whether Level B post-connect identity checks
+// should be attached to connection pools for this configuration.
+func (c *Config) DBIdentityExpectationEnabled() bool {
+	if c.PGEnvLocalOnlyBypass {
+		return false
+	}
+	return strings.TrimSpace(c.PGEnvExpectedDB) != "" ||
+		strings.TrimSpace(c.PGEnvExpectedHost) != "" ||
+		isDeployedEnvName(c.AppEnv)
+}
+
+// EffectiveRequireTLS reports whether live TLS enforcement applies for this config.
+func (c *Config) EffectiveRequireTLS() bool {
+	if c.PGEnvLocalOnlyBypass {
+		return false
+	}
+	if isDeployedEnvName(c.AppEnv) {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(c.AppEnv), "development") && !c.PGEnvRequireTLSSet {
+		return true
+	}
+	return c.PGEnvRequireTLS
 }
 
 func containsString(items []string, target string) bool {
