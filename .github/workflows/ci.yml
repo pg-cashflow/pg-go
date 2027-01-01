@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main, staging, develop, div_dev]
   workflow_dispatch:
+    inputs:
+      react_ref:
+        description: 'Optional explicit commit SHA or branch for paired pg-react checkout'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -32,11 +37,28 @@ jobs:
           path: pg-go
           persist-credentials: false
 
+      - name: Resolve Paired pg-react Ref
+        id: react-ref
+        env:
+          INPUT_REACT_REF: ${{ inputs.react_ref }}
+          TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+        run: |
+          if [ -n "$INPUT_REACT_REF" ]; then
+            RESOLVED_REF="$INPUT_REACT_REF"
+          elif [ "$TARGET_BRANCH" = "div_dev" ]; then
+            RESOLVED_REF="div_dev"
+          else
+            RESOLVED_REF="main"
+          fi
+          echo "Resolved paired pg-react ref: ${RESOLVED_REF} (target_branch=${TARGET_BRANCH})"
+          echo "ref=${RESOLVED_REF}" >> "$GITHUB_OUTPUT"
+
       - name: Checkout pg-react
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: pg-cashflow/pg-react
           path: pg-react
+          ref: ${{ steps.react-ref.outputs.ref }}
           token: ${{ secrets.GH_PAT }}
           persist-credentials: false
 
