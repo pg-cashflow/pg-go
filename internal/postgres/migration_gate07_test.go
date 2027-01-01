@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -222,14 +224,16 @@ func TestGate07_LockSafetyStaticLinter(t *testing.T) {
 			// to preserve checksum integrity. Migration 175+ must declare lock_timeout.
 			// Do not modify an applied migration to satisfy a subsequently introduced
 			// lock-safety rule. New ALTER TABLE migrations must declare lock_timeout.
-			// Migration 199 is already applied on test and staging; preserve checksum immutability.
+			// Migrations 099, 110, 138, 151, and 174 were applied before lock_timeout enforcement.
+			// Migration 199 is already applied on test and staging; exempt ONLY its exact
+			// immutable LF SHA-256 checksum so any modification fails this check.
 			// Migrations 200+ must declare SET LOCAL lock_timeout and CONCURRENTLY indexes.
 			if e.Name() == "099_kyc_lease_fencing_and_dispatch_unknown.sql" ||
 				e.Name() == "110_kyc_consent_purpose_constraint.sql" ||
 				e.Name() == "138_role_identity_audit_hardening.sql" ||
 				e.Name() == "151_refresh_token_grace_recovery.sql" ||
 				e.Name() == "174_kyc_retry_and_reconcile_schedule.sql" ||
-				e.Name() == "199_payment_intent_quarantine_order_not_found_status.sql" {
+				isImmutableGrandfathered199(e.Name(), content) {
 				continue
 			}
 			if !strings.Contains(strings.ToLower(content), "lock_timeout") {
@@ -258,11 +262,22 @@ func TestGate07_LockSafetyStaticLinter(t *testing.T) {
 				t.Errorf("migration %s uses session-level SET lock_timeout instead of SET LOCAL lock_timeout (F-P2-02)", e.Name())
 			}
 			if hasNonConcurrentCreateIndex(strippedSQL) && !strings.Contains(strings.ToUpper(strippedSQL), "CREATE TABLE") &&
-				e.Name() != "199_payment_intent_quarantine_order_not_found_status.sql" {
+				!isImmutableGrandfathered199(e.Name(), content) {
 				t.Errorf("migration %s uses CREATE INDEX without CONCURRENTLY on an existing table (F-P2-03)", e.Name())
 			}
 		}
 	}
+}
+
+const migration199ImmutableLFSHA256 = "deda538c2b2508237025e270f91afda9830dabaf3a614d81e58305e4cd903d6d"
+
+func isImmutableGrandfathered199(name, content string) bool {
+	if name != "199_payment_intent_quarantine_order_not_found_status.sql" {
+		return false
+	}
+	lf := strings.ReplaceAll(content, "\r\n", "\n")
+	sum := sha256.Sum256([]byte(lf))
+	return hex.EncodeToString(sum[:]) == migration199ImmutableLFSHA256
 }
 
 var (

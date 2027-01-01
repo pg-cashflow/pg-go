@@ -1057,7 +1057,7 @@ func runDailyCleanup(ctx context.Context, bg backgroundConfig) bool {
 		return false
 	}
 	defer func() {
-		relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer relCancel()
 		_ = release(relCtx)
 	}()
@@ -1155,7 +1155,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 
 		if bg.kycSvc != nil {
 			kycReconciler := kycsvc.NewKYCReconciler(bg.kycRepo, bg.cfKYCAdapter, bg.kycSvc)
-			go func() { // #nosec G118 -- bounded lock-release uses context.Background so release runs even after shutdown cancels ctx
+			go func() { // #nosec G118 -- bounded 5s lock-release uses context.WithoutCancel(ctx) so release completes during shutdown
 				ticker := time.NewTicker(60 * time.Second)
 				defer ticker.Stop()
 				for {
@@ -1172,7 +1172,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 							continue
 						}
 						n, rErr := kycReconciler.ReconcileBatch(jobCtx, 50)
-						relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+						relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 						_ = release(relCtx)
 						relCancel()
 						if rErr != nil && !errors.Is(rErr, context.Canceled) {
@@ -1188,7 +1188,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 	}
 
 	if bg.gamificationSvc != nil {
-		go func() { // #nosec G118 -- bounded lock-release uses context.Background so release runs even after shutdown cancels ctx
+		go func() { // #nosec G118 -- bounded 5s lock-release uses context.WithoutCancel(ctx) so release completes during shutdown
 			ticker := time.NewTicker(60 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -1201,7 +1201,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 						continue
 					}
 					n, rErr := bg.gamificationSvc.RecoverHeldHazardRewardsBatch(jobCtx, 100)
-					relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 					_ = release(relCtx)
 					relCancel()
 					if rErr != nil && !errors.Is(rErr, context.Canceled) {
@@ -1240,7 +1240,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 			// 6-minute run deadline bound worst-case Cashfree HTTP time below
 			// the lease without renewal.
 			defer func() {
-				releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer releaseCancel()
 				if releaseErr := release(releaseCtx); releaseErr != nil {
 					bg.logger.Warn("payment intent quarantine lease release failed", "err", releaseErr)
@@ -1292,7 +1292,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 	if bg.payoutDispatch != nil {
 		payoutLister := postgres.NewPayoutRepo(bg.maintPool, bg.financeSvc).WithTxRole(postgres.DBRoleMaint)
 		bg.logger.Info("payout status poller started", "interval", "5m", "stale_after", "10m")
-		go func() { // #nosec G118 -- bounded lock-release uses context.Background so release runs even after shutdown cancels ctx
+		go func() { // #nosec G118 -- bounded 5s lock-release uses context.WithoutCancel(ctx) so release completes during shutdown
 			ticker := time.NewTicker(5 * time.Minute)
 			defer ticker.Stop()
 			for {
@@ -1309,7 +1309,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 						continue
 					}
 					n, err := bg.payoutDispatch.PollStaleBatches(jobCtx, payoutLister, 10*time.Minute, 50)
-					relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 					_ = release(relCtx)
 					relCancel()
 					if err != nil && !errors.Is(err, context.Canceled) {
@@ -1324,7 +1324,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 
 	if bg.cfClient != nil && bg.paymentRepo != nil {
 		bg.logger.Info("cashfree refund poller started", "interval", "2m", "stale_after", "2m")
-		go func() { // #nosec G118 -- bounded lock-release uses context.Background so release runs even after shutdown cancels ctx
+		go func() { // #nosec G118 -- bounded 5s lock-release uses context.WithoutCancel(ctx) so release completes during shutdown
 			ticker := time.NewTicker(2 * time.Minute)
 			defer ticker.Stop()
 			for {
@@ -1352,7 +1352,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 					if err := job.RunRefundsOnly(jobCtx); err != nil && !errors.Is(err, context.Canceled) {
 						bg.logger.Error("cashfree refund poller finished with error", "err", err)
 					}
-					relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 					_ = release(relCtx)
 					relCancel()
 				}
@@ -1362,7 +1362,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 
 	if bg.paymentRepo != nil && bg.maintPool != nil {
 		bg.logger.Info("refund-correction exception sweep started", "interval", "2m")
-		go func() { // #nosec G118 -- bounded lock-release uses context.Background so release runs even after shutdown cancels ctx
+		go func() { // #nosec G118 -- bounded 5s lock-release uses context.WithoutCancel(ctx) so release completes during shutdown
 			ticker := time.NewTicker(2 * time.Minute)
 			defer ticker.Stop()
 			for {
@@ -1379,7 +1379,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 						continue
 					}
 					n, sweepErr := bg.paymentRepo.ReconcileUncapturedRefundCorrectionExceptions(jobCtx, 50)
-					relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 					_ = release(relCtx)
 					relCancel()
 					if sweepErr != nil && !errors.Is(sweepErr, context.Canceled) {
@@ -1394,7 +1394,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 
 	bg.logger.Info("ledger outbox worker started", "poll_interval", "30s", "batch_size", 50)
 
-	go func() { // #nosec G118 -- bounded lock-release uses context.Background so release runs even after shutdown cancels ctx
+	go func() { // #nosec G118 -- bounded 5s lock-release uses context.WithoutCancel(ctx) so release completes during shutdown
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -1411,7 +1411,7 @@ func runBackgroundWorkers(ctx context.Context, bg backgroundConfig) {
 					continue
 				}
 				processed, err := ledgerWorker.ProcessBatch(jobCtx, 50)
-				relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				_ = release(relCtx)
 				relCancel()
 				if err != nil && !errors.Is(err, context.Canceled) {

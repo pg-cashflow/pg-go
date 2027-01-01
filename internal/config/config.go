@@ -732,12 +732,15 @@ func validateProductionFrontendURL(raw string) error {
 	return nil
 }
 
+// readKeyPEMFile reads an administrator-configured secret key file path from env vars.
+// filepath.Clean does not defend against traversal on untrusted input; these paths come
+// strictly from operator-controlled deployment configuration (e.g. Render Secret Files).
 func readKeyPEMFile(path string) (string, bool) {
 	clean := filepath.Clean(path)
 	if !filepath.IsAbs(clean) || strings.ContainsRune(path, 0) {
 		return "", false
 	}
-	data, err := os.ReadFile(clean) // #nosec G304,G703 -- operator-configured absolute secret key file path validated with filepath.Clean
+	data, err := os.ReadFile(clean) // #nosec G304,G703 -- operator-controlled deployment env var pointing to absolute secret key file
 	if err != nil {
 		return "", false
 	}

@@ -1018,7 +1018,7 @@ func (r *PayoutRepo) TryLockBatchDispatch(ctx context.Context, batchID uuid.UUID
 	stopHeartbeat := make(chan struct{})
 	heartbeatDone := make(chan struct{})
 
-	go func() { // #nosec G118 -- bounded lease heartbeat renewal uses context.Background independently of caller cancellation
+	go func() { // #nosec G118 -- bounded 5s lease heartbeat uses context.WithoutCancel(txCtx) to preserve request values independently of caller cancel
 		defer close(heartbeatDone)
 		ticker := time.NewTicker(heartbeatInterval)
 		defer ticker.Stop()
@@ -1029,7 +1029,7 @@ func (r *PayoutRepo) TryLockBatchDispatch(ctx context.Context, batchID uuid.UUID
 			case <-leaseCtx.Done():
 				return
 			case <-ticker.C:
-				renewCtx, renewCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				renewCtx, renewCancel := context.WithTimeout(context.WithoutCancel(txCtx), 5*time.Second)
 				if scopedPropID != uuid.Nil {
 					renewCtx = requestscope.WithPropertyID(renewCtx, scopedPropID)
 				}
