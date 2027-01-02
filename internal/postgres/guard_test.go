@@ -67,6 +67,24 @@ func TestValidateRolesConfig_Production(t *testing.T) {
 		}
 	})
 
+	t.Run("fails when maintPool has passive paired-role inheritance", func(t *testing.T) {
+		badMaint := validMaint
+		badMaint.HasOwnRoleInherit = true
+		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "production")
+		if err == nil || !strings.Contains(err.Error(), "inherit_option must be false") {
+			t.Fatalf("expected inherit_option error, got: %v", err)
+		}
+	})
+
+	t.Run("fails when maintPool has passive pgapp_app USAGE inheritance", func(t *testing.T) {
+		badMaint := validMaint
+		badMaint.HasAppRoleUsage = true
+		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "production")
+		if err == nil || !strings.Contains(err.Error(), "USAGE must be false") {
+			t.Fatalf("expected USAGE error, got: %v", err)
+		}
+	})
+
 	t.Run("fails when maintPool has INHERIT", func(t *testing.T) {
 		badMaint := validMaint
 		badMaint.RoleInherit = true

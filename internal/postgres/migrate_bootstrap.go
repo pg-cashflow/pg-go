@@ -91,6 +91,13 @@ BEGIN
                 'pre-201 bootstrap aborted: wrapper % has unexpected attributes (login=%, inherit=%, super=%, createdb=%, createrole=%, repl=%, bypassrls=%)',
                 v_wrapper, v_canlogin, v_inherit, v_super, v_createdb, v_createrole, v_repl, v_bypass;
         END IF;
+
+        IF EXISTS (
+            SELECT 1 FROM pg_catalog.pg_tables
+             WHERE schemaname = 'public' AND tableowner = v_wrapper
+        ) THEN
+            RAISE EXCEPTION 'pre-201 bootstrap aborted: wrapper % must not own tables in public schema', v_wrapper;
+        END IF;
     END LOOP;
 
     -- 3. Grant the 5 exact membership edges only if absent (never silently repair drift).
@@ -181,7 +188,9 @@ BEGIN
            (
                r.rolname IN ('pgapp_app_login', 'pgapp_worker_login', 'pgapp_maint_login')
                AND g.rolname = current_user
-               AND g.rolname NOT LIKE 'pgapp_%'
+               AND g.rolname NOT LIKE 'pgapp\_%' ESCAPE '\'
+               AND g.rolcreaterole = TRUE
+               AND g.rolsuper = FALSE
                AND m.admin_option = TRUE
                AND m.inherit_option = FALSE
                AND m.set_option = FALSE

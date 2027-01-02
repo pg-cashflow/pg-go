@@ -18,14 +18,17 @@ type RoleInfo struct {
 	BypassRLS           bool
 	IsTableOwner        bool
 	HasOwnRoleSet       bool
+	HasOwnRoleInherit   bool
 	HasAppRoleSet       bool
+	HasAppRoleUsage     bool
 	HasAppRoleMember    bool
 	HasAdminOption      bool
 	HasUnexpectedMember bool
 }
 
 // QueryRoleInfo inspects the connection role, session_user attributes, ownership,
-// SET ROLE capability (direct and indirect), ADMIN OPTION, and unexpected memberships.
+// SET ROLE capability (direct and indirect), passive USAGE/INHERIT status, ADMIN OPTION,
+// and unexpected memberships.
 func QueryRoleInfo(ctx context.Context, pool *pgxpool.Pool) (RoleInfo, error) {
 	var info RoleInfo
 	query := `
@@ -41,13 +44,25 @@ func QueryRoleInfo(ctx context.Context, pool *pgxpool.Pool) (RoleInfo, error) {
 		              AND (tableowner = current_user OR tableowner = session_user)
 		       ),
 		       COALESCE((
+		           SELECT COUNT(*) = 1 AND BOOL_AND(m.set_option = true AND m.inherit_option = false AND m.admin_option = false)
+		             FROM pg_catalog.pg_auth_members m
+		             JOIN pg_catalog.pg_roles target ON target.oid = m.roleid
+		             JOIN pg_catalog.pg_roles member ON member.oid = m.member
+		            WHERE member.rolname = session_user
+		              AND (
+		                  (session_user = 'pgapp_app_login'    AND target.rolname = 'pgapp_app') OR
+		                  (session_user = 'pgapp_worker_login' AND target.rolname = 'pgapp_worker') OR
+		                  (session_user = 'pgapp_maint_login'  AND target.rolname = 'pgapp_maint')
+		              )
+		       ), false),
+		       COALESCE((
 		           SELECT EXISTS (
 		               SELECT 1
 		                 FROM pg_catalog.pg_auth_members m
 		                 JOIN pg_catalog.pg_roles target ON target.oid = m.roleid
 		                 JOIN pg_catalog.pg_roles member ON member.oid = m.member
 		                WHERE member.rolname = session_user
-		                  AND m.set_option = true
+		                  AND m.inherit_option = true
 		                  AND (
 		                      (session_user = 'pgapp_app_login'    AND target.rolname = 'pgapp_app') OR
 		                      (session_user = 'pgapp_worker_login' AND target.rolname = 'pgapp_worker') OR
@@ -56,6 +71,7 @@ func QueryRoleInfo(ctx context.Context, pool *pgxpool.Pool) (RoleInfo, error) {
 		           )
 		       ), false),
 		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'SET') FROM pg_roles WHERE rolname = 'pgapp_app'), false),
+		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'USAGE') FROM pg_roles WHERE rolname = 'pgapp_app'), false),
 		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'MEMBER') FROM pg_roles WHERE rolname = 'pgapp_app'), false),
 		       COALESCE((
 		           SELECT EXISTS (
@@ -92,7 +108,9 @@ func QueryRoleInfo(ctx context.Context, pool *pgxpool.Pool) (RoleInfo, error) {
 		&info.BypassRLS,
 		&info.IsTableOwner,
 		&info.HasOwnRoleSet,
+		&info.HasOwnRoleInherit,
 		&info.HasAppRoleSet,
+		&info.HasAppRoleUsage,
 		&info.HasAppRoleMember,
 		&info.HasAdminOption,
 		&info.HasUnexpectedMember,
@@ -206,6 +224,12 @@ func validateSplitLoginPool(poolLabel string, info RoleInfo, wantLogin, appEnv s
 	}
 	if !info.HasOwnRoleSet {
 		return fmt.Errorf("%s role '%s' must have SET membership in its paired privilege role", poolLabel, wantLogin)
+	}
+	if info.HasOwnRoleInherit {
+		return fmt.Errorf("%s role '%s' must not passively inherit paired privilege role (inherit_option must be false)", poolLabel, wantLogin)
+	}
+	if info.HasAppRoleUsage {
+		return fmt.Errorf("%s role '%s' must not passively inherit 'pgapp_app' privileges (USAGE must be false)", poolLabel, wantLogin)
 	}
 	if !info.HasAppRoleMember || !info.HasAppRoleSet {
 		return fmt.Errorf("%s role must have SET membership in 'pgapp_app' for scoped transactions", poolLabel)

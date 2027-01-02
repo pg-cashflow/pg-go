@@ -153,7 +153,9 @@ func QueryADR040MembershipEdges(ctx context.Context, pool *pgxpool.Pool) ([]Role
 		   AND NOT (
 		        r.rolname IN ('pgapp_app_login', 'pgapp_worker_login', 'pgapp_maint_login')
 		        AND g.rolname = current_user
-		        AND g.rolname NOT LIKE 'pgapp_%'
+		        AND g.rolname NOT LIKE 'pgapp\_%' ESCAPE '\'
+		        AND g.rolcreaterole = TRUE
+		        AND g.rolsuper = FALSE
 		        AND m.admin_option = TRUE
 		        AND m.inherit_option = FALSE
 		        AND m.set_option = FALSE
