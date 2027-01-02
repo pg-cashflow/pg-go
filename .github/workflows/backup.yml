@@ -17,10 +17,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install pg_dump, age, and rclone
+      - name: Install pg_dump (PG 18), age, and rclone
         run: |
           sudo apt-get update
-          sudo apt-get install -y postgresql-client rclone gzip age
+          sudo apt-get install -y curl ca-certificates rclone gzip age postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-18
+          echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
+          /usr/lib/postgresql/18/bin/pg_dump --version
+          /usr/lib/postgresql/18/bin/pg_restore --version
+          /usr/lib/postgresql/18/bin/psql --version
+          /usr/lib/postgresql/18/bin/pg_dump --version | grep -qE ' 18\.'
 
       - name: Dump, gzip, encrypt, and upload to R2
         env:
