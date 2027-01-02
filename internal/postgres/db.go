@@ -187,11 +187,17 @@ func NewSearchPoolWithIdentity(ctx context.Context, databaseURL string, expected
 	return pool, nil
 }
 
-// Migrate applies pending *.sql files from dir in lexical order.
+// Migrate applies pending *.sql files from dir in lexical order with default (safe) options.
+// Ordinary application startup calls Migrate(), which never mutates cluster-wide LOGIN flags.
+func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
+	return MigrateWithOptions(ctx, pool, dir, MigrateOptions{})
+}
+
+// MigrateWithOptions applies pending *.sql files from dir in lexical order.
 // Serializes concurrent migrations across processes or concurrent test packages
 // using transaction-scoped advisory locks (0x50474D4947524154 / 'PGMIGRAT'),
 // ensuring full compatibility with both direct connections and PgBouncer transaction-mode pooling.
-func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
+func MigrateWithOptions(ctx context.Context, pool *pgxpool.Pool, dir string, opts MigrateOptions) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire conn for migration: %w", err)
@@ -213,6 +219,12 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 	// already-applied migration is detected instead of being silently ignored.
 	if _, err := conn.Exec(ctx, `ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT`); err != nil {
 		return fmt.Errorf("add schema_migrations.checksum: %w", err)
+	}
+
+	// Record durable fresh-install marker strictly when schema_migrations is empty so
+	// partial fresh installs can safely retry while existing upgrades cannot opt in (ADR-040).
+	if err := ensureBootstrapMarkerTable(ctx, conn, migrationLockID); err != nil {
+		return err
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -317,6 +329,12 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, dir string) error {
 		if err := validateMigrationTransactionBoundaries(name, string(body)); err != nil {
 			_ = tx.Rollback(ctx)
 			return err
+		}
+		if name == migration201Version {
+			if err := runPre201FreshInstallBootstrapTx(ctx, tx, opts); err != nil {
+				_ = tx.Rollback(ctx)
+				return err
+			}
 		}
 		execSQL := stripGrandfatheredTopLevelTx(name, string(body))
 		if _, err := tx.Exec(ctx, execSQL); err != nil {

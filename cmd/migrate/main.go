@@ -18,6 +18,7 @@ import (
 
 func main() {
 	urlFlag := flag.String("url", "", "database URL to run migrations against (overrides environment)")
+	bootstrapNoLogin := flag.Bool("bootstrap-nologin-privilege-roles", false, "fresh installs only: create/verify dormant *_login wrappers and set pgapp_app/worker/maint to NOLOGIN before migration 201 (ADR-040)")
 	flag.Parse()
 	if err := godotenv.Load(); err != nil && !os.IsNotExist(err) {
 		log.Printf("warning: error loading .env: %v", err)
@@ -66,7 +67,9 @@ func main() {
 			dir = filepath.Join("..", "..", "migrations")
 		}
 	}
-	if err := postgres.Migrate(ctx, pool, dir); err != nil {
+	if err := postgres.MigrateWithOptions(ctx, pool, dir, postgres.MigrateOptions{
+		BootstrapNoLoginPrivilegeRoles: *bootstrapNoLogin,
+	}); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("migrations applied")
