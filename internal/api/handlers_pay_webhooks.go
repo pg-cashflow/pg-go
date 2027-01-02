@@ -21,6 +21,7 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/domain"
 	"github.com/pg-cashflow/pg-go/internal/payment"
 	"github.com/pg-cashflow/pg-go/internal/postgres"
+	"github.com/pg-cashflow/pg-go/internal/requestscope"
 )
 
 const (
@@ -860,15 +861,19 @@ func (h *Handlers) handleDisputeWebhook(c *gin.Context, disp cashfree.DisputeWeb
 
 	firstSeen := false
 	if h.Pool != nil {
-		err := postgres.WithinTx(ctx, h.Pool, func(tx pgx.Tx) error {
+		txCtx := ctx
+		if propID != uuid.Nil {
+			txCtx = requestscope.WithPropertyID(ctx, propID)
+		}
+		err := postgres.WithinTx(txCtx, h.Pool, func(tx pgx.Tx) error {
 			var recordErr error
 			firstSeen, recordErr = postgres.NewPaymentRepo(tx).RecordProcessedEvent(
-				ctx, "cashfree", "DISPUTE_STATUS", disputeID, disputeStatus,
+				txCtx, "cashfree", "DISPUTE_STATUS", disputeID, disputeStatus,
 			)
 			if recordErr != nil || !firstSeen || propID == uuid.Nil {
 				return recordErr
 			}
-			return postgres.NewOutboxRepo(tx).InsertOutboxEventTx(ctx, tx, &domain.OutboxEvent{
+			return postgres.NewOutboxRepo(tx).InsertOutboxEventTx(txCtx, tx, &domain.OutboxEvent{
 				EventType:  string(domain.EvtPaymentDisputed),
 				PropertyID: propID,
 				TenantID:   tenantID,

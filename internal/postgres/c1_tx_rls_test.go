@@ -225,6 +225,88 @@ func TestC1_FailClosedBeforeTx(t *testing.T) {
 			t.Fatalf("got err=%v, want ErrPropertyScopeMismatch", err)
 		}
 	})
+
+	t.Run("InsertJournal_empty_lines_noop", func(t *testing.T) {
+		if err := fRepo.InsertJournal(context.Background(), nil); err != nil {
+			t.Fatalf("got err=%v, want nil", err)
+		}
+	})
+
+	t.Run("InsertJournal_missing_scope", func(t *testing.T) {
+		err := fRepo.InsertJournal(context.Background(), []domain.JournalLine{
+			{ID: uuid.New(), PropertyID: uuid.Nil, AccountCode: domain.AcctBank, DebitPaise: 100},
+			{ID: uuid.New(), PropertyID: uuid.Nil, AccountCode: domain.AcctRentRevenue, CreditPaise: 100},
+		})
+		if !errors.Is(err, ErrPropertyScopeMissing) {
+			t.Fatalf("got err=%v, want ErrPropertyScopeMissing", err)
+		}
+	})
+
+	t.Run("InsertJournal_line_nil_property_after_valid_first", func(t *testing.T) {
+		err := fRepo.InsertJournal(ctxA, []domain.JournalLine{
+			{ID: uuid.New(), PropertyID: propA, AccountCode: domain.AcctBank, DebitPaise: 100},
+			{ID: uuid.New(), PropertyID: uuid.Nil, AccountCode: domain.AcctRentRevenue, CreditPaise: 100},
+		})
+		if !errors.Is(err, ErrPropertyScopeMissing) {
+			t.Fatalf("got err=%v, want ErrPropertyScopeMissing", err)
+		}
+	})
+
+	t.Run("InsertJournal_mismatch_ctx", func(t *testing.T) {
+		err := fRepo.InsertJournal(ctxA, []domain.JournalLine{
+			{ID: uuid.New(), PropertyID: propB, AccountCode: domain.AcctBank, DebitPaise: 100},
+			{ID: uuid.New(), PropertyID: propB, AccountCode: domain.AcctRentRevenue, CreditPaise: 100},
+		})
+		if !errors.Is(err, ErrPropertyScopeMismatch) {
+			t.Fatalf("got err=%v, want ErrPropertyScopeMismatch", err)
+		}
+	})
+
+	t.Run("InsertJournal_mixed_line_properties", func(t *testing.T) {
+		err := fRepo.InsertJournal(context.Background(), []domain.JournalLine{
+			{ID: uuid.New(), PropertyID: propA, AccountCode: domain.AcctBank, DebitPaise: 100},
+			{ID: uuid.New(), PropertyID: propB, AccountCode: domain.AcctRentRevenue, CreditPaise: 100},
+		})
+		if !errors.Is(err, ErrPropertyScopeMismatch) {
+			t.Fatalf("got err=%v, want ErrPropertyScopeMismatch", err)
+		}
+	})
+
+	t.Run("SaveTieOut_missing_scope_leaves_id_unmodified", func(t *testing.T) {
+		tieOut := &domain.PeriodTieOut{
+			PropertyID:  uuid.Nil,
+			PeriodMonth: "2026-10",
+			Status:      "open",
+		}
+		err := fRepo.SaveTieOut(context.Background(), tieOut)
+		if !errors.Is(err, ErrPropertyScopeMissing) {
+			t.Fatalf("got err=%v, want ErrPropertyScopeMissing", err)
+		}
+		if tieOut.ID != uuid.Nil {
+			t.Fatalf("SaveTieOut mutated ID to %v on missing-scope failure, want uuid.Nil", tieOut.ID)
+		}
+	})
+
+	t.Run("SaveTieOut_mismatch_leaves_id_unmodified", func(t *testing.T) {
+		tieOut := &domain.PeriodTieOut{
+			PropertyID:  propB,
+			PeriodMonth: "2026-10",
+			Status:      "open",
+		}
+		err := fRepo.SaveTieOut(ctxA, tieOut)
+		if !errors.Is(err, ErrPropertyScopeMismatch) {
+			t.Fatalf("got err=%v, want ErrPropertyScopeMismatch", err)
+		}
+		if tieOut.ID != uuid.Nil {
+			t.Fatalf("SaveTieOut mutated ID to %v on mismatch failure, want uuid.Nil", tieOut.ID)
+		}
+	})
+
+	t.Run("SaveTieOut_nil_struct", func(t *testing.T) {
+		if err := fRepo.SaveTieOut(ctxA, nil); err == nil {
+			t.Fatal("expected error for nil PeriodTieOut")
+		}
+	})
 }
 
 // TestC1_NoRawPoolBegin asserts that none of the C-1 repository files retain raw

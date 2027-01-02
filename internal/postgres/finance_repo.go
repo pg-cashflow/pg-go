@@ -336,14 +336,27 @@ func (r *FinanceRepo) InsertJournal(ctx context.Context, lines []domain.JournalL
 	if len(lines) == 0 {
 		return nil
 	}
+	propID := lines[0].PropertyID
+	for _, l := range lines {
+		if l.PropertyID == uuid.Nil {
+			return ErrPropertyScopeMissing
+		}
+		if l.PropertyID != propID {
+			return ErrPropertyScopeMismatch
+		}
+	}
+	txCtx, err := resolveAppPropertyScope(ctx, r.txRole, propID)
+	if err != nil {
+		return err
+	}
 	if r.pool == nil {
 		return fmt.Errorf("InsertJournal requires transactional pool access, got nil pool")
 	}
 
-	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo", func(tx pgx.Tx) error {
+	return withinConfiguredTx(txCtx, r.pool, r.txRole, "finance_repo", func(tx pgx.Tx) error {
 		firstLine := lines[0]
 		compareExisting := func() (bool, error) {
-			existingRows, err := tx.Query(ctx, `
+			existingRows, err := tx.Query(txCtx, `
 				SELECT id, line_kind, account_code, debit_paise, credit_paise 
 				FROM financial_journal_entries 
 				WHERE source_type=$1 AND source_id=$2`, firstLine.SourceType, firstLine.SourceID)
@@ -395,17 +408,17 @@ func (r *FinanceRepo) InsertJournal(ctx context.Context, lines []domain.JournalL
 		// F-P2-05: Use a savepoint around the insert loop so a concurrent identical retry
 		// hitting SQLSTATE 23505 can roll back the subtransaction, re-read the committed
 		// rows, and accurately return ErrDuplicateIdempotency (not ErrIdempotencyConflict).
-		if _, err := tx.Exec(ctx, `SAVEPOINT sp_insert_journal`); err != nil {
+		if _, err := tx.Exec(txCtx, `SAVEPOINT sp_insert_journal`); err != nil {
 			return mapLedgerPgErr(err)
 		}
 		for _, l := range lines {
-			_, err := tx.Exec(ctx, `
+			_, err := tx.Exec(txCtx, `
 				INSERT INTO financial_journal_entries (id, property_id, account_code, debit_paise, credit_paise, source_type, source_id, line_kind, occurred_at)
 				VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 				l.ID, l.PropertyID, l.AccountCode, l.DebitPaise, l.CreditPaise, l.SourceType, l.SourceID, l.LineKind, l.OccurredAt)
 			if err != nil {
 				if isUnique(err) {
-					if _, rbErr := tx.Exec(ctx, `ROLLBACK TO SAVEPOINT sp_insert_journal`); rbErr != nil {
+					if _, rbErr := tx.Exec(txCtx, `ROLLBACK TO SAVEPOINT sp_insert_journal`); rbErr != nil {
 						return mapLedgerPgErr(rbErr)
 					}
 					if found, cmpErr := compareExisting(); found || cmpErr != nil {
@@ -576,17 +589,24 @@ func (r *FinanceRepo) GetTieOut(ctx context.Context, propertyID uuid.UUID, perio
 }
 
 func (r *FinanceRepo) SaveTieOut(ctx context.Context, t *domain.PeriodTieOut) error {
+	if t == nil {
+		return errors.New("period tie-out is required")
+	}
+	txCtx, err := resolveAppPropertyScope(ctx, r.txRole, t.PropertyID)
+	if err != nil {
+		return err
+	}
 	if t.ID == uuid.Nil {
 		t.ID = uuid.New()
 	}
 	b, _ := json.Marshal(t.Items)
-	return withinConfiguredTx(ctx, r.pool, r.txRole, "finance_repo", func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext(format('ledger-period:%s:%s', $1::text, $2::text)))`, t.PropertyID, t.PeriodMonth); err != nil {
+	return withinConfiguredTx(txCtx, r.pool, r.txRole, "finance_repo", func(tx pgx.Tx) error {
+		if _, err := tx.Exec(txCtx, `SELECT pg_advisory_xact_lock(hashtext(format('ledger-period:%s:%s', $1::text, $2::text)))`, t.PropertyID, t.PeriodMonth); err != nil {
 			return err
 		}
 		if t.Status == "closed" {
 			var liveLedger int64
-			if err := tx.QueryRow(ctx, `
+			if err := tx.QueryRow(txCtx, `
 				SELECT COALESCE(SUM(credit_paise) - SUM(debit_paise), 0)
 				FROM financial_journal_entries
 				WHERE property_id = $1
@@ -601,7 +621,7 @@ func (r *FinanceRepo) SaveTieOut(ctx context.Context, t *domain.PeriodTieOut) er
 					t.PeriodMonth, liveLedger, t.ReconTotalPaise, domain.ErrPeriodClosed)
 			}
 		}
-		_, err := tx.Exec(ctx, `
+		_, err := tx.Exec(txCtx, `
 			INSERT INTO period_tie_outs (id, property_id, period_month, recon_total_paise, ledger_total_paise, difference_paise, bridge_json, status, closed_at, updated_at)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
 			ON CONFLICT (property_id, period_month) DO UPDATE SET

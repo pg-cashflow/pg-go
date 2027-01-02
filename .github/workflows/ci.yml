@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main, staging, develop, div_dev]
   workflow_dispatch:
+    inputs:
+      react_ref:
+        description: 'Optional explicit commit SHA or branch for paired pg-react checkout'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -32,12 +37,57 @@ jobs:
           path: pg-go
           persist-credentials: false
 
+      - name: Resolve Paired pg-react Ref
+        id: react-ref
+        env:
+          INPUT_REACT_REF: ${{ inputs.react_ref }}
+          TARGET_BRANCH: ${{ github.base_ref || github.ref_name }}
+        run: |
+          if [ -n "$INPUT_REACT_REF" ]; then
+            TRIMMED_REF="$(printf '%s' "$INPUT_REACT_REF" | tr -d '[:space:]')"
+            if [ -z "$TRIMMED_REF" ] || [ "$TRIMMED_REF" != "$INPUT_REACT_REF" ]; then
+              echo "ERROR: inputs.react_ref must not contain leading/trailing or embedded whitespace."
+              exit 1
+            fi
+            if ! printf '%s' "$TRIMMED_REF" | grep -Eq '^[A-Za-z0-9._/-]+$' || \
+               printf '%s' "$TRIMMED_REF" | grep -Eq '(^-|\.\.|//|\.$|\.lock$|^/)'; then
+              echo "ERROR: inputs.react_ref contains disallowed characters or invalid git ref format."
+              exit 1
+            fi
+            RESOLVED_REF="$TRIMMED_REF"
+          else
+            case "$TARGET_BRANCH" in
+              div_dev|develop)
+                RESOLVED_REF="div_dev"
+                ;;
+              main)
+                RESOLVED_REF="main"
+                ;;
+              staging)
+                echo "ERROR: pg-react has no staging branch; staging requires explicit workflow_dispatch inputs.react_ref."
+                exit 1
+                ;;
+              *)
+                echo "ERROR: unsupported target branch '${TARGET_BRANCH}'; refusing to guess paired pg-react ref."
+                exit 1
+                ;;
+            esac
+          fi
+          echo "Resolved paired pg-react ref: ${RESOLVED_REF} (target_branch=${TARGET_BRANCH})"
+          DELIM="EOF_$(openssl rand -hex 8)"
+          {
+            echo "ref<<${DELIM}"
+            echo "${RESOLVED_REF}"
+            echo "${DELIM}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Checkout pg-react
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: pg-cashflow/pg-react
           ref: ${{ github.event.pull_request.base.ref || github.ref_name }}
           path: pg-react
+          ref: ${{ steps.react-ref.outputs.ref }}
           token: ${{ secrets.GH_PAT }}
           persist-credentials: false
 
