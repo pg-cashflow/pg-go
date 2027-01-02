@@ -128,7 +128,7 @@ Populate `/opt/pg-app/.env` with the values defined in the Environment Variables
 Execute schema migration before starting the web server. Use the direct unpooled database URL:
 
 ```bash
-sudo -u pgapp /opt/pg-app/migrate up
+sudo -u pgapp /opt/pg-app/migrate
 ```
 
 ### 4.4 Sudoers Configuration
@@ -212,7 +212,7 @@ sudo systemctl enable --now cloudflared
 
 3. **Verify Health Endpoint:**
    ```bash
-   curl -i http://127.0.0.1:8080/health
+   curl -i http://127.0.0.1:8080/healthz
    ```
    Expected response: HTTP 200 OK.
 
@@ -237,14 +237,11 @@ sudo systemctl enable --now cloudflared
 
 ### 6.2 Database Migration Rollback
 
-1. Execute migration down step:
-   ```bash
-   sudo -u pgapp /opt/pg-app/migrate down 1
-   ```
-2. Restart application service:
-   ```bash
-   sudo systemctl restart pg-app.service
-   ```
+`cmd/migrate` is **forward-only** and does **not** support `down` subcommands (unexpected positional arguments are rejected). To recover from a bad migration:
+
+1. Stop the application service (`sudo systemctl stop pg-app.service`) and disable affected job timers to halt writes.
+2. Either apply a reviewed **forward-fix migration** (preferred for additive/reversible changes) or restore the database using **Neon PITR** to a timestamp immediately before the migration ran (verify roles, grants, RLS, and ledger invariants before resuming traffic).
+3. Restart the application service (`sudo systemctl start pg-app.service`) and verify `GET /healthz`.
 
 ---
 

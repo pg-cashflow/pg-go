@@ -16,10 +16,20 @@ import (
 	"github.com/pg-cashflow/pg-go/internal/postgres"
 )
 
+func validateMigrateArgs(args []string) error {
+	if len(args) > 0 {
+		return fmt.Errorf("cmd/migrate is forward-only and rejects unsupported positional arguments %v; use Neon PITR or a forward-fix migration for rollback", args)
+	}
+	return nil
+}
+
 func main() {
 	urlFlag := flag.String("url", "", "database URL to run migrations against (overrides environment)")
 	bootstrapNoLogin := flag.Bool("bootstrap-nologin-privilege-roles", false, "fresh installs only: create/verify dormant *_login wrappers and set pgapp_app/worker/maint to NOLOGIN before migration 201 (ADR-040)")
 	flag.Parse()
+	if err := validateMigrateArgs(flag.Args()); err != nil {
+		log.Fatal(err)
+	}
 	if err := godotenv.Load(); err != nil && !os.IsNotExist(err) {
 		log.Printf("warning: error loading .env: %v", err)
 	}
