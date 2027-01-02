@@ -146,13 +146,20 @@ func ValidateStartupRoles(ctx context.Context, maintPool, appPool *pgxpool.Pool,
 }
 
 // ValidateMaintBootstrapRoleInfo checks that a RoleInfo and privileged-membership flag
-// satisfy the strict pgapp_maint boundary required by cmd/mfa-bootstrap.
+// satisfy the strict ADR-040 pgapp_maint_login boundary required by cmd/mfa-bootstrap.
+// Legacy direct login as pgapp_maint is unconditionally rejected (no fallback).
 func ValidateMaintBootstrapRoleInfo(info RoleInfo, hasUnauthorizedRoleMember bool) error {
-	if info.SessionUser != "pgapp_maint" {
-		return fmt.Errorf("mfa-bootstrap requires session_user 'pgapp_maint', got %q", info.SessionUser)
+	if info.SessionUser != DBRoleMaintLogin {
+		return fmt.Errorf("mfa-bootstrap requires session_user '%s', got %q", DBRoleMaintLogin, info.SessionUser)
 	}
-	if info.RoleName != "pgapp_maint" {
-		return fmt.Errorf("mfa-bootstrap requires current_user 'pgapp_maint', got %q", info.RoleName)
+	if info.RoleName != DBRoleMaintLogin {
+		return fmt.Errorf("mfa-bootstrap requires startup current_user '%s', got %q", DBRoleMaintLogin, info.RoleName)
+	}
+	if !info.CanLogin {
+		return fmt.Errorf("mfa-bootstrap role '%s' must have LOGIN attribute", DBRoleMaintLogin)
+	}
+	if info.RoleInherit {
+		return fmt.Errorf("mfa-bootstrap role '%s' must be NOINHERIT", DBRoleMaintLogin)
 	}
 	if info.IsSuperuser {
 		return errors.New("mfa-bootstrap role must not be superuser")
@@ -163,14 +170,30 @@ func ValidateMaintBootstrapRoleInfo(info RoleInfo, hasUnauthorizedRoleMember boo
 	if info.IsTableOwner {
 		return errors.New("mfa-bootstrap role must not own tables in public schema")
 	}
+	if info.HasOwnRoleInherit {
+		return fmt.Errorf("mfa-bootstrap role '%s' must not passively inherit 'pgapp_maint' (inherit_option must be false)", DBRoleMaintLogin)
+	}
+	if !info.HasOwnRoleSet {
+		return fmt.Errorf("mfa-bootstrap role '%s' must have SET membership in 'pgapp_maint' (INHERIT FALSE, SET TRUE, ADMIN FALSE)", DBRoleMaintLogin)
+	}
+	if info.HasAppRoleUsage {
+		return fmt.Errorf("mfa-bootstrap role '%s' must not passively inherit 'pgapp_app' privileges (USAGE must be false)", DBRoleMaintLogin)
+	}
+	if info.HasAdminOption {
+		return fmt.Errorf("mfa-bootstrap role '%s' must not hold ADMIN OPTION on any membership", DBRoleMaintLogin)
+	}
+	if info.HasUnexpectedMember {
+		return fmt.Errorf("mfa-bootstrap role '%s' has unexpected role membership(s)", DBRoleMaintLogin)
+	}
 	if hasUnauthorizedRoleMember {
 		return errors.New("mfa-bootstrap role must not have SET ROLE membership in privileged, superuser, or BYPASSRLS roles")
 	}
 	return nil
 }
 
-// ValidateMaintBootstrapRole verifies against PostgreSQL that the pool is connected as pgapp_maint
-// without superuser, BYPASSRLS, table ownership, or unauthorized privileged role memberships.
+// ValidateMaintBootstrapRole verifies against PostgreSQL that the pool is connected as
+// pgapp_maint_login (ADR-040) without superuser, BYPASSRLS, table ownership, passive
+// inheritance, ADMIN OPTION, or unauthorized privileged role memberships.
 func ValidateMaintBootstrapRole(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return errors.New("nil database pool")

@@ -433,15 +433,26 @@ func TestValidateWorkerRoleConfig(t *testing.T) {
 
 func TestValidateMaintBootstrapRoleInfo(t *testing.T) {
 	valid := RoleInfo{
-		RoleName:     "pgapp_maint",
-		SessionUser:  "pgapp_maint",
-		IsSuperuser:  false,
-		BypassRLS:    false,
-		IsTableOwner: false,
+		RoleName:         DBRoleMaintLogin,
+		SessionUser:      DBRoleMaintLogin,
+		CanLogin:         true,
+		RoleInherit:      false,
+		IsSuperuser:      false,
+		BypassRLS:        false,
+		IsTableOwner:     false,
+		HasOwnRoleSet:    true,
+		HasAppRoleSet:    true,
+		HasAppRoleMember: true,
 	}
 
 	if err := ValidateMaintBootstrapRoleInfo(valid, false); err != nil {
-		t.Fatalf("expected valid pgapp_maint role to pass, got: %v", err)
+		t.Fatalf("expected valid pgapp_maint_login role to pass, got: %v", err)
+	}
+
+	with := func(fn func(*RoleInfo)) RoleInfo {
+		c := valid
+		fn(&c)
+		return c
 	}
 
 	cases := []struct {
@@ -451,9 +462,19 @@ func TestValidateMaintBootstrapRoleInfo(t *testing.T) {
 		wantSub   string
 	}{
 		{
-			name:    "rejects mismatched session_user (SET ROLE)",
-			info:    RoleInfo{RoleName: "pgapp_maint", SessionUser: "neondb_owner"},
+			name:    "rejects legacy direct pgapp_maint login (no fallback)",
+			info:    with(func(r *RoleInfo) { r.RoleName = "pgapp_maint"; r.SessionUser = "pgapp_maint" }),
+			wantSub: "pgapp_maint_login",
+		},
+		{
+			name:    "rejects mismatched session_user",
+			info:    with(func(r *RoleInfo) { r.SessionUser = "neondb_owner" }),
 			wantSub: "session_user",
+		},
+		{
+			name:    "rejects mismatched startup current_user (SET ROLE already active)",
+			info:    with(func(r *RoleInfo) { r.RoleName = "pgapp_maint" }),
+			wantSub: "startup current_user",
 		},
 		{
 			name:    "rejects neondb_owner",
@@ -461,24 +482,59 @@ func TestValidateMaintBootstrapRoleInfo(t *testing.T) {
 			wantSub: "session_user",
 		},
 		{
-			name:    "rejects pgapp_app",
-			info:    RoleInfo{RoleName: "pgapp_app", SessionUser: "pgapp_app"},
+			name:    "rejects pgapp_app_login",
+			info:    with(func(r *RoleInfo) { r.RoleName = DBRoleAppLogin; r.SessionUser = DBRoleAppLogin }),
 			wantSub: "session_user",
 		},
 		{
+			name:    "rejects wrapper with CanLogin=false",
+			info:    with(func(r *RoleInfo) { r.CanLogin = false }),
+			wantSub: "LOGIN attribute",
+		},
+		{
+			name:    "rejects wrapper with RoleInherit=true",
+			info:    with(func(r *RoleInfo) { r.RoleInherit = true }),
+			wantSub: "NOINHERIT",
+		},
+		{
 			name:    "rejects superuser",
-			info:    RoleInfo{RoleName: "pgapp_maint", SessionUser: "pgapp_maint", IsSuperuser: true},
+			info:    with(func(r *RoleInfo) { r.IsSuperuser = true }),
 			wantSub: "superuser",
 		},
 		{
 			name:    "rejects bypassrls",
-			info:    RoleInfo{RoleName: "pgapp_maint", SessionUser: "pgapp_maint", BypassRLS: true},
+			info:    with(func(r *RoleInfo) { r.BypassRLS = true }),
 			wantSub: "BYPASSRLS",
 		},
 		{
 			name:    "rejects table owner",
-			info:    RoleInfo{RoleName: "pgapp_maint", SessionUser: "pgapp_maint", IsTableOwner: true},
+			info:    with(func(r *RoleInfo) { r.IsTableOwner = true }),
 			wantSub: "own tables",
+		},
+		{
+			name:    "rejects missing SET membership in pgapp_maint",
+			info:    with(func(r *RoleInfo) { r.HasOwnRoleSet = false }),
+			wantSub: "SET membership",
+		},
+		{
+			name:    "rejects passive inherit_option on paired role",
+			info:    with(func(r *RoleInfo) { r.HasOwnRoleInherit = true }),
+			wantSub: "inherit_option must be false",
+		},
+		{
+			name:    "rejects passive USAGE on pgapp_app",
+			info:    with(func(r *RoleInfo) { r.HasAppRoleUsage = true }),
+			wantSub: "USAGE must be false",
+		},
+		{
+			name:    "rejects ADMIN OPTION on wrapper membership",
+			info:    with(func(r *RoleInfo) { r.HasAdminOption = true }),
+			wantSub: "ADMIN OPTION",
+		},
+		{
+			name:    "rejects unexpected role membership",
+			info:    with(func(r *RoleInfo) { r.HasUnexpectedMember = true }),
+			wantSub: "unexpected role membership",
 		},
 		{
 			name:      "rejects unauthorized SET ROLE membership",
