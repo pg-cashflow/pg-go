@@ -27,6 +27,20 @@ func main() {
 	if err := cfg.ValidateForRealDeployment(); err != nil {
 		log.Fatal(err)
 	}
+	sanitizedDBs, err := cfg.ValidateDBEnvironmentIdentity()
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, dbInfo := range sanitizedDBs {
+		slog.Info("db identity pre-connect verified",
+			"app_env", cfg.AppEnv,
+			"pool_role", dbInfo.PoolRole,
+			"db_host", dbInfo.Host,
+			"db_name", dbInfo.Database,
+			"db_user", dbInfo.User,
+			"sslmode", dbInfo.SSLMode,
+		)
+	}
 	for _, w := range cfg.ValidateWarnings() {
 		slog.Warn(w)
 	}

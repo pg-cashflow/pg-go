@@ -132,56 +132,99 @@ func initPlatformOpsPool(
 	return appPool, false, nil
 }
 
+func expectedDBIdentity(cfg *config.Config, poolRole, expectedUser string) *postgres.ExpectedDBIdentity {
+	if cfg == nil || !cfg.DBIdentityExpectationEnabled() {
+		return nil
+	}
+	return &postgres.ExpectedDBIdentity{
+		AppEnv:       normalizeAppEnv(cfg.AppEnv),
+		PoolRole:     poolRole,
+		ExpectedDB:   strings.TrimSpace(cfg.PGEnvExpectedDB),
+		ExpectedUser: strings.TrimSpace(expectedUser),
+		RequireTLS:   cfg.EffectiveRequireTLS(),
+	}
+}
+
+func initSearchPool(
+	ctx context.Context,
+	cfg *config.Config,
+	deployedEnv bool,
+	maintPool *pgxpool.Pool,
+	logger *slog.Logger,
+	newSearchPool func(context.Context, string, *postgres.ExpectedDBIdentity) (*pgxpool.Pool, error),
+) (*pgxpool.Pool, bool, error) {
+	p, err := newSearchPool(ctx, cfg.DatabaseMaintURL, expectedDBIdentity(cfg, "search", cfg.PGEnvExpectedMaintUser))
+	if err != nil {
+		if cfg.DBIdentityExpectationEnabled() || deployedEnv {
+			return nil, false, fmt.Errorf("search db pool: %w", err)
+		}
+		if logger != nil {
+			logger.Warn("failed to initialize dedicated search pool in local bypass mode, falling back to maint pool", "err", err)
+		}
+		return maintPool, false, nil
+	}
+	return p, p != maintPool, nil
+}
+
+type poolFactories struct {
+	newMaint                func(ctx context.Context, dsn string, exp *postgres.ExpectedDBIdentity) (*pgxpool.Pool, error)
+	newApp                  func(ctx context.Context, dsn string, exp *postgres.ExpectedDBIdentity) (*pgxpool.Pool, error)
+	newPlatformOps          func(ctx context.Context, dsn string) (*pgxpool.Pool, error)
+	newSearch               func(ctx context.Context, dsn string, exp *postgres.ExpectedDBIdentity) (*pgxpool.Pool, error)
+	validateStartupRoles    func(ctx context.Context, maintPool, appPool *pgxpool.Pool, maintURL, appURL, appEnv string) error
+	validatePlatformOpsRole func(ctx context.Context, pool *pgxpool.Pool, appEnv string) error
+	closePool               func(role string, p *pgxpool.Pool)
+}
+
+func defaultPoolFactories() poolFactories {
+	return poolFactories{
+		newMaint:       postgres.NewPoolWithIdentity,
+		newApp:         postgres.NewPoolWithIdentity,
+		newPlatformOps: postgres.NewPool,
+		newSearch:      postgres.NewSearchPoolWithIdentity,
+		validateStartupRoles: postgres.ValidateStartupRoles,
+		validatePlatformOpsRole: postgres.ValidatePlatformOpsRole,
+		closePool: func(_ string, p *pgxpool.Pool) {
+			if p != nil {
+				p.Close()
+			}
+		},
+	}
+}
+
 // Build constructs pools, services, and the Gin router for cmd/server.
 func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
+	return buildWithPools(ctx, cfg, defaultPoolFactories())
+}
+
+func buildWithPools(ctx context.Context, cfg *config.Config, pf poolFactories) (*Server, error) {
 	if gin.Mode() == gin.TestMode && !testing.Testing() {
 		return nil, fmt.Errorf("startup refused: gin.TestMode is prohibited outside test binaries")
 	}
 	logger := slog.Default()
-
-	authAuditOutbox, err := initAuthAuditOutbox(cfg.AppEnv, cfg.AuthAuditSpoolPath)
-	if err != nil {
-		return nil, err
-	}
-	authAuditReadiness := auth.NewAuditReadinessTracker()
-	authAuditOutbox.SetReadiness(authAuditReadiness)
-
-	maintPool, err := postgres.NewPool(ctx, cfg.DatabaseMaintURL)
-	if err != nil {
-		return nil, fmt.Errorf("maint db: %w", err)
-	}
-
-	var appPool *pgxpool.Pool
-	appPoolSameAsMaint := cfg.DatabaseURL == cfg.DatabaseMaintURL
-	if appPoolSameAsMaint {
-		appPool = maintPool
-	} else {
-		p, err := postgres.NewPool(ctx, cfg.DatabaseURL)
-		if err != nil {
-			maintPool.Close()
-			return nil, fmt.Errorf("app db: %w", err)
+	closePool := pf.closePool
+	if closePool == nil {
+		closePool = func(_ string, p *pgxpool.Pool) {
+			if p != nil {
+				p.Close()
+			}
 		}
-		appPool = p
 	}
 
-	var searchPool *pgxpool.Pool
-	var searchPoolOwned bool
-	var platformOpsPool *pgxpool.Pool
-	var platformOpsPoolOwned bool
+	var closers []func()
+	registerPool := func(role string, p *pgxpool.Pool) {
+		if p == nil {
+			return
+		}
+		closers = append(closers, func() {
+			closePool(role, p)
+		})
+	}
 	var closeOnce sync.Once
 	closePools := func() {
 		closeOnce.Do(func() {
-			if platformOpsPoolOwned && platformOpsPool != nil {
-				platformOpsPool.Close()
-			}
-			if searchPoolOwned && searchPool != nil {
-				searchPool.Close()
-			}
-			if !appPoolSameAsMaint && appPool != nil {
-				appPool.Close()
-			}
-			if maintPool != nil {
-				maintPool.Close()
+			for i := len(closers) - 1; i >= 0; i-- {
+				closers[i]()
 			}
 		})
 	}
@@ -192,11 +235,42 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		}
 	}()
 
+	authAuditOutbox, err := initAuthAuditOutbox(cfg.AppEnv, cfg.AuthAuditSpoolPath)
+	if err != nil {
+		return nil, err
+	}
+	authAuditReadiness := auth.NewAuditReadinessTracker()
+	authAuditOutbox.SetReadiness(authAuditReadiness)
+
+	maintPool, err := pf.newMaint(ctx, cfg.DatabaseMaintURL, expectedDBIdentity(cfg, "maint", cfg.PGEnvExpectedMaintUser))
+	if err != nil {
+		return nil, fmt.Errorf("maint db: %w", err)
+	}
+	registerPool("maint", maintPool)
+
+	var appPool *pgxpool.Pool
+	appPoolSameAsMaint := cfg.DatabaseURL == cfg.DatabaseMaintURL
+	if appPoolSameAsMaint {
+		appPool = maintPool
+	} else {
+		p, err := pf.newApp(ctx, cfg.DatabaseURL, expectedDBIdentity(cfg, "app", cfg.PGEnvExpectedAppUser))
+		if err != nil {
+			return nil, fmt.Errorf("app db: %w", err)
+		}
+		appPool = p
+		registerPool("app", appPool)
+	}
+
+	var searchPool *pgxpool.Pool
+	var searchPoolOwned bool
+	var platformOpsPool *pgxpool.Pool
+	var platformOpsPoolOwned bool
+
 	deployedEnv := isDeployedEnv(cfg.AppEnv)
 	prodEnv := isProductionEnv(cfg.AppEnv)
 	requireAppCheck := appCheckEnabled(cfg.AppEnv, cfg.AppCheckEnabled)
 
-	if err := postgres.ValidateStartupRoles(ctx, maintPool, appPool, cfg.DatabaseMaintURL, cfg.DatabaseURL, cfg.AppEnv); err != nil {
+	if err := pf.validateStartupRoles(ctx, maintPool, appPool, cfg.DatabaseMaintURL, cfg.DatabaseURL, cfg.AppEnv); err != nil {
 		return nil, fmt.Errorf("startup refused: %w", err)
 	}
 
@@ -547,9 +621,14 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		appPool,
 		maintPool,
 		logger,
-		postgres.NewPool,
-		postgres.ValidatePlatformOpsRole,
+		func(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+			return postgres.NewPoolWithIdentity(ctx, dsn, expectedDBIdentity(cfg, "platform_ops", cfg.PGEnvExpectedPlatformOpsUser))
+		},
+		pf.validatePlatformOpsRole,
 	)
+	if platformOpsPoolOwned {
+		registerPool("platform_ops", platformOpsPool)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -595,11 +674,19 @@ func Build(ctx context.Context, cfg *config.Config) (*Server, error) {
 		)
 	}
 
-	searchPool, err = postgres.NewSearchPool(ctx, cfg.DatabaseMaintURL)
-	searchPoolOwned = err == nil && searchPool != maintPool
+	searchPool, searchPoolOwned, err = initSearchPool(
+		ctx,
+		cfg,
+		deployedEnv,
+		maintPool,
+		logger,
+		pf.newSearch,
+	)
+	if searchPoolOwned {
+		registerPool("search", searchPool)
+	}
 	if err != nil {
-		logger.Warn("failed to initialize dedicated search pool, falling back to maint pool", "err", err)
-		searchPool = maintPool
+		return nil, err
 	}
 	searchRepo := postgres.NewSearchRepo(searchPool)
 	searchSvc := &search.Service{Repo: searchRepo, Cache: search.NewCache(5*time.Second, 2000)}

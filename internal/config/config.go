@@ -17,6 +17,16 @@ type Config struct {
 	DatabaseMaintURL             string
 	DatabaseWorkerURL            string
 	DatabasePlatformOpsURL       string
+	PGEnvExpectedHost            string
+	PGEnvExpectedDB              string
+	PGEnvExpectedAppUser         string
+	PGEnvExpectedMaintUser       string
+	PGEnvExpectedWorkerUser      string
+	PGEnvExpectedPlatformOpsUser string
+	PGEnvRequireTLS              bool
+	PGEnvRequireTLSSet           bool
+	PGEnvLocalOnlyBypass         bool
+	AppEnvSet                    bool
 	JWTSecret                    string
 	RefreshGraceKey              string
 	TOTPEncryptionKey            string
@@ -137,14 +147,30 @@ type Config struct {
 }
 
 func Load() (*Config, error) {
-	appEnv := strings.ToLower(strings.TrimSpace(envOr("APP_ENV", "development")))
+	rawAppEnv, appEnvSet := os.LookupEnv("APP_ENV")
+	rawAppEnv = strings.ToLower(strings.TrimSpace(rawAppEnv))
+	appEnv := rawAppEnv
+	if appEnv == "" {
+		appEnvSet = false
+		appEnv = "development"
+	}
 	cfg := &Config{
 		AdminEmail:                        envFirst("ADMIN_EMAIL", "ALERT_EMAIL", "SMTP_FROM"),
 		AdminPhone:                        envFirst("ADMIN_PHONE", "ALERT_PHONE"),
 		DatabaseURL:                       os.Getenv("DATABASE_URL"),
-		DatabaseMaintURL:                  envFirst("DATABASE_MAINT_URL", "DATABASE_URL"),
-		DatabaseWorkerURL:                 envFirst("DATABASE_WORKER_URL", "DATABASE_MAINT_URL", "DATABASE_URL"),
+		DatabaseMaintURL:                  resolveScopedDBURL(appEnv, "DATABASE_MAINT_URL", "DATABASE_URL"),
+		DatabaseWorkerURL:                 resolveScopedDBURL(appEnv, "DATABASE_WORKER_URL", "DATABASE_MAINT_URL", "DATABASE_URL"),
 		DatabasePlatformOpsURL:            resolvePlatformOpsURL(appEnv),
+		PGEnvExpectedHost:                 strings.TrimSpace(os.Getenv("PG_ENV_EXPECTED_HOST")),
+		PGEnvExpectedDB:                   strings.TrimSpace(os.Getenv("PG_ENV_EXPECTED_DB")),
+		PGEnvExpectedAppUser:              envFirst("PG_ENV_EXPECTED_APP_USER", "PG_ENV_EXPECTED_USER"),
+		PGEnvExpectedMaintUser:            strings.TrimSpace(os.Getenv("PG_ENV_EXPECTED_MAINT_USER")),
+		PGEnvExpectedWorkerUser:           strings.TrimSpace(os.Getenv("PG_ENV_EXPECTED_WORKER_USER")),
+		PGEnvExpectedPlatformOpsUser:      strings.TrimSpace(os.Getenv("PG_ENV_EXPECTED_PLATFORM_OPS_USER")),
+		PGEnvRequireTLS:                   envBoolDefaultFalse("PG_ENV_REQUIRE_TLS"),
+		PGEnvRequireTLSSet:                strings.TrimSpace(os.Getenv("PG_ENV_REQUIRE_TLS")) != "",
+		PGEnvLocalOnlyBypass:              envBoolDefaultFalse("PG_ENV_LOCAL_ONLY_BYPASS"),
+		AppEnvSet:                         appEnvSet,
 		JWTSecret:                         os.Getenv("JWT_SECRET"),
 		RefreshGraceKey:                   os.Getenv("REFRESH_GRACE_KEY"),
 		TOTPEncryptionKey:                 os.Getenv("TOTP_ENCRYPTION_KEY"),
