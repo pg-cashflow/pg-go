@@ -24,14 +24,15 @@ type RoleInfo struct {
 	HasAppRoleMember    bool
 	HasAdminOption      bool
 	HasUnexpectedMember bool
+	Hop2WorkerAppValid  bool
+	Hop2MaintAppValid   bool
 }
 
 // QueryRoleInfo inspects the connection role, session_user attributes, ownership,
 // SET ROLE capability (direct and indirect), passive USAGE/INHERIT status, ADMIN OPTION,
-// and unexpected memberships.
-func QueryRoleInfo(ctx context.Context, pool *pgxpool.Pool) (RoleInfo, error) {
-	var info RoleInfo
-	query := `
+// unexpected memberships, and both ADR-040 hop-2 membership edges (pgapp_worker -> pgapp_app
+// and pgapp_maint -> pgapp_app: exactly one row each with INHERIT FALSE, SET TRUE, ADMIN FALSE).
+const roleInfoQuerySQL = `
 		SELECT current_user,
 		       session_user,
 		       r.rolcanlogin,
@@ -39,7 +40,7 @@ func QueryRoleInfo(ctx context.Context, pool *pgxpool.Pool) (RoleInfo, error) {
 		       r.rolsuper,
 		       r.rolbypassrls,
 		       EXISTS (
-		           SELECT 1 FROM pg_tables
+		           SELECT 1 FROM pg_catalog.pg_tables
 		            WHERE schemaname = 'public'
 		              AND (tableowner = current_user OR tableowner = session_user)
 		       ),
@@ -70,9 +71,9 @@ func QueryRoleInfo(ctx context.Context, pool *pgxpool.Pool) (RoleInfo, error) {
 		                  )
 		           )
 		       ), false),
-		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'SET') FROM pg_roles WHERE rolname = 'pgapp_app'), false),
-		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'USAGE') FROM pg_roles WHERE rolname = 'pgapp_app'), false),
-		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'MEMBER') FROM pg_roles WHERE rolname = 'pgapp_app'), false),
+		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'SET') FROM pg_catalog.pg_roles WHERE rolname = 'pgapp_app'), false),
+		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'USAGE') FROM pg_catalog.pg_roles WHERE rolname = 'pgapp_app'), false),
+		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'MEMBER') FROM pg_catalog.pg_roles WHERE rolname = 'pgapp_app'), false),
 		       COALESCE((
 		           SELECT EXISTS (
 		               SELECT 1
@@ -96,10 +97,29 @@ func QueryRoleInfo(ctx context.Context, pool *pgxpool.Pool) (RoleInfo, error) {
 		                      (member.rolname = 'pgapp_maint_login'  AND target.rolname = 'pgapp_maint')
 		                  )
 		           )
+		       ), false),
+		       COALESCE((
+		           SELECT COUNT(*) = 1 AND BOOL_AND(m.set_option = true AND m.inherit_option = false AND m.admin_option = false)
+		             FROM pg_catalog.pg_auth_members m
+		             JOIN pg_catalog.pg_roles target ON target.oid = m.roleid
+		             JOIN pg_catalog.pg_roles member ON member.oid = m.member
+		            WHERE member.rolname = 'pgapp_worker'
+		              AND target.rolname = 'pgapp_app'
+		       ), false),
+		       COALESCE((
+		           SELECT COUNT(*) = 1 AND BOOL_AND(m.set_option = true AND m.inherit_option = false AND m.admin_option = false)
+		             FROM pg_catalog.pg_auth_members m
+		             JOIN pg_catalog.pg_roles target ON target.oid = m.roleid
+		             JOIN pg_catalog.pg_roles member ON member.oid = m.member
+		            WHERE member.rolname = 'pgapp_maint'
+		              AND target.rolname = 'pgapp_app'
 		       ), false)
-		  FROM pg_roles r
+		  FROM pg_catalog.pg_roles r
 		 WHERE r.rolname = session_user`
-	err := pool.QueryRow(ctx, query).Scan(
+
+func QueryRoleInfo(ctx context.Context, pool *pgxpool.Pool) (RoleInfo, error) {
+	var info RoleInfo
+	err := pool.QueryRow(ctx, roleInfoQuerySQL).Scan(
 		&info.RoleName,
 		&info.SessionUser,
 		&info.CanLogin,
@@ -114,6 +134,8 @@ func QueryRoleInfo(ctx context.Context, pool *pgxpool.Pool) (RoleInfo, error) {
 		&info.HasAppRoleMember,
 		&info.HasAdminOption,
 		&info.HasUnexpectedMember,
+		&info.Hop2WorkerAppValid,
+		&info.Hop2MaintAppValid,
 	)
 	if err != nil {
 		return RoleInfo{}, fmt.Errorf("inspect connection role: %w", err)
@@ -184,6 +206,12 @@ func ValidateMaintBootstrapRoleInfo(info RoleInfo, hasUnauthorizedRoleMember boo
 	}
 	if info.HasUnexpectedMember {
 		return fmt.Errorf("mfa-bootstrap role '%s' has unexpected role membership(s)", DBRoleMaintLogin)
+	}
+	if !info.Hop2MaintAppValid {
+		return errors.New("mfa-bootstrap hop-2 membership pgapp_maint -> pgapp_app invalid (expected exactly 1 row with INHERIT FALSE, SET TRUE, ADMIN FALSE)")
+	}
+	if !info.Hop2WorkerAppValid {
+		return errors.New("mfa-bootstrap hop-2 membership pgapp_worker -> pgapp_app invalid (expected exactly 1 row with INHERIT FALSE, SET TRUE, ADMIN FALSE)")
 	}
 	if hasUnauthorizedRoleMember {
 		return errors.New("mfa-bootstrap role must not have SET ROLE membership in privileged, superuser, or BYPASSRLS roles")
@@ -262,6 +290,15 @@ func validateSplitLoginPool(poolLabel string, info RoleInfo, wantLogin, appEnv s
 	}
 	if info.HasUnexpectedMember {
 		return fmt.Errorf("%s role '%s' has unexpected role membership(s)", poolLabel, wantLogin)
+	}
+	if wantLogin == DBRoleWorkerLogin && !info.Hop2WorkerAppValid {
+		return fmt.Errorf("%s hop-2 membership pgapp_worker -> pgapp_app invalid (expected exactly 1 row with INHERIT FALSE, SET TRUE, ADMIN FALSE)", poolLabel)
+	}
+	if wantLogin == DBRoleMaintLogin && !info.Hop2MaintAppValid {
+		return fmt.Errorf("%s hop-2 membership pgapp_maint -> pgapp_app invalid (expected exactly 1 row with INHERIT FALSE, SET TRUE, ADMIN FALSE)", poolLabel)
+	}
+	if !info.Hop2WorkerAppValid || !info.Hop2MaintAppValid {
+		return fmt.Errorf("%s detected invalid ADR-040 hop-2 membership graph (worker->app=%v, maint->app=%v)", poolLabel, info.Hop2WorkerAppValid, info.Hop2MaintAppValid)
 	}
 	return nil
 }

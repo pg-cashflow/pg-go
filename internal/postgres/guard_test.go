@@ -7,28 +7,32 @@ import (
 
 func TestValidateRolesConfig_Production(t *testing.T) {
 	validMaint := RoleInfo{
-		RoleName:         DBRoleMaintLogin,
-		SessionUser:      DBRoleMaintLogin,
-		CanLogin:         true,
-		RoleInherit:      false,
-		IsSuperuser:      false,
-		BypassRLS:        false,
-		IsTableOwner:     false,
-		HasOwnRoleSet:    true,
-		HasAppRoleSet:    true,
-		HasAppRoleMember: true,
+		RoleName:           DBRoleMaintLogin,
+		SessionUser:        DBRoleMaintLogin,
+		CanLogin:           true,
+		RoleInherit:        false,
+		IsSuperuser:        false,
+		BypassRLS:          false,
+		IsTableOwner:       false,
+		HasOwnRoleSet:      true,
+		HasAppRoleSet:      true,
+		HasAppRoleMember:   true,
+		Hop2WorkerAppValid: true,
+		Hop2MaintAppValid:  true,
 	}
 	validApp := RoleInfo{
-		RoleName:         DBRoleAppLogin,
-		SessionUser:      DBRoleAppLogin,
-		CanLogin:         true,
-		RoleInherit:      false,
-		IsSuperuser:      false,
-		BypassRLS:        false,
-		IsTableOwner:     false,
-		HasOwnRoleSet:    true,
-		HasAppRoleSet:    true,
-		HasAppRoleMember: true,
+		RoleName:           DBRoleAppLogin,
+		SessionUser:        DBRoleAppLogin,
+		CanLogin:           true,
+		RoleInherit:        false,
+		IsSuperuser:        false,
+		BypassRLS:          false,
+		IsTableOwner:       false,
+		HasOwnRoleSet:      true,
+		HasAppRoleSet:      true,
+		HasAppRoleMember:   true,
+		Hop2WorkerAppValid: true,
+		Hop2MaintAppValid:  true,
 	}
 	maintURL := "postgres://pgapp_maint_login:secret@localhost:5432/pgapp"
 	appURL := "postgres://pgapp_app_login:secret@localhost:5432/pgapp"
@@ -64,6 +68,24 @@ func TestValidateRolesConfig_Production(t *testing.T) {
 		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "production")
 		if err == nil || !strings.Contains(err.Error(), "pgapp_maint_login") {
 			t.Fatalf("expected maint role error, got: %v", err)
+		}
+	})
+
+	t.Run("fails when maintPool hop-2 pgapp_maint->pgapp_app is invalid", func(t *testing.T) {
+		badMaint := validMaint
+		badMaint.Hop2MaintAppValid = false
+		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "production")
+		if err == nil || !strings.Contains(err.Error(), "pgapp_maint -> pgapp_app invalid") {
+			t.Fatalf("expected hop-2 maint error, got: %v", err)
+		}
+	})
+
+	t.Run("fails when maintPool sees invalid hop-2 pgapp_worker->pgapp_app", func(t *testing.T) {
+		badMaint := validMaint
+		badMaint.Hop2WorkerAppValid = false
+		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "production")
+		if err == nil || !strings.Contains(err.Error(), "hop-2 membership graph") {
+			t.Fatalf("expected hop-2 graph error, got: %v", err)
 		}
 	})
 
@@ -209,20 +231,24 @@ func TestValidateRolesConfig_Production(t *testing.T) {
 
 func TestValidateRolesConfig_Staging(t *testing.T) {
 	validMaint := RoleInfo{
-		RoleName:         DBRoleMaintLogin,
-		SessionUser:      DBRoleMaintLogin,
-		CanLogin:         true,
-		HasOwnRoleSet:    true,
-		HasAppRoleSet:    true,
-		HasAppRoleMember: true,
+		RoleName:           DBRoleMaintLogin,
+		SessionUser:        DBRoleMaintLogin,
+		CanLogin:           true,
+		HasOwnRoleSet:      true,
+		HasAppRoleSet:      true,
+		HasAppRoleMember:   true,
+		Hop2WorkerAppValid: true,
+		Hop2MaintAppValid:  true,
 	}
 	validApp := RoleInfo{
-		RoleName:         DBRoleAppLogin,
-		SessionUser:      DBRoleAppLogin,
-		CanLogin:         true,
-		HasOwnRoleSet:    true,
-		HasAppRoleSet:    true,
-		HasAppRoleMember: true,
+		RoleName:           DBRoleAppLogin,
+		SessionUser:        DBRoleAppLogin,
+		CanLogin:           true,
+		HasOwnRoleSet:      true,
+		HasAppRoleSet:      true,
+		HasAppRoleMember:   true,
+		Hop2WorkerAppValid: true,
+		Hop2MaintAppValid:  true,
 	}
 	maintURL := "postgres://pgapp_maint_login:secret@localhost:5432/pgapp_staging"
 	appURL := "postgres://pgapp_app_login:secret@localhost:5432/pgapp_staging"
@@ -293,12 +319,14 @@ func TestValidateRolesConfig_Development(t *testing.T) {
 
 func TestValidateWorkerRoleConfig(t *testing.T) {
 	validWorker := RoleInfo{
-		RoleName:         DBRoleWorkerLogin,
-		SessionUser:      DBRoleWorkerLogin,
-		CanLogin:         true,
-		HasOwnRoleSet:    true,
-		HasAppRoleSet:    true,
-		HasAppRoleMember: true,
+		RoleName:           DBRoleWorkerLogin,
+		SessionUser:        DBRoleWorkerLogin,
+		CanLogin:           true,
+		HasOwnRoleSet:      true,
+		HasAppRoleSet:      true,
+		HasAppRoleMember:   true,
+		Hop2WorkerAppValid: true,
+		Hop2MaintAppValid:  true,
 	}
 
 	tests := []struct {
@@ -384,6 +412,28 @@ func TestValidateWorkerRoleConfig(t *testing.T) {
 			wantErrSub: "BYPASSRLS",
 		},
 		{
+			name: "rejects invalid hop-2 pgapp_worker->pgapp_app in production",
+			info: func() RoleInfo {
+				w := validWorker
+				w.Hop2WorkerAppValid = false
+				return w
+			}(),
+			appEnv:     "production",
+			wantErr:    true,
+			wantErrSub: "pgapp_worker -> pgapp_app invalid",
+		},
+		{
+			name: "rejects invalid hop-2 pgapp_maint->pgapp_app in production",
+			info: func() RoleInfo {
+				w := validWorker
+				w.Hop2MaintAppValid = false
+				return w
+			}(),
+			appEnv:     "production",
+			wantErr:    true,
+			wantErrSub: "hop-2 membership graph",
+		},
+		{
 			name: "rejects table owner in production",
 			info: func() RoleInfo {
 				w := validWorker
@@ -433,16 +483,18 @@ func TestValidateWorkerRoleConfig(t *testing.T) {
 
 func TestValidateMaintBootstrapRoleInfo(t *testing.T) {
 	valid := RoleInfo{
-		RoleName:         DBRoleMaintLogin,
-		SessionUser:      DBRoleMaintLogin,
-		CanLogin:         true,
-		RoleInherit:      false,
-		IsSuperuser:      false,
-		BypassRLS:        false,
-		IsTableOwner:     false,
-		HasOwnRoleSet:    true,
-		HasAppRoleSet:    true,
-		HasAppRoleMember: true,
+		RoleName:           DBRoleMaintLogin,
+		SessionUser:        DBRoleMaintLogin,
+		CanLogin:           true,
+		RoleInherit:        false,
+		IsSuperuser:        false,
+		BypassRLS:          false,
+		IsTableOwner:       false,
+		HasOwnRoleSet:      true,
+		HasAppRoleSet:      true,
+		HasAppRoleMember:   true,
+		Hop2WorkerAppValid: true,
+		Hop2MaintAppValid:  true,
 	}
 
 	if err := ValidateMaintBootstrapRoleInfo(valid, false); err != nil {
@@ -535,6 +587,16 @@ func TestValidateMaintBootstrapRoleInfo(t *testing.T) {
 			name:    "rejects unexpected role membership",
 			info:    with(func(r *RoleInfo) { r.HasUnexpectedMember = true }),
 			wantSub: "unexpected role membership",
+		},
+		{
+			name:    "rejects invalid hop-2 pgapp_maint->pgapp_app",
+			info:    with(func(r *RoleInfo) { r.Hop2MaintAppValid = false }),
+			wantSub: "pgapp_maint -> pgapp_app invalid",
+		},
+		{
+			name:    "rejects invalid hop-2 pgapp_worker->pgapp_app",
+			info:    with(func(r *RoleInfo) { r.Hop2WorkerAppValid = false }),
+			wantSub: "pgapp_worker -> pgapp_app invalid",
 		},
 		{
 			name:      "rejects unauthorized SET ROLE membership",
