@@ -2,10 +2,27 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"strings"
 )
+
+const (
+	// ADR-040 split login identities (required in deployed environments).
+	expectedLoginAppUser    = "pgapp_app_login"
+	expectedLoginMaintUser  = "pgapp_maint_login"
+	expectedLoginWorkerUser = "pgapp_worker_login"
+)
+
+func isLegacyPrivilegeRole(user string) bool {
+	switch strings.TrimSpace(user) {
+	case "pgapp_app", "pgapp_maint", "pgapp_worker":
+		return true
+	default:
+		return false
+	}
+}
 
 // DatabaseRoleIdentity describes the expected connection target for a single pool role.
 type DatabaseRoleIdentity struct {
@@ -163,6 +180,17 @@ func (c *Config) ValidateDBEnvironmentIdentity() ([]SanitizedDSNIdentity, error)
 		})
 	}
 
+	// ADR-040: DB_ALLOW_LEGACY_DIRECT_ROLE_URLS is strictly forbidden in staging, production,
+	// CI, and managed runtimes. Never reuse PG_ENV_LOCAL_ONLY_BYPASS for this boundary.
+	if c.DBAllowLegacyDirectRoleURLs {
+		if deployed {
+			return nil, fmt.Errorf("db identity guard: DB_ALLOW_LEGACY_DIRECT_ROLE_URLS is prohibited in %s", appEnv)
+		}
+		if isManagedRuntimeEnv() {
+			return nil, fmt.Errorf("db identity guard: DB_ALLOW_LEGACY_DIRECT_ROLE_URLS is prohibited in CI or managed runtimes")
+		}
+	}
+
 	// Explicit local-only bypass is strictly limited to unmanaged APP_ENV=development on loopback endpoints.
 	if c.PGEnvLocalOnlyBypass {
 		if appEnv != "development" {
@@ -225,6 +253,34 @@ func (c *Config) ValidateDBEnvironmentIdentity() ([]SanitizedDSNIdentity, error)
 		info, err := ParseAndValidateDSNIdentity(r, allowedHosts, expectedDB, requireTLS)
 		if err != nil {
 			return results, err
+		}
+		// ADR-040: Reject direct login onto NOLOGIN privilege roles in deployed environments,
+		// and in local development unless DB_ALLOW_LEGACY_DIRECT_ROLE_URLS=true is explicit.
+		if isLegacyPrivilegeRole(info.User) {
+			if deployed || isManagedRuntimeEnv() || !c.DBAllowLegacyDirectRoleURLs {
+				return results, fmt.Errorf(
+					"db identity guard [%s]: legacy direct privilege role %q rejected; use dedicated *_login identity per ADR-040",
+					r.PoolRole, info.User,
+				)
+			}
+			log.Printf("WARNING: db identity guard [%s]: using legacy direct privilege role %q under explicit DB_ALLOW_LEGACY_DIRECT_ROLE_URLS=true (local/test only)", r.PoolRole, info.User)
+		}
+		if deployed {
+			var wantLogin string
+			switch r.PoolRole {
+			case "app":
+				wantLogin = expectedLoginAppUser
+			case "maint":
+				wantLogin = expectedLoginMaintUser
+			case "worker":
+				wantLogin = expectedLoginWorkerUser
+			}
+			if wantLogin != "" && info.User != wantLogin {
+				return results, fmt.Errorf(
+					"db identity guard [%s]: %s requires split login identity %q (got %q) per ADR-040",
+					r.PoolRole, appEnv, wantLogin, info.User,
+				)
+			}
 		}
 		results = append(results, info)
 	}

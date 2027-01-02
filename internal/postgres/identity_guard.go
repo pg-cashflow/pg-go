@@ -21,6 +21,7 @@ type ExpectedDBIdentity struct {
 // ActualDBIdentity captures live session identity reported by PostgreSQL itself.
 type ActualDBIdentity struct {
 	DatabaseName     string
+	SessionUser      string
 	CurrentUser      string
 	ServerVersionNum int
 	BackendPID       int32
@@ -39,6 +40,7 @@ func QueryDBIdentity(ctx context.Context, q rowQuerier) (ActualDBIdentity, error
 	const query = `
 		SELECT
 			current_database(),
+			session_user,
 			current_user,
 			current_setting('server_version_num')::integer,
 			pg_backend_pid(),
@@ -47,6 +49,7 @@ func QueryDBIdentity(ctx context.Context, q rowQuerier) (ActualDBIdentity, error
 	`
 	if err := q.QueryRow(ctx, query).Scan(
 		&id.DatabaseName,
+		&id.SessionUser,
 		&id.CurrentUser,
 		&id.ServerVersionNum,
 		&id.BackendPID,
@@ -69,6 +72,12 @@ func ValidateActualDBIdentity(expected ExpectedDBIdentity, actual ActualDBIdenti
 		)
 	}
 	expUser := strings.TrimSpace(expected.ExpectedUser)
+	if expUser != "" && actual.SessionUser != "" && actual.SessionUser != expUser {
+		return fmt.Errorf(
+			"db identity mismatch [env=%s pool=%s]: session_user %q != expected %q",
+			expected.AppEnv, expected.PoolRole, actual.SessionUser, expUser,
+		)
+	}
 	if expUser != "" && actual.CurrentUser != expUser {
 		return fmt.Errorf(
 			"db identity mismatch [env=%s pool=%s]: current_user %q != expected %q",

@@ -26,6 +26,7 @@ type Config struct {
 	PGEnvRequireTLS              bool
 	PGEnvRequireTLSSet           bool
 	PGEnvLocalOnlyBypass         bool
+	DBAllowLegacyDirectRoleURLs  bool
 	AppEnvSet                    bool
 	JWTSecret                    string
 	RefreshGraceKey              string
@@ -170,6 +171,7 @@ func Load() (*Config, error) {
 		PGEnvRequireTLS:                   envBoolDefaultFalse("PG_ENV_REQUIRE_TLS"),
 		PGEnvRequireTLSSet:                strings.TrimSpace(os.Getenv("PG_ENV_REQUIRE_TLS")) != "",
 		PGEnvLocalOnlyBypass:              envBoolDefaultFalse("PG_ENV_LOCAL_ONLY_BYPASS"),
+		DBAllowLegacyDirectRoleURLs:       envBoolDefaultFalse("DB_ALLOW_LEGACY_DIRECT_ROLE_URLS"),
 		AppEnvSet:                         appEnvSet,
 		JWTSecret:                         os.Getenv("JWT_SECRET"),
 		RefreshGraceKey:                   os.Getenv("REFRESH_GRACE_KEY"),

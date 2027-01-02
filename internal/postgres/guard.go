@@ -8,33 +8,94 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// RoleInfo captures PostgreSQL security attributes for a connected role.
+// RoleInfo captures PostgreSQL security attributes for a connected role (ADR-040).
 type RoleInfo struct {
-	RoleName         string
-	SessionUser      string
-	IsSuperuser      bool
-	BypassRLS        bool
-	IsTableOwner     bool
-	HasAppRoleMember bool
+	RoleName            string
+	SessionUser         string
+	CanLogin            bool
+	RoleInherit         bool
+	IsSuperuser         bool
+	BypassRLS           bool
+	IsTableOwner        bool
+	HasOwnRoleSet       bool
+	HasAppRoleSet       bool
+	HasAppRoleMember    bool
+	HasAdminOption      bool
+	HasUnexpectedMember bool
 }
 
-// QueryRoleInfo inspects the connection role, session user, superuser status, bypassrls status,
-// whether the role owns any tables in the public schema, and whether session_user has membership in pgapp_app.
+// QueryRoleInfo inspects the connection role, session_user attributes, ownership,
+// SET ROLE capability (direct and indirect), ADMIN OPTION, and unexpected memberships.
 func QueryRoleInfo(ctx context.Context, pool *pgxpool.Pool) (RoleInfo, error) {
 	var info RoleInfo
 	query := `
-		SELECT r.rolname, session_user, r.rolsuper, r.rolbypassrls,
-		       EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tableowner = current_user),
-		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'MEMBER') FROM pg_roles WHERE rolname = 'pgapp_app'), false)
-		FROM pg_roles r
-		WHERE r.rolname = current_user`
+		SELECT current_user,
+		       session_user,
+		       r.rolcanlogin,
+		       r.rolinherit,
+		       r.rolsuper,
+		       r.rolbypassrls,
+		       EXISTS (
+		           SELECT 1 FROM pg_tables
+		            WHERE schemaname = 'public'
+		              AND (tableowner = current_user OR tableowner = session_user)
+		       ),
+		       COALESCE((
+		           SELECT EXISTS (
+		               SELECT 1
+		                 FROM pg_catalog.pg_auth_members m
+		                 JOIN pg_catalog.pg_roles target ON target.oid = m.roleid
+		                 JOIN pg_catalog.pg_roles member ON member.oid = m.member
+		                WHERE member.rolname = session_user
+		                  AND m.set_option = true
+		                  AND (
+		                      (session_user = 'pgapp_app_login'    AND target.rolname = 'pgapp_app') OR
+		                      (session_user = 'pgapp_worker_login' AND target.rolname = 'pgapp_worker') OR
+		                      (session_user = 'pgapp_maint_login'  AND target.rolname = 'pgapp_maint')
+		                  )
+		           )
+		       ), false),
+		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'SET') FROM pg_roles WHERE rolname = 'pgapp_app'), false),
+		       COALESCE((SELECT pg_has_role(session_user, 'pgapp_app', 'MEMBER') FROM pg_roles WHERE rolname = 'pgapp_app'), false),
+		       COALESCE((
+		           SELECT EXISTS (
+		               SELECT 1
+		                 FROM pg_catalog.pg_auth_members m
+		                 JOIN pg_catalog.pg_roles member ON member.oid = m.member
+		                WHERE member.rolname = session_user
+		                  AND m.admin_option = true
+		           )
+		       ), false),
+		       COALESCE((
+		           SELECT EXISTS (
+		               SELECT 1
+		                 FROM pg_catalog.pg_auth_members m
+		                 JOIN pg_catalog.pg_roles target ON target.oid = m.roleid
+		                 JOIN pg_catalog.pg_roles member ON member.oid = m.member
+		                WHERE member.rolname = session_user
+		                  AND session_user IN ('pgapp_app_login', 'pgapp_worker_login', 'pgapp_maint_login')
+		                  AND NOT (
+		                      (member.rolname = 'pgapp_app_login'    AND target.rolname = 'pgapp_app') OR
+		                      (member.rolname = 'pgapp_worker_login' AND target.rolname = 'pgapp_worker') OR
+		                      (member.rolname = 'pgapp_maint_login'  AND target.rolname = 'pgapp_maint')
+		                  )
+		           )
+		       ), false)
+		  FROM pg_roles r
+		 WHERE r.rolname = session_user`
 	err := pool.QueryRow(ctx, query).Scan(
 		&info.RoleName,
 		&info.SessionUser,
+		&info.CanLogin,
+		&info.RoleInherit,
 		&info.IsSuperuser,
 		&info.BypassRLS,
 		&info.IsTableOwner,
+		&info.HasOwnRoleSet,
+		&info.HasAppRoleSet,
 		&info.HasAppRoleMember,
+		&info.HasAdminOption,
+		&info.HasUnexpectedMember,
 	)
 	if err != nil {
 		return RoleInfo{}, fmt.Errorf("inspect connection role: %w", err)
@@ -120,53 +181,62 @@ func ValidateMaintBootstrapRole(ctx context.Context, pool *pgxpool.Pool) error {
 	return ValidateMaintBootstrapRoleInfo(info, hasUnauthorized)
 }
 
-// ValidateRolesConfig validates inspected roles against security requirements.
+// validateSplitLoginPool enforces ADR-040 startup identity invariants for a deployed pool.
+func validateSplitLoginPool(poolLabel string, info RoleInfo, wantLogin, appEnv string) error {
+	if info.SessionUser != wantLogin {
+		return fmt.Errorf("%s requires session_user '%s' in %s, got '%s'", poolLabel, wantLogin, appEnv, info.SessionUser)
+	}
+	if info.RoleName != wantLogin {
+		return fmt.Errorf("%s connected as '%s'; %s %s requires startup current_user '%s'", poolLabel, info.RoleName, appEnv, poolLabel, wantLogin)
+	}
+	if !info.CanLogin {
+		return fmt.Errorf("%s role '%s' must have LOGIN attribute", poolLabel, wantLogin)
+	}
+	if info.RoleInherit {
+		return fmt.Errorf("%s role '%s' must be NOINHERIT", poolLabel, wantLogin)
+	}
+	if info.IsSuperuser {
+		return fmt.Errorf("%s role has superuser privileges", poolLabel)
+	}
+	if info.BypassRLS {
+		return fmt.Errorf("%s role has BYPASSRLS privilege", poolLabel)
+	}
+	if info.IsTableOwner {
+		return fmt.Errorf("%s role owns tables in public schema; table owner sees zero rows under forced RLS", poolLabel)
+	}
+	if !info.HasOwnRoleSet {
+		return fmt.Errorf("%s role '%s' must have SET membership in its paired privilege role", poolLabel, wantLogin)
+	}
+	if !info.HasAppRoleMember || !info.HasAppRoleSet {
+		return fmt.Errorf("%s role must have SET membership in 'pgapp_app' for scoped transactions", poolLabel)
+	}
+	if info.HasAdminOption {
+		return fmt.Errorf("%s role '%s' must not hold ADMIN OPTION on any membership", poolLabel, wantLogin)
+	}
+	if info.HasUnexpectedMember {
+		return fmt.Errorf("%s role '%s' has unexpected role membership(s)", poolLabel, wantLogin)
+	}
+	return nil
+}
+
+// ValidateRolesConfig validates inspected roles against ADR-040 security requirements.
 func ValidateRolesConfig(maintInfo, appInfo RoleInfo, maintURL, appURL, appEnv string) error {
 	if appEnv == "production" || appEnv == "staging" {
 		if maintURL == appURL {
 			return fmt.Errorf("DATABASE_URL and DATABASE_MAINT_URL must differ in %s", appEnv)
 		}
-
-		// Maintenance pool checks
-		if maintInfo.RoleName != "pgapp_maint" {
-			return fmt.Errorf("maintPool connected as '%s'; %s maintenance pool requires 'pgapp_maint'", maintInfo.RoleName, appEnv)
+		if err := validateSplitLoginPool("maintPool", maintInfo, DBRoleMaintLogin, appEnv); err != nil {
+			return err
 		}
-		if !maintInfo.HasAppRoleMember {
-			return errors.New("maintPool role must have membership in 'pgapp_app' (pg_has_role(session_user, 'pgapp_app', 'MEMBER')) for scoped transactions")
+		if err := validateSplitLoginPool("appPool", appInfo, DBRoleAppLogin, appEnv); err != nil {
+			return err
 		}
-		if maintInfo.IsSuperuser {
-			return errors.New("maintPool role has superuser privileges")
-		}
-		if maintInfo.BypassRLS {
-			return errors.New("maintPool role has BYPASSRLS privilege")
-		}
-		if maintInfo.IsTableOwner {
-			return errors.New("maintPool role owns tables in public schema; table owner sees zero rows under forced RLS")
-		}
-
-		// Application pool checks
-		if appInfo.RoleName != "pgapp_app" {
-			return fmt.Errorf("appPool connected as '%s'; %s app pool requires 'pgapp_app'", appInfo.RoleName, appEnv)
-		}
-		if !appInfo.HasAppRoleMember {
-			return errors.New("appPool role must have membership in 'pgapp_app' (pg_has_role(session_user, 'pgapp_app', 'MEMBER'))")
-		}
-		if appInfo.IsSuperuser {
-			return errors.New("appPool role has superuser privileges")
-		}
-		if appInfo.BypassRLS {
-			return errors.New("appPool role has BYPASSRLS privilege")
-		}
-		if appInfo.IsTableOwner {
-			return errors.New("appPool role owns tables in public schema; table owner sees zero rows under forced RLS")
-		}
-
 		return nil
 	}
 
 	// Non-production checks
-	if maintInfo.RoleName == "pgapp_app" {
-		return errors.New("maintPool connected as restricted role 'pgapp_app'; maintenance operations require unscoped role")
+	if maintInfo.RoleName == DBRoleApp || maintInfo.RoleName == DBRoleAppLogin {
+		return errors.New("maintPool connected as restricted app role; maintenance operations require unscoped role")
 	}
 
 	return nil
@@ -277,27 +347,15 @@ func ValidatePlatformOpsRole(ctx context.Context, pool *pgxpool.Pool, appEnv str
 	return ValidatePlatformOpsRoleInfo(info, appEnv)
 }
 
-// ValidateWorkerRoleConfig validates inspected worker role against security requirements.
+// ValidateWorkerRoleConfig validates inspected worker role against ADR-040 security requirements.
 func ValidateWorkerRoleConfig(workerInfo RoleInfo, appEnv string) error {
-	if appEnv == "production" {
-		if workerInfo.RoleName != "pgapp_worker" {
-			return fmt.Errorf("workerPool connected as '%s'; production worker pool requires 'pgapp_worker'", workerInfo.RoleName)
-		}
-		if workerInfo.IsSuperuser {
-			return errors.New("workerPool role has superuser privileges")
-		}
-		if workerInfo.BypassRLS {
-			return errors.New("workerPool role has BYPASSRLS privilege")
-		}
-		if workerInfo.IsTableOwner {
-			return errors.New("workerPool role owns tables in public schema; table owner sees zero rows under forced RLS")
-		}
-		return nil
+	if appEnv == "production" || appEnv == "staging" {
+		return validateSplitLoginPool("workerPool", workerInfo, DBRoleWorkerLogin, appEnv)
 	}
 
 	// Non-production checks
-	if workerInfo.RoleName == "pgapp_app" {
-		return errors.New("workerPool connected as restricted role 'pgapp_app'; worker operations require unscoped role")
+	if workerInfo.RoleName == DBRoleApp || workerInfo.RoleName == DBRoleAppLogin {
+		return errors.New("workerPool connected as restricted app role; worker operations require unscoped role")
 	}
 
 	return nil

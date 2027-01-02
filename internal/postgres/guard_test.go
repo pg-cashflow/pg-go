@@ -7,21 +7,31 @@ import (
 
 func TestValidateRolesConfig_Production(t *testing.T) {
 	validMaint := RoleInfo{
-		RoleName:         "pgapp_maint",
+		RoleName:         DBRoleMaintLogin,
+		SessionUser:      DBRoleMaintLogin,
+		CanLogin:         true,
+		RoleInherit:      false,
 		IsSuperuser:      false,
 		BypassRLS:        false,
 		IsTableOwner:     false,
+		HasOwnRoleSet:    true,
+		HasAppRoleSet:    true,
 		HasAppRoleMember: true,
 	}
 	validApp := RoleInfo{
-		RoleName:         "pgapp_app",
+		RoleName:         DBRoleAppLogin,
+		SessionUser:      DBRoleAppLogin,
+		CanLogin:         true,
+		RoleInherit:      false,
 		IsSuperuser:      false,
 		BypassRLS:        false,
 		IsTableOwner:     false,
+		HasOwnRoleSet:    true,
+		HasAppRoleSet:    true,
 		HasAppRoleMember: true,
 	}
-	maintURL := "postgres://pgapp_maint:secret@localhost:5432/pgapp"
-	appURL := "postgres://pgapp_app:secret@localhost:5432/pgapp"
+	maintURL := "postgres://pgapp_maint_login:secret@localhost:5432/pgapp"
+	appURL := "postgres://pgapp_app_login:secret@localhost:5432/pgapp"
 
 	t.Run("valid configuration passes in production", func(t *testing.T) {
 		err := ValidateRolesConfig(validMaint, validApp, maintURL, appURL, "production")
@@ -37,20 +47,59 @@ func TestValidateRolesConfig_Production(t *testing.T) {
 		}
 	})
 
-	t.Run("fails when maintPool is not pgapp_maint", func(t *testing.T) {
+	t.Run("fails when maintPool uses legacy direct pgapp_maint role", func(t *testing.T) {
+		badMaint := validMaint
+		badMaint.RoleName = "pgapp_maint"
+		badMaint.SessionUser = "pgapp_maint"
+		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "production")
+		if err == nil || !strings.Contains(err.Error(), "pgapp_maint_login") {
+			t.Fatalf("expected maint login identity error, got: %v", err)
+		}
+	})
+
+	t.Run("fails when maintPool is not pgapp_maint_login", func(t *testing.T) {
 		badMaint := validMaint
 		badMaint.RoleName = "postgres"
+		badMaint.SessionUser = "postgres"
 		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "production")
-		if err == nil || !strings.Contains(err.Error(), "requires 'pgapp_maint'") {
+		if err == nil || !strings.Contains(err.Error(), "pgapp_maint_login") {
 			t.Fatalf("expected maint role error, got: %v", err)
+		}
+	})
+
+	t.Run("fails when maintPool has INHERIT", func(t *testing.T) {
+		badMaint := validMaint
+		badMaint.RoleInherit = true
+		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "production")
+		if err == nil || !strings.Contains(err.Error(), "NOINHERIT") {
+			t.Fatalf("expected NOINHERIT error, got: %v", err)
+		}
+	})
+
+	t.Run("fails when maintPool has ADMIN OPTION", func(t *testing.T) {
+		badMaint := validMaint
+		badMaint.HasAdminOption = true
+		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "production")
+		if err == nil || !strings.Contains(err.Error(), "ADMIN OPTION") {
+			t.Fatalf("expected ADMIN OPTION error, got: %v", err)
+		}
+	})
+
+	t.Run("fails when maintPool has unexpected membership", func(t *testing.T) {
+		badMaint := validMaint
+		badMaint.HasUnexpectedMember = true
+		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "production")
+		if err == nil || !strings.Contains(err.Error(), "unexpected role membership") {
+			t.Fatalf("expected unexpected membership error, got: %v", err)
 		}
 	})
 
 	t.Run("fails when maintPool lacks pgapp_app membership", func(t *testing.T) {
 		badMaint := validMaint
 		badMaint.HasAppRoleMember = false
+		badMaint.HasAppRoleSet = false
 		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "production")
-		if err == nil || !strings.Contains(err.Error(), "maintPool role must have membership in 'pgapp_app'") {
+		if err == nil || !strings.Contains(err.Error(), "pgapp_app") {
 			t.Fatalf("expected maint membership error, got: %v", err)
 		}
 	})
@@ -82,11 +131,22 @@ func TestValidateRolesConfig_Production(t *testing.T) {
 		}
 	})
 
-	t.Run("fails when appPool is not pgapp_app", func(t *testing.T) {
+	t.Run("fails when appPool uses legacy direct pgapp_app role", func(t *testing.T) {
 		badApp := validApp
-		badApp.RoleName = "pgapp_maint"
+		badApp.RoleName = "pgapp_app"
+		badApp.SessionUser = "pgapp_app"
 		err := ValidateRolesConfig(validMaint, badApp, maintURL, appURL, "production")
-		if err == nil || !strings.Contains(err.Error(), "requires 'pgapp_app'") {
+		if err == nil || !strings.Contains(err.Error(), "pgapp_app_login") {
+			t.Fatalf("expected app login identity error, got: %v", err)
+		}
+	})
+
+	t.Run("fails when appPool is not pgapp_app_login", func(t *testing.T) {
+		badApp := validApp
+		badApp.RoleName = "pgapp_maint_login"
+		badApp.SessionUser = "pgapp_maint_login"
+		err := ValidateRolesConfig(validMaint, badApp, maintURL, appURL, "production")
+		if err == nil || !strings.Contains(err.Error(), "pgapp_app_login") {
 			t.Fatalf("expected app role error, got: %v", err)
 		}
 	})
@@ -94,8 +154,9 @@ func TestValidateRolesConfig_Production(t *testing.T) {
 	t.Run("fails when appPool lacks pgapp_app membership", func(t *testing.T) {
 		badApp := validApp
 		badApp.HasAppRoleMember = false
+		badApp.HasAppRoleSet = false
 		err := ValidateRolesConfig(validMaint, badApp, maintURL, appURL, "production")
-		if err == nil || !strings.Contains(err.Error(), "membership in 'pgapp_app'") {
+		if err == nil || !strings.Contains(err.Error(), "pgapp_app") {
 			t.Fatalf("expected membership error, got: %v", err)
 		}
 	})
@@ -130,21 +191,23 @@ func TestValidateRolesConfig_Production(t *testing.T) {
 
 func TestValidateRolesConfig_Staging(t *testing.T) {
 	validMaint := RoleInfo{
-		RoleName:         "pgapp_maint",
-		IsSuperuser:      false,
-		BypassRLS:        false,
-		IsTableOwner:     false,
+		RoleName:         DBRoleMaintLogin,
+		SessionUser:      DBRoleMaintLogin,
+		CanLogin:         true,
+		HasOwnRoleSet:    true,
+		HasAppRoleSet:    true,
 		HasAppRoleMember: true,
 	}
 	validApp := RoleInfo{
-		RoleName:         "pgapp_app",
-		IsSuperuser:      false,
-		BypassRLS:        false,
-		IsTableOwner:     false,
+		RoleName:         DBRoleAppLogin,
+		SessionUser:      DBRoleAppLogin,
+		CanLogin:         true,
+		HasOwnRoleSet:    true,
+		HasAppRoleSet:    true,
 		HasAppRoleMember: true,
 	}
-	maintURL := "postgres://pgapp_maint:secret@localhost:5432/pgapp_staging"
-	appURL := "postgres://pgapp_app:secret@localhost:5432/pgapp_staging"
+	maintURL := "postgres://pgapp_maint_login:secret@localhost:5432/pgapp_staging"
+	appURL := "postgres://pgapp_app_login:secret@localhost:5432/pgapp_staging"
 
 	t.Run("valid staging config passes", func(t *testing.T) {
 		if err := ValidateRolesConfig(validMaint, validApp, maintURL, appURL, "staging"); err != nil {
@@ -162,17 +225,19 @@ func TestValidateRolesConfig_Staging(t *testing.T) {
 	t.Run("fails when maintPool is wrong role in staging", func(t *testing.T) {
 		badMaint := validMaint
 		badMaint.RoleName = "postgres"
+		badMaint.SessionUser = "postgres"
 		err := ValidateRolesConfig(badMaint, validApp, maintURL, appURL, "staging")
-		if err == nil || !strings.Contains(err.Error(), "staging maintenance pool requires 'pgapp_maint'") {
+		if err == nil || !strings.Contains(err.Error(), "pgapp_maint_login") {
 			t.Fatalf("expected staging maintPool role error, got: %v", err)
 		}
 	})
 
 	t.Run("fails when appPool is wrong role in staging", func(t *testing.T) {
 		badApp := validApp
-		badApp.RoleName = "pgapp_maint"
+		badApp.RoleName = "pgapp_maint_login"
+		badApp.SessionUser = "pgapp_maint_login"
 		err := ValidateRolesConfig(validMaint, badApp, maintURL, appURL, "staging")
-		if err == nil || !strings.Contains(err.Error(), "staging app pool requires 'pgapp_app'") {
+		if err == nil || !strings.Contains(err.Error(), "pgapp_app_login") {
 			t.Fatalf("expected staging appPool role error, got: %v", err)
 		}
 	})
@@ -202,7 +267,7 @@ func TestValidateRolesConfig_Development(t *testing.T) {
 	t.Run("maintPool connected as pgapp_app rejected in development", func(t *testing.T) {
 		badMaint := RoleInfo{RoleName: "pgapp_app"}
 		err := ValidateRolesConfig(badMaint, devApp, url, url, "development")
-		if err == nil || !strings.Contains(err.Error(), "restricted role 'pgapp_app'") {
+		if err == nil || !strings.Contains(err.Error(), "restricted app role") {
 			t.Fatalf("expected maint pgapp_app rejection, got: %v", err)
 		}
 	})
@@ -210,10 +275,12 @@ func TestValidateRolesConfig_Development(t *testing.T) {
 
 func TestValidateWorkerRoleConfig(t *testing.T) {
 	validWorker := RoleInfo{
-		RoleName:     "pgapp_worker",
-		IsSuperuser:  false,
-		BypassRLS:    false,
-		IsTableOwner: false,
+		RoleName:         DBRoleWorkerLogin,
+		SessionUser:      DBRoleWorkerLogin,
+		CanLogin:         true,
+		HasOwnRoleSet:    true,
+		HasAppRoleSet:    true,
+		HasAppRoleMember: true,
 	}
 
 	tests := []struct {
@@ -224,55 +291,87 @@ func TestValidateWorkerRoleConfig(t *testing.T) {
 		wantErrSub string
 	}{
 		{
-			name:    "valid pgapp_worker in production passes",
+			name:    "valid pgapp_worker_login in production passes",
 			info:    validWorker,
 			appEnv:  "production",
 			wantErr: false,
 		},
 		{
-			name: "rejects wrong role name in production",
-			info: RoleInfo{
-				RoleName: "postgres",
-			},
-			appEnv:     "production",
-			wantErr:    true,
-			wantErrSub: "requires 'pgapp_worker'",
+			name:    "valid pgapp_worker_login in staging passes",
+			info:    validWorker,
+			appEnv:  "staging",
+			wantErr: false,
 		},
 		{
-			name: "rejects pgapp_maint as worker in production",
+			name: "rejects legacy direct pgapp_worker in production",
 			info: RoleInfo{
-				RoleName: "pgapp_maint",
+				RoleName:    "pgapp_worker",
+				SessionUser: "pgapp_worker",
 			},
 			appEnv:     "production",
 			wantErr:    true,
-			wantErrSub: "requires 'pgapp_worker'",
+			wantErrSub: "pgapp_worker_login",
+		},
+		{
+			name: "rejects wrong role name in production",
+			info: RoleInfo{
+				RoleName:    "postgres",
+				SessionUser: "postgres",
+			},
+			appEnv:     "production",
+			wantErr:    true,
+			wantErrSub: "pgapp_worker_login",
+		},
+		{
+			name: "rejects pgapp_maint_login as worker in production",
+			info: RoleInfo{
+				RoleName:    DBRoleMaintLogin,
+				SessionUser: DBRoleMaintLogin,
+			},
+			appEnv:     "production",
+			wantErr:    true,
+			wantErrSub: "pgapp_worker_login",
+		},
+		{
+			name: "rejects INHERIT worker in production",
+			info: func() RoleInfo {
+				w := validWorker
+				w.RoleInherit = true
+				return w
+			}(),
+			appEnv:     "production",
+			wantErr:    true,
+			wantErrSub: "NOINHERIT",
 		},
 		{
 			name: "rejects superuser in production",
-			info: RoleInfo{
-				RoleName:    "pgapp_worker",
-				IsSuperuser: true,
-			},
+			info: func() RoleInfo {
+				w := validWorker
+				w.IsSuperuser = true
+				return w
+			}(),
 			appEnv:     "production",
 			wantErr:    true,
 			wantErrSub: "superuser",
 		},
 		{
 			name: "rejects BYPASSRLS in production",
-			info: RoleInfo{
-				RoleName:  "pgapp_worker",
-				BypassRLS: true,
-			},
+			info: func() RoleInfo {
+				w := validWorker
+				w.BypassRLS = true
+				return w
+			}(),
 			appEnv:     "production",
 			wantErr:    true,
 			wantErrSub: "BYPASSRLS",
 		},
 		{
 			name: "rejects table owner in production",
-			info: RoleInfo{
-				RoleName:     "pgapp_worker",
-				IsTableOwner: true,
-			},
+			info: func() RoleInfo {
+				w := validWorker
+				w.IsTableOwner = true
+				return w
+			}(),
 			appEnv:     "production",
 			wantErr:    true,
 			wantErrSub: "table owner",
@@ -284,7 +383,7 @@ func TestValidateWorkerRoleConfig(t *testing.T) {
 			},
 			appEnv:     "development",
 			wantErr:    true,
-			wantErrSub: "restricted role 'pgapp_app'",
+			wantErrSub: "restricted app role",
 		},
 		{
 			name: "allows postgres/pgapp_maint in development",

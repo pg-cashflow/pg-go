@@ -10,15 +10,15 @@ func TestValidateDBEnvironmentIdentity(t *testing.T) {
 		return &Config{
 			AppEnv:                       "staging",
 			AppEnvSet:                    true,
-			DatabaseURL:                  "postgres://pgapp_app:secret@ep-stage-pooler.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
-			DatabaseMaintURL:             "postgres://pgapp_maint:secret@ep-stage.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
-			DatabaseWorkerURL:            "postgres://pgapp_worker:secret@ep-stage-pooler.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
+			DatabaseURL:                  "postgres://pgapp_app_login:secret@ep-stage-pooler.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
+			DatabaseMaintURL:             "postgres://pgapp_maint_login:secret@ep-stage.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
+			DatabaseWorkerURL:            "postgres://pgapp_worker_login:secret@ep-stage-pooler.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
 			DatabasePlatformOpsURL:       "postgres://pgapp_platform_ops_login:secret@ep-stage.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
 			PGEnvExpectedHost:            "ep-stage-pooler.ap-southeast-1.aws.neon.tech,ep-stage.ap-southeast-1.aws.neon.tech",
 			PGEnvExpectedDB:              "pg_staging",
-			PGEnvExpectedAppUser:         "pgapp_app",
-			PGEnvExpectedMaintUser:       "pgapp_maint",
-			PGEnvExpectedWorkerUser:      "pgapp_worker",
+			PGEnvExpectedAppUser:         "pgapp_app_login",
+			PGEnvExpectedMaintUser:       "pgapp_maint_login",
+			PGEnvExpectedWorkerUser:      "pgapp_worker_login",
 			PGEnvExpectedPlatformOpsUser: "pgapp_platform_ops_login",
 			PGEnvRequireTLS:              true,
 			PGEnvRequireTLSSet:           true,
@@ -62,12 +62,12 @@ func TestValidateDBEnvironmentIdentity(t *testing.T) {
 		cfg := &Config{
 			AppEnv:                 "staging",
 			AppEnvSet:              true,
-			DatabaseURL:            "postgres://pgapp_app:secret@ep-stage-pooler.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
-			DatabaseMaintURL:       "postgres://pgapp_maint:secret@ep-stage.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
+			DatabaseURL:            "postgres://pgapp_app_login:secret@ep-stage-pooler.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
+			DatabaseMaintURL:       "postgres://pgapp_maint_login:secret@ep-stage.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full",
 			PGEnvExpectedHost:      "ep-stage-pooler.ap-southeast-1.aws.neon.tech,ep-stage.ap-southeast-1.aws.neon.tech",
 			PGEnvExpectedDB:        "pg_staging",
-			PGEnvExpectedAppUser:   "pgapp_app",
-			PGEnvExpectedMaintUser: "pgapp_maint",
+			PGEnvExpectedAppUser:   "pgapp_app_login",
+			PGEnvExpectedMaintUser: "pgapp_maint_login",
 			PGEnvRequireTLS:        true,
 			PGEnvRequireTLSSet:     true,
 		}
@@ -165,10 +165,56 @@ func TestValidateDBEnvironmentIdentity(t *testing.T) {
 	t.Run("rejects non-verify-full sslmode in production", func(t *testing.T) {
 		cfg := baseStaging()
 		cfg.AppEnv = "production"
-		cfg.DatabaseWorkerURL = "postgres://pgapp_worker:secret@ep-stage-pooler.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=require"
+		cfg.DatabaseWorkerURL = "postgres://pgapp_worker_login:secret@ep-stage-pooler.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=require"
 		_, err := cfg.ValidateDBEnvironmentIdentity()
 		if err == nil || !strings.Contains(err.Error(), "verify-full") {
 			t.Fatalf("expected verify-full error, got: %v", err)
+		}
+	})
+
+	t.Run("rejects DB_ALLOW_LEGACY_DIRECT_ROLE_URLS in production", func(t *testing.T) {
+		cfg := baseStaging()
+		cfg.AppEnv = "production"
+		cfg.DBAllowLegacyDirectRoleURLs = true
+		_, err := cfg.ValidateDBEnvironmentIdentity()
+		if err == nil || !strings.Contains(err.Error(), "DB_ALLOW_LEGACY_DIRECT_ROLE_URLS") {
+			t.Fatalf("expected legacy flag rejection in production, got: %v", err)
+		}
+	})
+
+	t.Run("rejects legacy direct privilege role in staging", func(t *testing.T) {
+		cfg := baseStaging()
+		cfg.DatabaseURL = "postgres://pgapp_app:secret@ep-stage-pooler.ap-southeast-1.aws.neon.tech/pg_staging?sslmode=verify-full"
+		cfg.PGEnvExpectedAppUser = "pgapp_app"
+		_, err := cfg.ValidateDBEnvironmentIdentity()
+		if err == nil || !strings.Contains(err.Error(), "legacy direct privilege role") {
+			t.Fatalf("expected legacy direct role rejection in staging, got: %v", err)
+		}
+	})
+
+	t.Run("allows legacy direct privilege role in unmanaged dev only with explicit flag", func(t *testing.T) {
+		t.Setenv("RENDER", "")
+		t.Setenv("RENDER_SERVICE_ID", "")
+		t.Setenv("RENDER_INSTANCE_ID", "")
+		t.Setenv("CI", "")
+		t.Setenv("GITHUB_ACTIONS", "")
+		cfg := &Config{
+			AppEnv:                      "development",
+			AppEnvSet:                   true,
+			DBAllowLegacyDirectRoleURLs: false,
+			DatabaseURL:                 "postgres://pgapp_app:secret@ep-dev.ap-southeast-1.aws.neon.tech/pg_dev?sslmode=verify-full",
+			DatabaseMaintURL:            "postgres://pgapp_maint:secret@ep-dev.ap-southeast-1.aws.neon.tech/pg_dev?sslmode=verify-full",
+			PGEnvExpectedHost:           "ep-dev.ap-southeast-1.aws.neon.tech",
+			PGEnvExpectedDB:             "pg_dev",
+			PGEnvExpectedAppUser:        "pgapp_app",
+			PGEnvExpectedMaintUser:      "pgapp_maint",
+		}
+		if _, err := cfg.ValidateDBEnvironmentIdentity(); err == nil {
+			t.Fatal("expected legacy direct role in dev without flag to fail")
+		}
+		cfg.DBAllowLegacyDirectRoleURLs = true
+		if _, err := cfg.ValidateDBEnvironmentIdentity(); err != nil {
+			t.Fatalf("expected legacy direct role in unmanaged dev with explicit flag to pass, got: %v", err)
 		}
 	})
 
