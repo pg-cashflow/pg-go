@@ -72,7 +72,7 @@ func ValidateActualDBIdentity(expected ExpectedDBIdentity, actual ActualDBIdenti
 		)
 	}
 	expUser := strings.TrimSpace(expected.ExpectedUser)
-	if expUser != "" && actual.SessionUser != "" && actual.SessionUser != expUser {
+	if expUser != "" && actual.SessionUser != expUser {
 		return fmt.Errorf(
 			"db identity mismatch [env=%s pool=%s]: session_user %q != expected %q",
 			expected.AppEnv, expected.PoolRole, actual.SessionUser, expUser,

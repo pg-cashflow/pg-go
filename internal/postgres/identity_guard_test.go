@@ -22,6 +22,7 @@ func TestValidateActualDBIdentity(t *testing.T) {
 	t.Run("matching identity with TLS passes", func(t *testing.T) {
 		actual := ActualDBIdentity{
 			DatabaseName:     "pg_staging",
+			SessionUser:      "pgapp_app",
 			CurrentUser:      "pgapp_app",
 			ServerVersionNum: 180001,
 			BackendPID:       42,
@@ -33,9 +34,36 @@ func TestValidateActualDBIdentity(t *testing.T) {
 		}
 	})
 
+	t.Run("empty session_user fails closed (F-04)", func(t *testing.T) {
+		actual := ActualDBIdentity{
+			DatabaseName: "pg_staging",
+			SessionUser:  "",
+			CurrentUser:  "pgapp_app",
+			SSLActive:    true,
+		}
+		err := ValidateActualDBIdentity(expected, actual)
+		if err == nil || !strings.Contains(err.Error(), "session_user") {
+			t.Fatalf("expected empty session_user rejection, got: %v", err)
+		}
+	})
+
+	t.Run("mismatched session_user with matching current_user fails closed (F-04)", func(t *testing.T) {
+		actual := ActualDBIdentity{
+			DatabaseName: "pg_staging",
+			SessionUser:  "neondb_owner",
+			CurrentUser:  "pgapp_app",
+			SSLActive:    true,
+		}
+		err := ValidateActualDBIdentity(expected, actual)
+		if err == nil || !strings.Contains(err.Error(), "session_user") || !strings.Contains(err.Error(), "neondb_owner") {
+			t.Fatalf("expected session_user mismatch rejection, got: %v", err)
+		}
+	})
+
 	t.Run("wrong database name fails closed", func(t *testing.T) {
 		actual := ActualDBIdentity{
 			DatabaseName: "pg_prod",
+			SessionUser:  "pgapp_app",
 			CurrentUser:  "pgapp_app",
 			SSLActive:    true,
 		}
@@ -48,6 +76,7 @@ func TestValidateActualDBIdentity(t *testing.T) {
 	t.Run("wrong role fails closed", func(t *testing.T) {
 		actual := ActualDBIdentity{
 			DatabaseName: "pg_staging",
+			SessionUser:  "neondb_owner",
 			CurrentUser:  "neondb_owner",
 			SSLActive:    true,
 		}
@@ -60,6 +89,7 @@ func TestValidateActualDBIdentity(t *testing.T) {
 	t.Run("missing TLS fails closed when required", func(t *testing.T) {
 		actual := ActualDBIdentity{
 			DatabaseName: "pg_staging",
+			SessionUser:  "pgapp_app",
 			CurrentUser:  "pgapp_app",
 			SSLActive:    false,
 		}
@@ -91,7 +121,7 @@ func TestAttachIdentityGuardWithQuerier_ComposesAfterConnect(t *testing.T) {
 		}
 		AttachIdentityGuardWithQuerier(cfg, expected, func(ctx context.Context, conn *pgx.Conn) (ActualDBIdentity, error) {
 			order = append(order, "identity")
-			return ActualDBIdentity{DatabaseName: "pg_staging", CurrentUser: "pgapp_maint", SSLActive: true}, nil
+			return ActualDBIdentity{DatabaseName: "pg_staging", SessionUser: "pgapp_maint", CurrentUser: "pgapp_maint", SSLActive: true}, nil
 		})
 		if err := cfg.AfterConnect(context.Background(), nil); err != nil {
 			t.Fatalf("expected success, got: %v", err)
@@ -130,7 +160,7 @@ func TestAttachIdentityGuardWithQuerier_ComposesAfterConnect(t *testing.T) {
 			t.Fatalf("parse config: %v", err)
 		}
 		AttachIdentityGuardWithQuerier(cfg, expected, func(ctx context.Context, conn *pgx.Conn) (ActualDBIdentity, error) {
-			return ActualDBIdentity{DatabaseName: "pg_prod", CurrentUser: "pgapp_maint", SSLActive: true}, nil
+			return ActualDBIdentity{DatabaseName: "pg_prod", SessionUser: "pgapp_maint", CurrentUser: "pgapp_maint", SSLActive: true}, nil
 		})
 		err = cfg.AfterConnect(context.Background(), nil)
 		if err == nil || !strings.Contains(err.Error(), "database identity mismatch") {
