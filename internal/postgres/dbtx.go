@@ -433,10 +433,29 @@ func PoolFromDB(db DBTX) *pgxpool.Pool {
 	if scoped, ok := db.(*ScopedDB); ok {
 		return scoped.Pool()
 	}
+	if roleScoped, ok := db.(*RoleScopedDB); ok {
+		return roleScoped.Pool()
+	}
 	if provider, ok := db.(interface{ Pool() *pgxpool.Pool }); ok {
 		return provider.Pool()
 	}
 	return nil
+}
+
+// DBRoleFromDB extracts the configured ADR-040 database role if the handle carries one.
+func DBRoleFromDB(db DBTX) (string, bool) {
+	if roleScoped, ok := db.(*RoleScopedDB); ok && roleScoped != nil {
+		return roleScoped.Role(), true
+	}
+	if scoped, ok := db.(*ScopedDB); ok && scoped != nil {
+		return scoped.Role(), true
+	}
+	if provider, ok := db.(interface{ Role() string }); ok {
+		if role := provider.Role(); isAllowedDBRole(role) {
+			return role, true
+		}
+	}
+	return "", false
 }
 
 // ExecuteInTx executes fn within an atomic application transaction (pgapp_app).
