@@ -57,6 +57,7 @@ func buildCashfreePollJob(pool *pgxpool.Pool, cfCfg cashfree.Config) *jobs.Cashf
 		UnmatchedReceipts: paymentRepo,
 		RefundClient:      cfClient,
 		RefundLocker:      postgres.NewRefundOperationLock(pool),
+		MissingRefAlerts:  postgres.NewOperationalAlertRepo(pool),
 		RefundCommands:    postgres.NewPaymentCommandRepo(pool),
 		Referrals:         referralSvc,
 		SettlementSyncer:  settlementReconciler,
