@@ -85,7 +85,6 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: pg-cashflow/pg-react
-          ref: ${{ github.event.pull_request.base.ref || github.ref_name }}
           path: pg-react
           ref: ${{ steps.react-ref.outputs.ref }}
           token: ${{ secrets.GH_PAT }}
@@ -94,7 +93,7 @@ jobs:
       - name: Verify pg-react package-lock.json exists
         run: |
           if [ ! -f pg-react/package-lock.json ]; then
-            echo "ERROR: pg-react/package-lock.json missing on ref '${{ github.event.pull_request.base.ref || github.ref_name }}'"
+            echo "ERROR: pg-react/package-lock.json missing on ref '${{ steps.react-ref.outputs.ref }}'"
             ls -la pg-react || true
             exit 1
           fi
