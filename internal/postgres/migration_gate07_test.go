@@ -280,6 +280,22 @@ func isImmutableGrandfathered199(name, content string) bool {
 	return hex.EncodeToString(sum[:]) == migration199ImmutableLFSHA256
 }
 
+// TestMigration199_ImmutableLFChecksum unconditionally asserts that already-applied
+// migration 199 has not been modified (LF-normalized SHA-256 matches the pinned hash).
+func TestMigration199_ImmutableLFChecksum(t *testing.T) {
+	path := filepath.Join("..", "..", "migrations", "199_payment_intent_quarantine_order_not_found_status.sql")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read migration 199: %v", err)
+	}
+	lf := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	sum := sha256.Sum256([]byte(lf))
+	got := hex.EncodeToString(sum[:])
+	if got != migration199ImmutableLFSHA256 {
+		t.Fatalf("migration 199 checksum drift: got %s, want %s", got, migration199ImmutableLFSHA256)
+	}
+}
+
 var (
 	sessionLockTimeoutRegex = regexp.MustCompile(`(?i)\bSET\s+(?:SESSION\s+)?lock_timeout\b`)
 	createIndexLineRegex    = regexp.MustCompile(`(?i)\bCREATE\s+(?:UNIQUE\s+)?INDEX\b[^\n;]*`)

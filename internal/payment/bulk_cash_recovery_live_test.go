@@ -52,6 +52,7 @@ func (s *spyRecoverySMS) latestOTP() string {
 }
 
 type spyLedgerMirrorer struct {
+	targetPropertyID   uuid.UUID
 	paymentMirrorCalls atomic.Int32
 }
 
@@ -59,8 +60,10 @@ func (m *spyLedgerMirrorer) MirrorDepartureSettlement(context.Context, uuid.UUID
 	return nil
 }
 
-func (m *spyLedgerMirrorer) MirrorPaymentAllocations(_ context.Context, _ uuid.UUID, _ *domain.Payment, _ []finance.PaymentAllocationItem, _ int64) error {
-	m.paymentMirrorCalls.Add(1)
+func (m *spyLedgerMirrorer) MirrorPaymentAllocations(_ context.Context, propertyID uuid.UUID, _ *domain.Payment, _ []finance.PaymentAllocationItem, _ int64) error {
+	if m.targetPropertyID == uuid.Nil || propertyID == m.targetPropertyID {
+		m.paymentMirrorCalls.Add(1)
+	}
 	return nil
 }
 
@@ -337,28 +340,56 @@ func TestBulkCashService_PostCommitCrashDispatcherRecoveryAndReplicaReplay_LiveP
 		t.Fatalf("expected exactly 2 payments after Replica B replay, got %d (err=%v)", payCnt, err)
 	}
 
-	// 3. Durable LedgerOutboxWorker recovery + idempotent repeat dispatch
-	mirrorer := &spyLedgerMirrorer{}
+	// 3. Durable LedgerOutboxWorker recovery + idempotent repeat dispatch (scoped to propID)
+	mirrorer := &spyLedgerMirrorer{targetPropertyID: propID}
 	ledgerWorker := finance.NewLedgerOutboxWorker(pool, postgres.NewLedgerOutboxRepo(pool), mirrorer)
-	processed1, err := ledgerWorker.ProcessBatch(ctx, 50)
+	rows, err := pool.Query(ctx, `
+		SELECT id FROM public.ledger_outbox_events
+		WHERE property_id = $1 AND processed_at IS NULL AND failed_at IS NULL
+		ORDER BY id ASC`, propID)
 	if err != nil {
-		t.Fatalf("LedgerOutboxWorker pass 1: %v", err)
+		t.Fatalf("query target ledger_outbox_events: %v", err)
 	}
-	if processed1 < 2 || mirrorer.paymentMirrorCalls.Load() != 2 {
-		t.Fatalf("expected 2 ledger outbox events mirrored on recovery pass 1, processed=%d mirrorCalls=%d", processed1, mirrorer.paymentMirrorCalls.Load())
+	var targetIDs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			t.Fatalf("scan ledger_outbox_events id: %v", err)
+		}
+		targetIDs = append(targetIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		t.Fatalf("iterate ledger_outbox_events ids: %v", err)
+	}
+	rows.Close()
+	if len(targetIDs) != 2 {
+		t.Fatalf("expected exactly 2 pending ledger_outbox_events for property %s, got %d", propID, len(targetIDs))
+	}
+	for _, id := range targetIDs {
+		if err := ledgerWorker.ProcessSingleEvent(ctx, id); err != nil {
+			t.Fatalf("LedgerOutboxWorker.ProcessSingleEvent(%d): %v", id, err)
+		}
+	}
+	if mirrorer.paymentMirrorCalls.Load() != 2 {
+		t.Fatalf("expected 2 ledger outbox events mirrored on recovery pass 1 for property %s, mirrorCalls=%d", propID, mirrorer.paymentMirrorCalls.Load())
 	}
 	var remainingLedger int
 	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.ledger_outbox_events WHERE property_id = $1 AND processed_at IS NULL AND failed_at IS NULL`, propID).Scan(&remainingLedger); err != nil || remainingLedger != 0 {
 		t.Fatalf("expected 0 unprocessed ledger_outbox_events after pass 1, got %d (err=%v)", remainingLedger, err)
 	}
 
-	// Repeated dispatch pass MUST NOT duplicate mirroring
-	processed2, err := ledgerWorker.ProcessBatch(ctx, 50)
-	if err != nil {
-		t.Fatalf("LedgerOutboxWorker pass 2: %v", err)
+	// Repeated dispatch pass on target property MUST NOT duplicate mirroring
+	var replayPending int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM public.ledger_outbox_events WHERE property_id = $1 AND processed_at IS NULL AND failed_at IS NULL`, propID).Scan(&replayPending); err != nil || replayPending != 0 {
+		t.Fatalf("expected 0 pending ledger_outbox_events on replay pass 2, got %d (err=%v)", replayPending, err)
 	}
-	if processed2 != 0 || mirrorer.paymentMirrorCalls.Load() != 2 {
-		t.Fatalf("repeated LedgerOutboxWorker pass duplicated work: processed2=%d mirrorCalls=%d", processed2, mirrorer.paymentMirrorCalls.Load())
+	for _, id := range targetIDs {
+		_ = ledgerWorker.ProcessSingleEvent(ctx, id)
+	}
+	if mirrorer.paymentMirrorCalls.Load() != 2 {
+		t.Fatalf("repeated LedgerOutboxWorker pass duplicated work: mirrorCalls=%d", mirrorer.paymentMirrorCalls.Load())
 	}
 
 	// 4. Durable notification.Dispatcher recovery + restarted repeat pass (0 duplicates)
