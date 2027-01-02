@@ -1295,9 +1295,18 @@ func (r *PaymentRepo) CreateOrUpdateRefund(ctx context.Context, ref *domain.Gate
 		ref.InitiatedBy, ref.Reason, ref.RawPayload, ref.CreatedAt, ref.UpdatedAt,
 	).Scan(&ref.ID, &ref.Status)
 	if err != nil && ref.IdempotencyKey != nil && *ref.IdempotencyKey != "" {
-		if existing, getErr := r.GetRefundByPaymentAndIdempotency(ctx, ref.PaymentID, *ref.IdempotencyKey); getErr == nil && existing != nil {
-			*ref = *existing
-			return nil
+		var pgErr *pgconn.PgError
+		_, hasCtxTx := TxFromContext(ctx)
+		_, isDBTx := r.db.(pgx.Tx)
+		if !hasCtxTx && !isDBTx && errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "uq_refund_idempotency" {
+			existing, getErr := r.GetRefundByPaymentAndIdempotency(ctx, ref.PaymentID, *ref.IdempotencyKey)
+			if getErr != nil {
+				return fmt.Errorf("create or update refund idempotency conflict (%w): lookup existing failed: %w", err, getErr)
+			}
+			if existing != nil {
+				*ref = *existing
+				return nil
+			}
 		}
 	}
 	return err
