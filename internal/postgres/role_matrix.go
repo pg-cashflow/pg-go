@@ -142,11 +142,21 @@ func QueryADR040MembershipEdges(ctx context.Context, pool *pgxpool.Pool) ([]Role
 		  FROM pg_catalog.pg_auth_members m
 		  JOIN pg_catalog.pg_roles r ON r.oid = m.roleid
 		  JOIN pg_catalog.pg_roles g ON g.oid = m.member
-		 WHERE g.rolname IN ('pgapp_app_login', 'pgapp_worker_login', 'pgapp_maint_login')
-		    OR r.rolname IN ('pgapp_app_login', 'pgapp_worker_login', 'pgapp_maint_login')
-		    OR (
-		        g.rolname IN ('pgapp_app', 'pgapp_worker', 'pgapp_maint')
-		        AND r.rolname IN ('pgapp_app', 'pgapp_worker', 'pgapp_maint')
+		 WHERE (
+		        g.rolname IN ('pgapp_app_login', 'pgapp_worker_login', 'pgapp_maint_login')
+		        OR r.rolname IN ('pgapp_app_login', 'pgapp_worker_login', 'pgapp_maint_login')
+		        OR (
+		            g.rolname IN ('pgapp_app', 'pgapp_worker', 'pgapp_maint')
+		            AND r.rolname IN ('pgapp_app', 'pgapp_worker', 'pgapp_maint')
+		        )
+		    )
+		   AND NOT (
+		        r.rolname IN ('pgapp_app_login', 'pgapp_worker_login', 'pgapp_maint_login')
+		        AND g.rolname = current_user
+		        AND g.rolname NOT LIKE 'pgapp_%'
+		        AND m.admin_option = TRUE
+		        AND m.inherit_option = FALSE
+		        AND m.set_option = FALSE
 		    )
 		 ORDER BY g.rolname, r.rolname`
 	rows, err := pool.Query(ctx, q)

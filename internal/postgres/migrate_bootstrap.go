@@ -162,6 +162,9 @@ BEGIN
     END LOOP;
 
     -- 5. Reject any unexpected outbound OR inbound membership involving the 3 login wrappers.
+    --    Allow only PostgreSQL 16+'s automatic CREATEROLE admin row (current_user -> wrapper
+    --    with admin_option=true, inherit_option=false, set_option=false) when current_user is
+    --    not itself a pgapp_* runtime/privilege role.
     SELECT string_agg(g.rolname || '->' || r.rolname, ', ' ORDER BY g.rolname, r.rolname)
       INTO v_bad
       FROM pg_catalog.pg_auth_members m
@@ -174,7 +177,15 @@ BEGIN
        AND NOT (
            (g.rolname = 'pgapp_app_login'    AND r.rolname = 'pgapp_app') OR
            (g.rolname = 'pgapp_worker_login' AND r.rolname = 'pgapp_worker') OR
-           (g.rolname = 'pgapp_maint_login'  AND r.rolname = 'pgapp_maint')
+           (g.rolname = 'pgapp_maint_login'  AND r.rolname = 'pgapp_maint') OR
+           (
+               r.rolname IN ('pgapp_app_login', 'pgapp_worker_login', 'pgapp_maint_login')
+               AND g.rolname = current_user
+               AND g.rolname NOT LIKE 'pgapp_%'
+               AND m.admin_option = TRUE
+               AND m.inherit_option = FALSE
+               AND m.set_option = FALSE
+           )
        );
 
     IF v_bad IS NOT NULL THEN
