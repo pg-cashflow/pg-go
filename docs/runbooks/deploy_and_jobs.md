@@ -128,7 +128,7 @@ Populate `/opt/pg-app/.env` with the values defined in the Environment Variables
 Execute schema migration before starting the web server. Use the direct unpooled database URL:
 
 ```bash
-sudo -u pgapp /opt/pg-app/migrate up
+sudo -u pgapp /opt/pg-app/migrate
 ```
 
 ### 4.4 Sudoers Configuration
@@ -212,7 +212,7 @@ sudo systemctl enable --now cloudflared
 
 3. **Verify Health Endpoint:**
    ```bash
-   curl -i http://127.0.0.1:8080/health
+   curl -i http://127.0.0.1:8080/healthz
    ```
    Expected response: HTTP 200 OK.
 
@@ -235,16 +235,26 @@ sudo systemctl enable --now cloudflared
    sudo systemctl start pg-app.service
    ```
 
-### 6.2 Database Migration Rollback
+### 6.2 Database Migration Recovery (Forward-Only — No Automatic Downgrade)
 
-1. Execute migration down step:
-   ```bash
-   sudo -u pgapp /opt/pg-app/migrate down 1
-   ```
-2. Restart application service:
-   ```bash
-   sudo systemctl restart pg-app.service
-   ```
+`cmd/migrate` is **forward-only** and does **not** support `down` subcommands (unexpected positional arguments are rejected before loading `.env` or connecting to the database).
+
+**Option A — Preferred (Forward-Fix Migration):**
+Apply a reviewed forward-fix migration whenever the schema change is additive or safely reversible without data loss.
+
+**Option B — Destructive Data Recovery (Neon PITR — Requires Explicit Approval):**
+PITR is a **data-recovery operation**, not an ordinary schema rollback. Restoring to a timestamp before the migration discards all database writes committed after that timestamp (including payments, refunds, webhooks, and ledger postings).
+
+1. **Obtain explicit approval** from the engineering/operations owner before starting any destructive restore or database cutover.
+2. **Record original scheduler state** (e.g., `systemctl list-timers --all 'pg-*'` and `systemctl is-enabled 'pg-*.timer'`) so intended states can be restored afterward.
+3. **Quiesce all writers and verify none remain active:**
+   - Stop the application service (`sudo systemctl stop pg-app.service`).
+   - Disable scheduled job timers **and stop any currently running worker services** (disabling a timer does not terminate an already-running unit).
+   - Verify no active application/worker processes or database write sessions remain before restoring.
+4. **Preserve the failed database state** (create a Neon branch/snapshot or backup copy of the current state) before attempting PITR so post-timestamp writes can be inspected and reconciled.
+5. **Restore to the pre-migration timestamp** on an isolated recovery branch/target, and verify schema, roles, grants, RLS policies, and ledger triggers/invariants.
+6. **Reconcile external side effects and financial ledger** against the preserved failed-state copy and external providers (Cashfree PG/Payouts/Refunds, webhooks, outbox/ledger postings) before resuming traffic so recovered balances match actual money movement.
+7. **Cut over, restart, verify, and restore timers:** restart `pg-app.service`, verify `GET /healthz`, confirm worker health, and re-enable only the originally intended `pg-*.timer` units recorded in step 2.
 
 ---
 
